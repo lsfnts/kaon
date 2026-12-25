@@ -747,20 +747,28 @@ pub fn cache_cmd(args: &[String]) -> Result<u8, String> {
             let path = args.get(1).ok_or("cache bench needs a file path")?;
             let raw = fs::read(path).map_err(|e| format!("can't read {path}: {e}"))?;
             let mb = raw.len() as f64 / (1024.0 * 1024.0);
-            println!("KCAS v2 codec benchmark on `{path}` ({} bytes, {:.2} MiB):", raw.len(), mb);
+            println!("KCAS v3 codec benchmark on `{path}` ({} bytes, {:.2} MiB):", raw.len(), mb);
             for (name, profile) in [
                 ("KAON-LZ  (Fast)", crate::cas::CompressionProfile::Fast),
-                ("KAON-DEEP (BCJ/Shuf+SplitLZ+rANS8)", crate::cas::CompressionProfile::Deep),
+                ("KAON-DEEP (Rep4+SplitLZ+rANS8)", crate::cas::CompressionProfile::Deep),
             ] {
-                let t0 = Instant::now();
+                // Warmup + exact verification
                 let enc = crate::cas::encode_kcas_profile(&raw, profile);
-                let enc_s = t0.elapsed().as_secs_f64().max(1e-6);
-                let t1 = Instant::now();
                 let dec = crate::cas::decode_kcas(&enc)?;
-                let dec_s = t1.elapsed().as_secs_f64().max(1e-6);
                 if dec != raw {
                     return Err(format!("{name}: roundtrip verification FAILED"));
                 }
+                let iters = 5usize;
+                let t0 = Instant::now();
+                for _ in 0..iters {
+                    let _ = crate::cas::encode_kcas_profile(&raw, profile);
+                }
+                let enc_s = (t0.elapsed().as_secs_f64() / iters as f64).max(1e-6);
+                let t1 = Instant::now();
+                for _ in 0..iters {
+                    let _ = crate::cas::decode_kcas(&enc)?;
+                }
+                let dec_s = (t1.elapsed().as_secs_f64() / iters as f64).max(1e-6);
                 let ratio = raw.len() as f64 / enc.len().max(1) as f64;
                 let pct = (enc.len() as f64 * 100.0) / raw.len().max(1) as f64;
                 println!(

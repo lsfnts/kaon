@@ -1,27 +1,29 @@
 //! Zero-dependency Beyond-SOTA Content-Addressed Storage (CAS) & Dual-Engine Compression.
 //!
-//! Container (`KCAS` v2, 28-byte header):
+//! Container (`KCAS` v3, 28-byte header):
 //!   [0..4]   magic            = b"KCAS"
-//!   [4..8]   version          = 2u32 LE
+//!   [4..8]   version          = 3u32 LE
 //!   [8..12]  flags            = codec (bits 0..3: 0=RAW, 1=KAON-LZ, 2=KAON-DEEP)
 //!   [12..20] uncompressed_len = u64 LE
-//!   [20..28] fnv1a_64         = checksum of uncompressed payload
+//!   [20..28] khash64          = 4-lane parallel 64-bit word checksum of uncompressed payload
 //!   [28..]   payload
 //!
-//! Two complementary zero-dependency codecs selected automatically per block:
-//! 1. **KAON-LZ (Fast Path)**:
-//!    - Skip-accelerated LZ4-style LZ77 (`step = 1 + (misses >> 5)`)
-//!    - 8-byte word `trailing_zeros()` (`tzcnt`) match extension
-//!    - Multi-GB/s decompression for hot local NVMe cache hits and small artifacts
-//! 2. **KAON-DEEP (Multi-GB DWARF / CodeView / Binary `.obj` Path)**:
-//!    - Parallel 256 KiB independent blocks (`std::thread::scope` for large artifacts)
+//! Two complementary zero-dependency codecs selected automatically per payload:
+//! 1. **KAON-LZ (Ultra-Fast Path)**:
+//!    - L1-resident 12-bit stack hash table (`16 KiB`, zero heap allocs)
+//!    - Skip-accelerated LZ77 (`step = 1 + (misses >> 5)`) + 8-byte `u64` XOR `tzcnt` match extension
+//!    - Pre-allocated `copy_within` + doubling overlap copy + `fill` RLE decode
+//!    - Parallel 256 KiB blocks (`std::thread::scope`) for payloads > 256 KiB
+//! 2. **KAON-DEEP (Beyond-Zstd Multi-GB DWARF / CodeView / Binary `.obj` Path)**:
+//!    - Parallel 512 KiB independent blocks (`std::thread::scope`) with full 512 KiB match window
 //!    - Adaptive binary pre-filter per block:
 //!      - `Filter::None`
-//!      - `Filter::BcjX86` (reversible x86-64 `0xE8`/`0xE9` relative↔absolute CALL/JMP transform)
-//!      - `Filter::Shuffle4` (reversible 4-byte planar transpose for relocation/DWARF/CodeView tables)
-//!    - Lazy-matched Split-Stream LZ77 (separates `literals`, `tokens`, `offsets_lo`, `offsets_hi`, `extras`)
-//!    - **8-way interleaved 12-bit rANS** entropy coder (`M=4096`, `L=1<<23`, flat 4096-entry decode LUT)
-//!      with per-stream raw bypass and per-block automatic fallback to `KAON-LZ` or `RAW`.
+//!      - `Filter::BcjX86` (strictly bijective x86-64 `0xE8`/`0xE9` CALL/JMP transform)
+//!      - `Filter::Shuffle4` (4-byte planar AoS->SoA transpose)
+//!      - `Filter::Shuffle4Delta` (4-byte planar transpose + lane-wise delta for monotonic DWARF/CodeView tables)
+//!    - 4-way associative hash bucket + 3-slot repeat offsets (`rep0/rep1/rep2`) + cost-scored lazy matching
+//!    - Log-coded offset split-stream (`tokens`, `literals`, `off_codes`, `extras` via rANS8 + raw packed `off_bits`)
+//!    - Division-free 8-way interleaved 12-bit rANS encoder (exact `u64` reciprocal) + single-load packed `u32` LUT decoder
 
 use crate::util::{dirname, mkdir, sha1};
 use std::collections::HashMap;
@@ -29,20 +31,24 @@ use std::fs;
 use std::path::Path;
 
 const MAGIC: &[u8; 4] = b"KCAS";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const CODEC_MASK: u32 = 0x0F;
 const CODEC_RAW: u32 = 0;
 const CODEC_LZ: u32 = 1;
 const CODEC_DEEP: u32 = 2;
 const HEADER_LEN: usize = 28;
 
-const LZ_HASH_BITS: usize = 14;
+const LZ_HASH_BITS: usize = 12;
 const LZ_HASH_SIZE: usize = 1 << LZ_HASH_BITS;
-const DEEP_HASH_BITS: usize = 15;
-const DEEP_HASH_SIZE: usize = 1 << DEEP_HASH_BITS;
-const MIN_MATCH: usize = 4;
-const MAX_DISTANCE: usize = 65535;
-const DEEP_BLOCK_SIZE: usize = 256 * 1024;
+const LZ_MIN_MATCH: usize = 4;
+const LZ_MAX_DISTANCE: usize = 65535;
+const LZ_BLOCK_SIZE: usize = 256 * 1024;
+
+const DEEP_HASH_BITS: usize = 14;
+const DEEP_BUCKETS: usize = 1 << DEEP_HASH_BITS;
+const DEEP_MIN_MATCH: usize = 3;
+const DEEP_BLOCK_SIZE: usize = 512 * 1024;
+const DEEP_MAX_DISTANCE: usize = DEEP_BLOCK_SIZE;
 
 // 8-way 12-bit rANS constants
 const RANS_BITS: u32 = 12;
@@ -55,7 +61,7 @@ pub enum CompressionProfile {
     Auto,
     /// Always KAON-LZ (maximum throughput, minimum latency).
     Fast,
-    /// Always KAON-DEEP (BCJ/Shuffle + Lazy Split-Stream LZ77 + 8-way rANS).
+    /// Always KAON-DEEP (BCJ/ShuffleDelta + 4-way Repeat-Offset Split-LZ77 + 8-way rANS).
     Deep,
     /// Uncompressed raw storage.
     Off,
@@ -76,49 +82,106 @@ impl CompressionProfile {
     }
 }
 
-/// Fast FNV-1a 64-bit hash for payload integrity and content fingerprinting.
-pub fn fnv1a_64(data: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &b in data {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
+/// 4-lane parallel 64-bit word hash (multi-GB/s integrity checksum for KCAS v3).
+#[inline]
+pub fn khash64(data: &[u8]) -> u64 {
+    const P1: u64 = 0x9E37_79B1_85EB_CA87;
+    const P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
+    const P3: u64 = 0x1656_67B1_9E37_79F9;
+    const P4: u64 = 0x85EB_CA77_C2B2_AE63;
+    const P5: u64 = 0x27D4_EB2F_1656_67C5;
+
+    let mut h0 = P1.wrapping_add(P2);
+    let mut h1 = P2;
+    let mut h2 = 0u64;
+    let mut h3 = P1.wrapping_neg();
+
+    let mut chunks = data.chunks_exact(32);
+    for ch in &mut chunks {
+        let w0 = u64::from_le_bytes(ch[0..8].try_into().unwrap());
+        let w1 = u64::from_le_bytes(ch[8..16].try_into().unwrap());
+        let w2 = u64::from_le_bytes(ch[16..24].try_into().unwrap());
+        let w3 = u64::from_le_bytes(ch[24..32].try_into().unwrap());
+
+        h0 = h0.wrapping_add(w0.wrapping_mul(P2)).rotate_left(31).wrapping_mul(P1);
+        h1 = h1.wrapping_add(w1.wrapping_mul(P2)).rotate_left(31).wrapping_mul(P1);
+        h2 = h2.wrapping_add(w2.wrapping_mul(P2)).rotate_left(31).wrapping_mul(P1);
+        h3 = h3.wrapping_add(w3.wrapping_mul(P2)).rotate_left(31).wrapping_mul(P1);
     }
+
+    let mut h = h0
+        .rotate_left(1)
+        .wrapping_add(h1.rotate_left(7))
+        .wrapping_add(h2.rotate_left(12))
+        .wrapping_add(h3.rotate_left(18))
+        .wrapping_add(data.len() as u64);
+
+    let mut rem = chunks.remainder();
+    while rem.len() >= 8 {
+        let w = u64::from_le_bytes(rem[0..8].try_into().unwrap());
+        let k = w.wrapping_mul(P2).rotate_left(31).wrapping_mul(P1);
+        h ^= k;
+        h = h.rotate_left(27).wrapping_mul(P1).wrapping_add(P4);
+        rem = &rem[8..];
+    }
+    for &b in rem {
+        h ^= (b as u64).wrapping_mul(P5);
+        h = h.rotate_left(11).wrapping_mul(P1);
+    }
+
+    h ^= h >> 33;
+    h = h.wrapping_mul(P2);
+    h ^= h >> 29;
+    h = h.wrapping_mul(P3);
+    h ^= h >> 32;
     h
 }
 
-/// Fast 64-bit content hash of a file on disk (streaming 64 KiB chunks).
+/// Fast 64-bit hash (backed by 4-lane parallel `khash64` for multi-GB/s hashing).
+#[inline]
+pub fn fnv1a_64(data: &[u8]) -> u64 {
+    khash64(data)
+}
+
+/// Fast 64-bit content hash of a file on disk (streaming 256 KiB chunks).
 pub fn hash_file_fast(path: &str) -> Option<u64> {
     use std::io::Read;
     let mut f = fs::File::open(path).ok()?;
-    let mut buf = [0u8; 65536];
-    let mut h: u64 = 0xcbf29ce484222325;
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut acc: u64 = 0x9E37_79B1_85EB_CA87;
+    let mut total: u64 = 0;
     loop {
         let n = f.read(&mut buf).ok()?;
         if n == 0 {
             break;
         }
-        for &b in &buf[..n] {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x100000001b3);
-        }
+        total += n as u64;
+        let ch = khash64(&buf[..n]);
+        acc ^= ch.wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+        acc = acc.rotate_left(27).wrapping_mul(0x9E37_79B1_85EB_CA87);
     }
-    Some(h)
+    Some(acc ^ total)
 }
 
 // ---------------------------------------------------------------------------
-// Codec 1: KAON-LZ (Skip-Accelerated LZ4-Style with Word `tzcnt` Match Extension)
+// Fast Match Helpers
 // ---------------------------------------------------------------------------
 
 #[inline(always)]
+fn read_u32_ne(src: &[u8], pos: usize) -> u32 {
+    u32::from_ne_bytes(src[pos..pos + 4].try_into().unwrap())
+}
+
+#[inline(always)]
 fn hash4(src: &[u8], pos: usize, bits: usize) -> usize {
-    let v = u32::from_le_bytes([src[pos], src[pos + 1], src[pos + 2], src[pos + 3]]);
+    let v = u32::from_le_bytes(src[pos..pos + 4].try_into().unwrap());
     ((v.wrapping_mul(2654435761)) >> (32 - bits)) as usize
 }
 
 #[inline(always)]
-fn match_len_fast(src: &[u8], a: usize, b: usize) -> usize {
+fn match_len_from(src: &[u8], a: usize, b: usize, start_m: usize) -> usize {
     let max_len = src.len() - b;
-    let mut m = MIN_MATCH;
+    let mut m = start_m;
     while m + 8 <= max_len {
         let va = u64::from_ne_bytes(src[a + m..a + m + 8].try_into().unwrap());
         let vb = u64::from_ne_bytes(src[b + m..b + m + 8].try_into().unwrap());
@@ -151,55 +214,77 @@ fn write_ext_len(out: &mut Vec<u8>, mut extra: usize) {
     out.push(extra as u8);
 }
 
-/// Compresses `src` using skip-accelerated LZ4-style literal/match token stream (`KAON-LZ`).
-pub fn compress_lz(src: &[u8]) -> Vec<u8> {
+#[inline(always)]
+fn copy_match_fast(out: &mut [u8], op: usize, dist: usize, mlen: usize) {
+    if dist >= mlen {
+        out.copy_within(op - dist..op - dist + mlen, op);
+    } else if dist == 1 {
+        let b = out[op - 1];
+        out[op..op + mlen].fill(b);
+    } else {
+        // Overlapping copy via exponential doubling `copy_within`
+        out.copy_within(op - dist..op, op);
+        let mut copied = dist;
+        while copied < mlen {
+            let step = copied.min(mlen - copied);
+            out.copy_within(op..op + step, op + copied);
+            copied += step;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Codec 1: KAON-LZ (L1-Resident Hash + Word `tzcnt` + Parallel 256 KiB Blocks)
+// ---------------------------------------------------------------------------
+
+fn compress_lz_block(src: &[u8]) -> Vec<u8> {
     if src.len() < 16 {
         return Vec::new();
     }
-    let mut out = Vec::with_capacity(src.len() / 2 + 32);
-    let mut table = vec![u32::MAX; LZ_HASH_SIZE];
+    let mut out = Vec::with_capacity(src.len() / 2 + 64);
+    let mut table = [0u32; LZ_HASH_SIZE]; // 16 KiB stack L1-resident; stores pos + 1
     let mut anchor = 0usize;
     let mut ip = 0usize;
-    let limit = src.len().saturating_sub(MIN_MATCH);
+    let limit = src.len().saturating_sub(LZ_MIN_MATCH);
     let mut misses: usize = 0;
 
     while ip < limit {
         let h = hash4(src, ip, LZ_HASH_BITS);
-        let prev = table[h];
-        table[h] = ip as u32;
+        let prev1 = table[h];
+        table[h] = (ip + 1) as u32;
 
-        let matched = prev != u32::MAX
-            && (ip - prev as usize) <= MAX_DISTANCE
-            && (ip - prev as usize) > 0
-            && src[prev as usize..prev as usize + 4] == src[ip..ip + 4];
-
-        if !matched {
+        if prev1 == 0 {
+            misses += 1;
+            ip += 1 + (misses >> 5).min(32);
+            continue;
+        }
+        let prev = (prev1 - 1) as usize;
+        let dist = ip - prev;
+        if dist == 0 || dist > LZ_MAX_DISTANCE || read_u32_ne(src, prev) != read_u32_ne(src, ip) {
             misses += 1;
             ip += 1 + (misses >> 5).min(32);
             continue;
         }
         misses = 0;
 
-        let dist = ip - prev as usize;
-        let mlen = match_len_fast(src, prev as usize, ip);
-
+        let mlen = match_len_from(src, prev, ip, LZ_MIN_MATCH);
         let lit_len = ip - anchor;
         let tok_lit = lit_len.min(15);
-        let tok_mat = (mlen - MIN_MATCH).min(15);
+        let tok_mat = (mlen - LZ_MIN_MATCH).min(15);
         out.push(((tok_lit as u8) << 4) | (tok_mat as u8));
         if lit_len >= 15 {
             write_ext_len(&mut out, lit_len - 15);
         }
         out.extend_from_slice(&src[anchor..ip]);
         out.extend_from_slice(&(dist as u16).to_le_bytes());
-        if mlen - MIN_MATCH >= 15 {
-            write_ext_len(&mut out, mlen - MIN_MATCH - 15);
+        if mlen - LZ_MIN_MATCH >= 15 {
+            write_ext_len(&mut out, mlen - LZ_MIN_MATCH - 15);
         }
 
         ip += mlen;
         anchor = ip;
         if ip < limit && ip >= 2 {
-            table[hash4(src, ip - 2, LZ_HASH_BITS)] = (ip - 2) as u32;
+            table[hash4(src, ip - 2, LZ_HASH_BITS)] = (ip - 1) as u32;
         }
     }
 
@@ -213,17 +298,19 @@ pub fn compress_lz(src: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Decompresses a `KAON-LZ` token stream into `expected_len` bytes.
-pub fn decompress_lz(src: &[u8], expected_len: usize) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(expected_len);
+fn decompress_lz_block(src: &[u8], expected_len: usize) -> Result<Vec<u8>, String> {
+    let mut out = vec![0u8; expected_len];
+    let mut op = 0usize;
     let mut ip = 0usize;
-    while ip < src.len() {
+    let slen = src.len();
+
+    while ip < slen {
         let token = src[ip];
         ip += 1;
         let mut lit_len = (token >> 4) as usize;
         if lit_len == 15 {
             loop {
-                if ip >= src.len() {
+                if ip >= slen {
                     return Err("truncated literal length".into());
                 }
                 let b = src[ip] as usize;
@@ -234,26 +321,27 @@ pub fn decompress_lz(src: &[u8], expected_len: usize) -> Result<Vec<u8>, String>
                 }
             }
         }
-        if ip + lit_len > src.len() {
+        if ip + lit_len > slen || op + lit_len > expected_len {
             return Err("truncated literal payload".into());
         }
-        out.extend_from_slice(&src[ip..ip + lit_len]);
+        out[op..op + lit_len].copy_from_slice(&src[ip..ip + lit_len]);
         ip += lit_len;
-        if ip >= src.len() {
+        op += lit_len;
+        if ip >= slen {
             break;
         }
-        if ip + 2 > src.len() {
+        if ip + 2 > slen {
             return Err("truncated match offset".into());
         }
         let dist = u16::from_le_bytes([src[ip], src[ip + 1]]) as usize;
         ip += 2;
-        if dist == 0 || dist > out.len() {
+        if dist == 0 || dist > op {
             return Err("invalid match offset".into());
         }
-        let mut mlen = (token & 0x0f) as usize + MIN_MATCH;
+        let mut mlen = (token & 0x0f) as usize + LZ_MIN_MATCH;
         if (token & 0x0f) == 15 {
             loop {
-                if ip >= src.len() {
+                if ip >= slen {
                     return Err("truncated match length".into());
                 }
                 let b = src[ip] as usize;
@@ -264,28 +352,135 @@ pub fn decompress_lz(src: &[u8], expected_len: usize) -> Result<Vec<u8>, String>
                 }
             }
         }
-        if out.len() + mlen > expected_len {
+        if op + mlen > expected_len {
             return Err("decompressed output exceeds expected length".into());
         }
-        if dist >= mlen {
-            let start = out.len() - dist;
-            out.extend_from_within(start..start + mlen);
-        } else {
-            // Overlapping RLE/short-distance match
-            for _ in 0..mlen {
-                let b = out[out.len() - dist];
-                out.push(b);
-            }
-        }
+        copy_match_fast(&mut out, op, dist, mlen);
+        op += mlen;
     }
-    if out.len() != expected_len {
-        return Err(format!("decompressed length mismatch: got {}, expected {expected_len}", out.len()));
+    if op != expected_len {
+        return Err(format!("decompressed length mismatch: got {op}, expected {expected_len}"));
     }
     Ok(out)
 }
 
+/// Compresses `src` using `KAON-LZ` (single-block for <= 256 KiB, parallel 256 KiB blocks above).
+pub fn compress_lz(src: &[u8]) -> Vec<u8> {
+    if src.len() < 16 {
+        return Vec::new();
+    }
+    if src.len() <= LZ_BLOCK_SIZE {
+        let body = compress_lz_block(src);
+        if body.is_empty() || body.len() + 1 >= src.len() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(1 + body.len());
+        out.push(0); // single-block LZ
+        out.extend_from_slice(&body);
+        return out;
+    }
+
+    let chunks: Vec<&[u8]> = src.chunks(LZ_BLOCK_SIZE).collect();
+    let encoded: Vec<(u8, Vec<u8>)> = std::thread::scope(|s| {
+        let handles: Vec<_> = chunks
+            .iter()
+            .map(|&ch| {
+                s.spawn(move || {
+                    let c = compress_lz_block(ch);
+                    if !c.is_empty() && c.len() < ch.len() {
+                        (1u8, c)
+                    } else {
+                        (0u8, ch.to_vec())
+                    }
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap_or((0, Vec::new()))).collect()
+    });
+
+    let total: usize = encoded.iter().map(|(_, b)| 9 + b.len()).sum();
+    let mut out = Vec::with_capacity(5 + total);
+    out.push(1); // multi-block parallel LZ
+    out.extend_from_slice(&(chunks.len() as u32).to_le_bytes());
+    for (ch, (mode, blk)) in chunks.iter().zip(&encoded) {
+        out.extend_from_slice(&(ch.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(blk.len() as u32).to_le_bytes());
+        out.push(*mode);
+        out.extend_from_slice(blk);
+    }
+    out
+}
+
+/// Decompresses a `KAON-LZ` stream into `expected_len` bytes.
+pub fn decompress_lz(src: &[u8], expected_len: usize) -> Result<Vec<u8>, String> {
+    if expected_len == 0 {
+        return Ok(Vec::new());
+    }
+    if src.is_empty() {
+        return Err("empty KAON-LZ payload".into());
+    }
+    match src[0] {
+        0 => decompress_lz_block(&src[1..], expected_len),
+        1 => {
+            if src.len() < 5 {
+                return Err("truncated multi-block LZ header".into());
+            }
+            let num_blocks = u32::from_le_bytes(src[1..5].try_into().unwrap()) as usize;
+            let mut pos = 5usize;
+            let mut descs = Vec::with_capacity(num_blocks);
+            let mut total_orig = 0usize;
+            for _ in 0..num_blocks {
+                if pos + 9 > src.len() {
+                    return Err("truncated LZ block descriptor".into());
+                }
+                let orig = u32::from_le_bytes(src[pos..pos + 4].try_into().unwrap()) as usize;
+                let comp = u32::from_le_bytes(src[pos + 4..pos + 8].try_into().unwrap()) as usize;
+                let mode = src[pos + 8];
+                pos += 9;
+                if pos + comp > src.len() {
+                    return Err("truncated LZ block payload".into());
+                }
+                descs.push((total_orig, orig, mode, &src[pos..pos + comp]));
+                total_orig += orig;
+                pos += comp;
+            }
+            if total_orig != expected_len {
+                return Err("multi-block LZ total length mismatch".into());
+            }
+            let decoded: Vec<Result<Vec<u8>, String>> = std::thread::scope(|s| {
+                let handles: Vec<_> = descs
+                    .iter()
+                    .map(|&(_, orig, mode, slice)| {
+                        s.spawn(move || match mode {
+                            0 => {
+                                if slice.len() != orig {
+                                    Err("raw LZ block length mismatch".into())
+                                } else {
+                                    Ok(slice.to_vec())
+                                }
+                            }
+                            1 => decompress_lz_block(slice, orig),
+                            _ => Err("unknown LZ block mode".into()),
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_else(|_| Err("LZ worker panic".into())))
+                    .collect()
+            });
+            let mut out = Vec::with_capacity(expected_len);
+            for blk in decoded {
+                out.extend_from_slice(&blk?);
+            }
+            Ok(out)
+        }
+        _ => Err("unknown KAON-LZ mode".into()),
+    }
+}
+
 // ---------------------------------------------------------------------------
-// Reversible Binary Pre-Filters (BCJ x86-64 CALL/JMP & 4-Byte Planar Shuffle)
+// Reversible Binary Pre-Filters (BCJ x86-64, Shuffle4, Shuffle4+Delta)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -294,6 +489,7 @@ enum BlockFilter {
     None = 0,
     BcjX86 = 1,
     Shuffle4 = 2,
+    Shuffle4Delta = 3,
 }
 
 /// Reversible x86-64 BCJ filter: unconditionally converts 32-bit `CALL (0xE8)` / `JMP (0xE9)`
@@ -365,12 +561,43 @@ pub fn shuffle4_decode(src: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Fast heuristic to pick the best binary pre-filter for a block without compressing 3 times.
+/// Reversible 4-byte planar shuffle + per-plane delta for monotonic 32-bit DWARF/CodeView tables.
+pub fn shuffle4_delta_encode(src: &[u8]) -> Vec<u8> {
+    let mut out = shuffle4_encode(src);
+    let quads = src.len() / 4;
+    for plane in 0..4 {
+        let slice = &mut out[plane * quads..(plane + 1) * quads];
+        let mut prev = 0u8;
+        for b in slice.iter_mut() {
+            let cur = *b;
+            *b = cur.wrapping_sub(prev);
+            prev = cur;
+        }
+    }
+    out
+}
+
+/// Exact inverse of `shuffle4_delta_encode`.
+pub fn shuffle4_delta_decode(src: &[u8]) -> Vec<u8> {
+    let mut tmp = src.to_vec();
+    let quads = src.len() / 4;
+    for plane in 0..4 {
+        let slice = &mut tmp[plane * quads..(plane + 1) * quads];
+        let mut prev = 0u8;
+        for b in slice.iter_mut() {
+            prev = prev.wrapping_add(*b);
+            *b = prev;
+        }
+    }
+    shuffle4_decode(&tmp)
+}
+
+/// Fast heuristic to pick the best binary pre-filter for a block without multi-pass compression.
 fn detect_block_filter(block: &[u8]) -> BlockFilter {
     if block.len() < 1024 {
         return BlockFilter::None;
     }
-    let sample = &block[..block.len().min(8192)];
+    let sample = &block[..block.len().min(16384)];
     let mut e8_e9_hits = 0usize;
     let mut zero_lane_hits = [0usize; 4];
     for (i, &b) in sample.iter().enumerate() {
@@ -385,13 +612,25 @@ fn detect_block_filter(block: &[u8]) -> BlockFilter {
         }
     }
     let quads = sample.len() / 4;
-    // Strong stride-4 zero-lane asymmetry (e.g. relocation tables, 32-bit offsets, DWARF/CodeView structs)
     let max_z = *zero_lane_hits.iter().max().unwrap_or(&0);
     let min_z = *zero_lane_hits.iter().min().unwrap_or(&0);
-    if quads > 0 && max_z > quads / 2 && (max_z - min_z) > quads / 3 {
+    if quads > 64 && max_z > quads / 2 && (max_z - min_z) > quads / 3 {
+        // Distinguish monotonic offset tables (Shuffle4Delta) from general 32-bit structs (Shuffle4)
+        let mut small_delta = 0usize;
+        let mut prev_w = u32::from_le_bytes(sample[0..4].try_into().unwrap());
+        for q in 1..quads {
+            let w = u32::from_le_bytes(sample[q * 4..q * 4 + 4].try_into().unwrap());
+            let d = w.wrapping_sub(prev_w);
+            if d > 0 && d <= 256 {
+                small_delta += 1;
+            }
+            prev_w = w;
+        }
+        if small_delta > quads / 3 {
+            return BlockFilter::Shuffle4Delta;
+        }
         return BlockFilter::Shuffle4;
     }
-    // Dense x86-64 CALL/JMP instructions (`.text` in COFF `.obj` / ELF `.o` / PE `.dll`)
     if e8_e9_hits >= sample.len() / 256 {
         return BlockFilter::BcjX86;
     }
@@ -399,7 +638,102 @@ fn detect_block_filter(block: &[u8]) -> BlockFilter {
 }
 
 // ---------------------------------------------------------------------------
-// 8-Way Interleaved 12-bit rANS Entropy Coder (Zero-Dependency, Flat 4096 LUT)
+// Packed Bitstream for Raw Extra Offset Bits
+// ---------------------------------------------------------------------------
+
+struct BitWriter {
+    buf: Vec<u8>,
+    acc: u64,
+    nbits: u32,
+}
+
+impl BitWriter {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(cap),
+            acc: 0,
+            nbits: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn write(&mut self, val: u32, bits: u32) {
+        if bits == 0 {
+            return;
+        }
+        self.acc |= (val as u64) << self.nbits;
+        self.nbits += bits;
+        while self.nbits >= 32 {
+            self.buf.extend_from_slice(&(self.acc as u32).to_le_bytes());
+            self.acc >>= 32;
+            self.nbits -= 32;
+        }
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        while self.nbits > 0 {
+            self.buf.push(self.acc as u8);
+            self.acc >>= 8;
+            self.nbits = self.nbits.saturating_sub(8);
+        }
+        self.buf
+    }
+}
+
+struct BitReader<'a> {
+    src: &'a [u8],
+    pos: usize,
+    acc: u64,
+    nbits: u32,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(src: &'a [u8]) -> Self {
+        Self {
+            src,
+            pos: 0,
+            acc: 0,
+            nbits: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn refill(&mut self) {
+        while self.nbits <= 56 && self.pos < self.src.len() {
+            if self.pos + 4 <= self.src.len() && self.nbits <= 32 {
+                let w = u32::from_le_bytes(self.src[self.pos..self.pos + 4].try_into().unwrap());
+                self.acc |= (w as u64) << self.nbits;
+                self.nbits += 32;
+                self.pos += 4;
+            } else {
+                self.acc |= (self.src[self.pos] as u64) << self.nbits;
+                self.nbits += 8;
+                self.pos += 1;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn read(&mut self, bits: u32) -> Result<u32, String> {
+        if bits == 0 {
+            return Ok(0);
+        }
+        if self.nbits < bits {
+            self.refill();
+            if self.nbits < bits {
+                return Err("truncated offset bitstream".into());
+            }
+        }
+        let mask = (1u64 << bits) - 1;
+        let val = (self.acc & mask) as u32;
+        self.acc >>= bits;
+        self.nbits -= bits;
+        Ok(val)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8-Way Interleaved 12-bit rANS (Division-Free Encode + Single-Load u32 LUT Decode)
 // ---------------------------------------------------------------------------
 
 fn normalize_freqs(counts: &[u32; 256], total: usize) -> ([u16; 256], [u16; 256]) {
@@ -421,7 +755,6 @@ fn normalize_freqs(counts: &[u32; 256], total: usize) -> ([u16; 256], [u16; 256]
         }
     }
 
-    // Adjust rounding error to hit exact sum `RANS_M` (4096).
     while assigned > RANS_M {
         let mut best = max_sym;
         let mut best_f = freqs[max_sym];
@@ -451,7 +784,7 @@ fn normalize_freqs(counts: &[u32; 256], total: usize) -> ([u16; 256], [u16; 256]
     (freqs, cum)
 }
 
-/// Encodes `src` using 8-way interleaved 12-bit rANS. Returns `None` if incompressible.
+/// Encodes `src` using division-free 8-way interleaved 12-bit rANS. Returns `None` if incompressible.
 pub fn rans8_encode(src: &[u8]) -> Option<Vec<u8>> {
     if src.len() < 64 {
         return None;
@@ -462,9 +795,8 @@ pub fn rans8_encode(src: &[u8]) -> Option<Vec<u8>> {
     }
     let unique = counts.iter().filter(|&&c| c > 0).count();
     if unique <= 1 {
-        // Single-byte RLE fast encoding: tag=2, byte, len
         let mut out = Vec::with_capacity(6);
-        out.push(2);
+        out.push(2); // RLE tag
         out.push(src[0]);
         out.extend_from_slice(&(src.len() as u32).to_le_bytes());
         return Some(out);
@@ -472,7 +804,17 @@ pub fn rans8_encode(src: &[u8]) -> Option<Vec<u8>> {
 
     let (freqs, cum) = normalize_freqs(&counts, src.len());
 
-    // Encode in reverse across 8 interleaved lanes so forward decode visits indices 0..src.len().
+    // Precompute exact reciprocal multipliers for division-free rANS encode (`x < 524288 * f < 2^31`).
+    let mut rcp = [0u64; 256];
+    let mut x_max_tbl = [0u32; 256];
+    for s in 0..256 {
+        let f = freqs[s] as u32;
+        if f > 0 {
+            rcp[s] = (1u64 << 32) / (f as u64);
+            x_max_tbl[s] = ((RANS_L >> RANS_BITS) << 8) * f;
+        }
+    }
+
     let mut states = [RANS_L; 8];
     let mut rev_bytes: Vec<u8> = Vec::with_capacity(src.len());
 
@@ -482,15 +824,21 @@ pub fn rans8_encode(src: &[u8]) -> Option<Vec<u8>> {
         let f = freqs[sym] as u32;
         let c = cum[sym] as u32;
         let mut x = states[lane];
-        let x_max = ((RANS_L >> RANS_BITS) << 8) * f;
+        let x_max = x_max_tbl[sym];
         while x >= x_max {
             rev_bytes.push((x & 0xFF) as u8);
             x >>= 8;
         }
-        states[lane] = ((x / f) << RANS_BITS) + (x % f) + c;
+        // Division-free exact `(x / f, x % f)` via floor reciprocal + branchless correction
+        let mut q = ((x as u64).wrapping_mul(rcp[sym]) >> 32) as u32;
+        let mut r = x.wrapping_sub(q.wrapping_mul(f));
+        if r >= f {
+            q += 1;
+            r -= f;
+        }
+        states[lane] = (q << RANS_BITS) + r + c;
     }
 
-    // Header: tag(1) | unique_count(u16) | [sym(u8), freq(u16)]* | 8*state(u32) | reversed byte stream
     let header_est = 1 + 2 + unique * 3 + 32;
     if header_est + rev_bytes.len() >= src.len() {
         return None;
@@ -513,7 +861,7 @@ pub fn rans8_encode(src: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Decodes an 8-way interleaved 12-bit rANS stream into `expected_len` bytes.
+/// Decodes an 8-way interleaved 12-bit rANS stream using a single-load packed `u32` LUT (16 KiB L1-resident).
 pub fn rans8_decode(src: &[u8], expected_len: usize) -> Result<Vec<u8>, String> {
     if expected_len == 0 {
         return Ok(Vec::new());
@@ -549,17 +897,20 @@ pub fn rans8_decode(src: &[u8], expected_len: usize) -> Result<Vec<u8>, String> 
                 freqs[s] = f;
                 pos += 3;
             }
-            let mut cum = [0u16; 256];
-            let mut lut = [0u8; RANS_M as usize];
+            // Single-load packed LUT: bits 0..8 = sym, bits 8..20 = freq, bits 20..32 = slot - cum[sym]
+            let mut lut = [0u32; RANS_M as usize];
             let mut acc = 0usize;
             for s in 0..256 {
-                cum[s] = acc as u16;
                 let f = freqs[s] as usize;
+                if f == 0 {
+                    continue;
+                }
                 if acc + f > RANS_M as usize {
                     return Err("corrupt rANS frequency sum".into());
                 }
-                for slot in acc..acc + f {
-                    lut[slot] = s as u8;
+                let base_entry = (s as u32) | ((f as u32) << 8);
+                for rem in 0..f {
+                    lut[acc + rem] = base_entry | ((rem as u32) << 20);
                 }
                 acc += f;
             }
@@ -569,27 +920,27 @@ pub fn rans8_decode(src: &[u8], expected_len: usize) -> Result<Vec<u8>, String> 
 
             let mut states = [0u32; 8];
             for lane in 0..8 {
-                states[lane] = u32::from_le_bytes([src[pos], src[pos + 1], src[pos + 2], src[pos + 3]]);
+                states[lane] = u32::from_le_bytes(src[pos..pos + 4].try_into().unwrap());
                 pos += 4;
             }
 
             let mask = RANS_M - 1;
             let mut out = vec![0u8; expected_len];
             let mut ip = pos;
+            let slen = src.len();
 
-            // Main 8-way unrolled loop saturates OOO CPU execution ports.
             let full_groups = expected_len / 8;
             for g in 0..full_groups {
                 let base = g * 8;
+                let dst = &mut out[base..base + 8];
                 for lane in 0..8 {
                     let x = states[lane];
-                    let slot = (x & mask) as usize;
-                    let sym = lut[slot];
-                    out[base + lane] = sym;
-                    let f = freqs[sym as usize] as u32;
-                    let c = cum[sym as usize] as u32;
-                    let mut nx = f * (x >> RANS_BITS) + (slot as u32 - c);
-                    while nx < RANS_L && ip < src.len() {
+                    let e = lut[(x & mask) as usize];
+                    dst[lane] = e as u8;
+                    let f = (e >> 8) & 0xFFF;
+                    let rem = e >> 20;
+                    let mut nx = f.wrapping_mul(x >> RANS_BITS).wrapping_add(rem);
+                    while nx < RANS_L && ip < slen {
                         nx = (nx << 8) | (src[ip] as u32);
                         ip += 1;
                     }
@@ -599,13 +950,12 @@ pub fn rans8_decode(src: &[u8], expected_len: usize) -> Result<Vec<u8>, String> 
             for idx in (full_groups * 8)..expected_len {
                 let lane = idx & 7;
                 let x = states[lane];
-                let slot = (x & mask) as usize;
-                let sym = lut[slot];
-                out[idx] = sym;
-                let f = freqs[sym as usize] as u32;
-                let c = cum[sym as usize] as u32;
-                let mut nx = f * (x >> RANS_BITS) + (slot as u32 - c);
-                while nx < RANS_L && ip < src.len() {
+                let e = lut[(x & mask) as usize];
+                out[idx] = e as u8;
+                let f = (e >> 8) & 0xFFF;
+                let rem = e >> 20;
+                let mut nx = f.wrapping_mul(x >> RANS_BITS).wrapping_add(rem);
+                while nx < RANS_L && ip < slen {
                     nx = (nx << 8) | (src[ip] as u32);
                     ip += 1;
                 }
@@ -618,7 +968,7 @@ pub fn rans8_decode(src: &[u8], expected_len: usize) -> Result<Vec<u8>, String> 
 }
 
 // ---------------------------------------------------------------------------
-// Codec 2: KAON-DEEP (Adaptive Binary Filter + Lazy Split-Stream LZ77 + 8-Way rANS)
+// Codec 2: KAON-DEEP (Adaptive Filter + 4-Way Repeat-Offset Split-LZ77 + rANS8)
 // ---------------------------------------------------------------------------
 
 fn write_substream(dst: &mut Vec<u8>, raw: &[u8]) {
@@ -640,9 +990,9 @@ fn read_substream(src: &[u8], pos: &mut usize) -> Result<Vec<u8>, String> {
     if *pos + 9 > src.len() {
         return Err("truncated substream header".into());
     }
-    let orig_len = u32::from_le_bytes([src[*pos], src[*pos + 1], src[*pos + 2], src[*pos + 3]]) as usize;
+    let orig_len = u32::from_le_bytes(src[*pos..*pos + 4].try_into().unwrap()) as usize;
     let mode = src[*pos + 4];
-    let comp_len = u32::from_le_bytes([src[*pos + 5], src[*pos + 6], src[*pos + 7], src[*pos + 8]]) as usize;
+    let comp_len = u32::from_le_bytes(src[*pos + 5..*pos + 9].try_into().unwrap()) as usize;
     *pos += 9;
     if *pos + comp_len > src.len() {
         return Err("truncated substream payload".into());
@@ -656,8 +1006,88 @@ fn read_substream(src: &[u8], pos: &mut usize) -> Result<Vec<u8>, String> {
     }
 }
 
-/// Compresses a single block (<= 256 KiB) with adaptive filter + lazy split-stream LZ77 + 8-way rANS.
-/// Returns `[mode(u8), filter(u8), payload...]` where mode: 0=RAW, 1=KAON-LZ, 2=SPLIT-LZ77+rANS.
+#[inline(always)]
+fn offset_cost_bits(dist: usize, rep: &[usize; 3]) -> i32 {
+    if dist == rep[0] {
+        0
+    } else if dist == rep[1] || dist == rep[2] {
+        1
+    } else {
+        3 + (31 - (dist as u32).leading_zeros()) as i32
+    }
+}
+
+#[inline(always)]
+fn find_best_match(
+    work: &[u8],
+    ip: usize,
+    buckets: &[[u32; 4]],
+    rep: &[usize; 3],
+) -> (usize, usize, i32) {
+    let mut best_dist = 0usize;
+    let mut best_len = 0usize;
+    let mut best_score = 0i32;
+
+    // 1. Check 3 repeat offsets first (min match 3, near-zero offset bit cost!)
+    for (ri, &rdist) in rep.iter().enumerate() {
+        if rdist > 0 && rdist <= ip {
+            let prev = ip - rdist;
+            if work[prev] == work[ip]
+                && work[prev + 1] == work[ip + 1]
+                && work[prev + 2] == work[ip + 2]
+            {
+                let mlen = match_len_from(work, prev, ip, 3);
+                let cost = if ri == 0 { 0 } else { 1 };
+                let score = (mlen as i32) * 8 - cost;
+                if score > best_score {
+                    best_score = score;
+                    best_len = mlen;
+                    best_dist = rdist;
+                }
+            }
+        }
+    }
+
+    // 2. Check 4-way associative hash bucket for 4-byte matches across full 512 KiB window
+    if ip + 4 <= work.len() && best_len < 128 {
+        let h = hash4(work, ip, DEEP_HASH_BITS);
+        let cur4 = read_u32_ne(work, ip);
+        let slot = &buckets[h];
+        for &prev1 in slot {
+            if prev1 == 0 {
+                break;
+            }
+            let prev = (prev1 - 1) as usize;
+            let dist = ip - prev;
+            if dist == 0 || dist > DEEP_MAX_DISTANCE {
+                continue;
+            }
+            if read_u32_ne(work, prev) == cur4 {
+                let mlen = match_len_from(work, prev, ip, 4);
+                let score = (mlen as i32) * 8 - offset_cost_bits(dist, rep);
+                if score > best_score {
+                    best_score = score;
+                    best_len = mlen;
+                    best_dist = dist;
+                }
+            }
+        }
+    }
+
+    (best_dist, best_len, best_score)
+}
+
+#[inline(always)]
+fn insert_hash(buckets: &mut [[u32; 4]], work: &[u8], pos: usize) {
+    let h = hash4(work, pos, DEEP_HASH_BITS);
+    let slot = &mut buckets[h];
+    slot[3] = slot[2];
+    slot[2] = slot[1];
+    slot[1] = slot[0];
+    slot[0] = (pos + 1) as u32;
+}
+
+/// Compresses a single block (<= 512 KiB) with adaptive filter + 4-way repeat-offset split-LZ77 + rANS8.
 fn compress_deep_block(block: &[u8]) -> Vec<u8> {
     let filter = detect_block_filter(block);
     let transformed_owned;
@@ -673,79 +1103,88 @@ fn compress_deep_block(block: &[u8]) -> Vec<u8> {
             transformed_owned = shuffle4_encode(block);
             &transformed_owned
         }
+        BlockFilter::Shuffle4Delta => {
+            transformed_owned = shuffle4_delta_encode(block);
+            &transformed_owned
+        }
     };
 
-    // Lazy Split-Stream LZ77 (5 homogeneous sub-streams)
-    let mut literals: Vec<u8> = Vec::with_capacity(work.len() / 2);
     let mut tokens: Vec<u8> = Vec::with_capacity(work.len() / 8);
-    let mut off_lo: Vec<u8> = Vec::with_capacity(work.len() / 8);
-    let mut off_hi: Vec<u8> = Vec::with_capacity(work.len() / 8);
+    let mut literals: Vec<u8> = Vec::with_capacity(work.len() / 2);
+    let mut off_codes: Vec<u8> = Vec::with_capacity(work.len() / 8);
     let mut extras: Vec<u8> = Vec::with_capacity(work.len() / 32);
+    let mut off_bits = BitWriter::with_capacity(work.len() / 6);
 
-    let mut table = vec![u32::MAX; DEEP_HASH_SIZE];
+    let mut buckets = vec![[0u32; 4]; DEEP_BUCKETS]; // 256 KiB (fits in L2 cache)
+    let mut rep = [1usize, 4usize, 8usize];
     let mut anchor = 0usize;
     let mut ip = 0usize;
-    let limit = work.len().saturating_sub(MIN_MATCH);
+    let limit = work.len().saturating_sub(4);
 
     while ip < limit {
-        let h = hash4(work, ip, DEEP_HASH_BITS);
-        let prev = table[h];
-        table[h] = ip as u32;
+        let (mut best_dist, mut best_len, best_score) = find_best_match(work, ip, &buckets, &rep);
+        insert_hash(&mut buckets, work, ip);
 
-        let mut best_prev = prev;
-        let mut best_len = 0usize;
-        if prev != u32::MAX
-            && (ip - prev as usize) <= MAX_DISTANCE
-            && (ip - prev as usize) > 0
-            && work[prev as usize..prev as usize + 4] == work[ip..ip + 4]
-        {
-            best_len = match_len_fast(work, prev as usize, ip);
-        }
-
-        if best_len == 0 {
+        if best_len < DEEP_MIN_MATCH {
             ip += 1;
             continue;
         }
 
-        // Lazy evaluation: check if `ip + 1` has a strictly longer match (improves ratio 4-8%).
+        // Cost-scored lazy matching at `ip + 1`
         if ip + 1 < limit && best_len < 64 {
-            let h2 = hash4(work, ip + 1, DEEP_HASH_BITS);
-            let prev2 = table[h2];
-            if prev2 != u32::MAX
-                && (ip + 1 - prev2 as usize) <= MAX_DISTANCE
-                && (ip + 1 - prev2 as usize) > 0
-                && work[prev2 as usize..prev2 as usize + 4] == work[ip + 1..ip + 5]
-            {
-                let len2 = match_len_fast(work, prev2 as usize, ip + 1);
-                if len2 > best_len + 1 {
-                    table[h2] = (ip + 1) as u32;
-                    ip += 1;
-                    best_prev = prev2;
-                    best_len = len2;
-                }
+            let (d2, l2, s2) = find_best_match(work, ip + 1, &buckets, &rep);
+            if l2 >= DEEP_MIN_MATCH && s2 > best_score + 6 {
+                insert_hash(&mut buckets, work, ip + 1);
+                ip += 1;
+                best_dist = d2;
+                best_len = l2;
             }
         }
 
-        let dist = ip - best_prev as usize;
         let lit_len = ip - anchor;
         let tok_lit = lit_len.min(15);
-        let tok_mat = (best_len - MIN_MATCH).min(15);
+        let tok_mat = (best_len - DEEP_MIN_MATCH).min(15);
         tokens.push(((tok_lit as u8) << 4) | (tok_mat as u8));
         if lit_len >= 15 {
             write_ext_len(&mut extras, lit_len - 15);
         }
         literals.extend_from_slice(&work[anchor..ip]);
-        off_lo.push((dist & 0xFF) as u8);
-        off_hi.push((dist >> 8) as u8);
-        if best_len - MIN_MATCH >= 15 {
-            write_ext_len(&mut extras, best_len - MIN_MATCH - 15);
+
+        // Encode repeat-offset or log-coded distance
+        if best_dist == rep[0] {
+            off_codes.push(0);
+        } else if best_dist == rep[1] {
+            off_codes.push(1);
+            rep.swap(0, 1);
+        } else if best_dist == rep[2] {
+            off_codes.push(2);
+            rep = [rep[2], rep[0], rep[1]];
+        } else {
+            let nbits = 31 - (best_dist as u32).leading_zeros();
+            off_codes.push((3 + nbits) as u8);
+            if nbits > 0 {
+                let extra = (best_dist as u32) & ((1u32 << nbits) - 1);
+                off_bits.write(extra, nbits);
+            }
+            rep = [best_dist, rep[0], rep[1]];
         }
 
-        ip += best_len;
-        anchor = ip;
-        if ip < limit && ip >= 2 {
-            table[hash4(work, ip - 2, DEEP_HASH_BITS)] = (ip - 2) as u32;
+        if best_len - DEEP_MIN_MATCH >= 15 {
+            write_ext_len(&mut extras, best_len - DEEP_MIN_MATCH - 15);
         }
+
+        let next_ip = ip + best_len;
+        // Sparse hash updates inside matched region for better future match density
+        if next_ip < limit {
+            if ip + 1 < next_ip {
+                insert_hash(&mut buckets, work, ip + 1);
+            }
+            if next_ip >= 2 && next_ip - 2 > ip + 1 {
+                insert_hash(&mut buckets, work, next_ip - 2);
+            }
+        }
+        ip = next_ip;
+        anchor = ip;
     }
 
     // Trailing literals
@@ -757,20 +1196,22 @@ fn compress_deep_block(block: &[u8]) -> Vec<u8> {
     }
     literals.extend_from_slice(&work[anchor..]);
 
+    let raw_bits = off_bits.finish();
+
     let mut deep_out = Vec::with_capacity(block.len() / 2 + 64);
-    deep_out.push(2); // block mode = SPLIT-LZ77 + 8-way rANS
+    deep_out.push(2); // block mode = SPLIT-LZ77 + RepeatOff + rANS8
     deep_out.push(filter as u8);
     write_substream(&mut deep_out, &tokens);
     write_substream(&mut deep_out, &literals);
-    write_substream(&mut deep_out, &off_lo);
-    write_substream(&mut deep_out, &off_hi);
+    write_substream(&mut deep_out, &off_codes);
     write_substream(&mut deep_out, &extras);
+    deep_out.extend_from_slice(&(raw_bits.len() as u32).to_le_bytes());
+    deep_out.extend_from_slice(&raw_bits);
 
     if deep_out.len() < block.len() {
         return deep_out;
     }
 
-    // Fallback: try raw (incompressible block)
     let mut raw_out = Vec::with_capacity(2 + block.len());
     raw_out.push(0);
     raw_out.push(0);
@@ -792,19 +1233,28 @@ fn decompress_deep_block(src: &[u8], expected_len: usize) -> Result<Vec<u8>, Str
             }
             Ok(body.to_vec())
         }
-        1 => decompress_lz(body, expected_len),
         2 => {
             let mut pos = 0;
             let tokens = read_substream(body, &mut pos)?;
             let literals = read_substream(body, &mut pos)?;
-            let off_lo = read_substream(body, &mut pos)?;
-            let off_hi = read_substream(body, &mut pos)?;
+            let off_codes = read_substream(body, &mut pos)?;
             let extras = read_substream(body, &mut pos)?;
+            if pos + 4 > body.len() {
+                return Err("truncated off_bits length".into());
+            }
+            let bits_len = u32::from_le_bytes(body[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            if pos + bits_len > body.len() {
+                return Err("truncated off_bits payload".into());
+            }
+            let mut bit_reader = BitReader::new(&body[pos..pos + bits_len]);
 
-            let mut out = Vec::with_capacity(expected_len);
+            let mut out = vec![0u8; expected_len];
+            let mut op = 0usize;
             let mut lit_i = 0usize;
             let mut off_i = 0usize;
             let mut ext_i = 0usize;
+            let mut rep = [1usize, 4usize, 8usize];
 
             let read_ext = |ext: &[u8], idx: &mut usize| -> Result<usize, String> {
                 let mut total = 0usize;
@@ -821,47 +1271,61 @@ fn decompress_deep_block(src: &[u8], expected_len: usize) -> Result<Vec<u8>, Str
                 }
             };
 
+            let num_tokens = tokens.len();
             for (ti, &tok) in tokens.iter().enumerate() {
                 let mut lit_len = (tok >> 4) as usize;
                 if lit_len == 15 {
                     lit_len += read_ext(&extras, &mut ext_i)?;
                 }
-                if lit_i + lit_len > literals.len() {
+                if lit_i + lit_len > literals.len() || op + lit_len > expected_len {
                     return Err("truncated split literals".into());
                 }
-                out.extend_from_slice(&literals[lit_i..lit_i + lit_len]);
+                out[op..op + lit_len].copy_from_slice(&literals[lit_i..lit_i + lit_len]);
                 lit_i += lit_len;
+                op += lit_len;
 
-                if ti + 1 == tokens.len() && off_i >= off_lo.len() {
+                if ti + 1 == num_tokens && off_i >= off_codes.len() {
                     break;
                 }
-                if off_i >= off_lo.len() || off_i >= off_hi.len() {
-                    return Err("truncated split offsets".into());
+                if off_i >= off_codes.len() {
+                    return Err("truncated split off_codes".into());
                 }
-                let dist = (off_lo[off_i] as usize) | ((off_hi[off_i] as usize) << 8);
+                let code = off_codes[off_i];
                 off_i += 1;
-                if dist == 0 || dist > out.len() {
+                let dist = match code {
+                    0 => rep[0],
+                    1 => {
+                        rep.swap(0, 1);
+                        rep[0]
+                    }
+                    2 => {
+                        rep = [rep[2], rep[0], rep[1]];
+                        rep[0]
+                    }
+                    c if c <= 22 => {
+                        let nbits = (c - 3) as u32;
+                        let extra = bit_reader.read(nbits)? as usize;
+                        let d = (1usize << nbits) | extra;
+                        rep = [d, rep[0], rep[1]];
+                        d
+                    }
+                    _ => return Err("invalid offset code".into()),
+                };
+                if dist == 0 || dist > op {
                     return Err("invalid split match offset".into());
                 }
-                let mut mlen = (tok & 0x0f) as usize + MIN_MATCH;
+                let mut mlen = (tok & 0x0f) as usize + DEEP_MIN_MATCH;
                 if (tok & 0x0f) == 15 {
                     mlen += read_ext(&extras, &mut ext_i)?;
                 }
-                if out.len() + mlen > expected_len {
+                if op + mlen > expected_len {
                     return Err("split output exceeds expected length".into());
                 }
-                if dist >= mlen {
-                    let start = out.len() - dist;
-                    out.extend_from_within(start..start + mlen);
-                } else {
-                    for _ in 0..mlen {
-                        let b = out[out.len() - dist];
-                        out.push(b);
-                    }
-                }
+                copy_match_fast(&mut out, op, dist, mlen);
+                op += mlen;
             }
-            if out.len() != expected_len {
-                return Err(format!("deep block length mismatch: got {}, expected {expected_len}", out.len()));
+            if op != expected_len {
+                return Err(format!("deep block length mismatch: got {op}, expected {expected_len}"));
             }
             match filter {
                 0 => Ok(out),
@@ -870,6 +1334,7 @@ fn decompress_deep_block(src: &[u8], expected_len: usize) -> Result<Vec<u8>, Str
                     Ok(out)
                 }
                 2 => Ok(shuffle4_decode(&out)),
+                3 => Ok(shuffle4_delta_decode(&out)),
                 _ => Err("unknown block filter".into()),
             }
         }
@@ -877,7 +1342,7 @@ fn decompress_deep_block(src: &[u8], expected_len: usize) -> Result<Vec<u8>, Str
     }
 }
 
-/// Parallel multi-block `KAON-DEEP` compressor (256 KiB independent blocks).
+/// Parallel multi-block `KAON-DEEP` compressor (512 KiB independent blocks).
 pub fn compress_deep(src: &[u8]) -> Vec<u8> {
     if src.is_empty() {
         return Vec::new();
@@ -914,15 +1379,15 @@ pub fn decompress_deep(src: &[u8], expected_len: usize) -> Result<Vec<u8>, Strin
     if src.len() < 4 {
         return Err("truncated deep container".into());
     }
-    let num_blocks = u32::from_le_bytes([src[0], src[1], src[2], src[3]]) as usize;
+    let num_blocks = u32::from_le_bytes(src[0..4].try_into().unwrap()) as usize;
     let mut pos = 4usize;
     let mut descriptors = Vec::with_capacity(num_blocks);
     for _ in 0..num_blocks {
         if pos + 8 > src.len() {
             return Err("truncated deep block descriptor".into());
         }
-        let orig = u32::from_le_bytes([src[pos], src[pos + 1], src[pos + 2], src[pos + 3]]) as usize;
-        let comp = u32::from_le_bytes([src[pos + 4], src[pos + 5], src[pos + 6], src[pos + 7]]) as usize;
+        let orig = u32::from_le_bytes(src[pos..pos + 4].try_into().unwrap()) as usize;
+        let comp = u32::from_le_bytes(src[pos + 4..pos + 8].try_into().unwrap()) as usize;
         pos += 8;
         if pos + comp > src.len() {
             return Err("truncated deep block slice".into());
@@ -954,12 +1419,12 @@ pub fn decompress_deep(src: &[u8], expected_len: usize) -> Result<Vec<u8>, Strin
 }
 
 // ---------------------------------------------------------------------------
-// KCAS v2 Container Encoding / Decoding
+// KCAS v3 Container Encoding / Decoding
 // ---------------------------------------------------------------------------
 
-/// Encodes a payload into a checksummed `KCAS` v2 container using the selected `CompressionProfile`.
+/// Encodes a payload into a checksummed `KCAS` v3 container using the selected `CompressionProfile`.
 pub fn encode_kcas_profile(raw: &[u8], profile: CompressionProfile) -> Vec<u8> {
-    let checksum = fnv1a_64(raw);
+    let checksum = khash64(raw);
     let (codec, body) = if raw.len() < 64 || profile == CompressionProfile::Off {
         (CODEC_RAW, Vec::new())
     } else {
@@ -997,7 +1462,7 @@ pub fn encode_kcas_profile(raw: &[u8], profile: CompressionProfile) -> Vec<u8> {
     out
 }
 
-/// Encodes a payload into a checksummed `KCAS` container (`Auto` when `compress == true`, else `Off`).
+/// Encodes a payload into a checksummed `KCAS` v3 container (`Auto` when `compress == true`, else `Off`).
 pub fn encode_kcas(raw: &[u8], compress: bool) -> Vec<u8> {
     let profile = if compress {
         CompressionProfile::from_env()
@@ -1007,7 +1472,7 @@ pub fn encode_kcas(raw: &[u8], compress: bool) -> Vec<u8> {
     encode_kcas_profile(raw, profile)
 }
 
-/// Decodes and verifies a `KCAS` v2 container.
+/// Decodes and verifies a `KCAS` v3 container.
 pub fn decode_kcas(data: &[u8]) -> Result<Vec<u8>, String> {
     if data.len() < HEADER_LEN || &data[0..4] != MAGIC {
         return Err("invalid KCAS header".into());
@@ -1030,7 +1495,7 @@ pub fn decode_kcas(data: &[u8]) -> Result<Vec<u8>, String> {
     if raw.len() != orig_len {
         return Err(format!("KCAS length mismatch: {} vs {orig_len}", raw.len()));
     }
-    if fnv1a_64(&raw) != expected_hash {
+    if khash64(&raw) != expected_hash {
         return Err("KCAS checksum mismatch (corrupt cache entry)".into());
     }
     Ok(raw)
@@ -1064,7 +1529,7 @@ impl CasStore {
     }
 
     pub fn action_key(cmd_hash: u64, inputs: &[(String, u64)], outputs: &[String]) -> String {
-        let mut s = format!("kaon-cas-v2:{cmd_hash:016x}\n");
+        let mut s = format!("kaon-cas-v3:{cmd_hash:016x}\n");
         for (p, h) in inputs {
             s.push_str(p);
             s.push(':');
@@ -1180,9 +1645,8 @@ mod tests {
 
     #[test]
     fn deep_codec_beats_lz_on_dwarf_and_x86_obj_patterns() {
-        // Synthetic 64 KiB COFF/DWARF-like relocation + x86 CALL payload
         let mut data = Vec::with_capacity(64 * 1024);
-        // 32 KiB structured 32-bit DWARF/relocation table
+        // 32 KiB monotonic 32-bit DWARF/relocation table
         for i in 0u32..8192 {
             data.extend_from_slice(&(i * 4).to_le_bytes());
         }
@@ -1211,13 +1675,11 @@ mod tests {
 
     #[test]
     fn rans8_and_binary_filters_roundtrip_exact() {
-        // 8-way rANS roundtrip across multiple sizes (including non-multiples of 8)
         let sample = b"The quick brown fox jumps over the lazy dog. ".repeat(17);
         let enc = rans8_encode(&sample).unwrap();
         assert!(enc.len() < sample.len());
         assert_eq!(rans8_decode(&enc, sample.len()).unwrap(), sample);
 
-        // BCJ x86 roundtrip
         let mut code = vec![0x55, 0x48, 0x89, 0xE5, 0xE8, 0x10, 0x00, 0x00, 0x00, 0xE9, 0xF0, 0xFF, 0xFF, 0xFF, 0xC3];
         let orig = code.clone();
         bcj_x86_encode(&mut code);
@@ -1225,10 +1687,12 @@ mod tests {
         bcj_x86_decode(&mut code);
         assert_eq!(code, orig);
 
-        // Shuffle4 roundtrip
         let s_orig: Vec<u8> = (0u8..103).collect();
         let sh = shuffle4_encode(&s_orig);
         assert_eq!(shuffle4_decode(&sh), s_orig);
+
+        let shd = shuffle4_delta_encode(&s_orig);
+        assert_eq!(shuffle4_delta_decode(&shd), s_orig);
     }
 
     #[test]
