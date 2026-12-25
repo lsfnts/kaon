@@ -1,0 +1,320 @@
+//! Runs Kaon on whole projects. Those that compile need Clang and Shuriken in `PATH`, and are skipped without them.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+struct Project {
+    dir: PathBuf,
+}
+
+impl Project {
+    fn new(name: &str, files: &[(&str, &str)]) -> Self {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        let p = Project { dir };
+        for (f, text) in files {
+            p.write(f, text);
+        }
+        p
+    }
+
+    fn write(&self, file: &str, text: &str) {
+        let path = self.dir.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn read(&self, file: &str) -> String {
+        std::fs::read_to_string(self.dir.join(file)).unwrap_or_else(|e| panic!("{file}: {e}"))
+    }
+
+    fn kaon(&self, args: &[&str], env: &[(&str, &str)]) -> (bool, String) {
+        kaon(&self.dir, args, env)
+    }
+
+    fn ok(&self, args: &[&str]) -> String {
+        self.ok_env(args, &[])
+    }
+
+    fn ok_env(&self, args: &[&str], env: &[(&str, &str)]) -> String {
+        let (ok, out) = self.kaon(args, env);
+        assert!(ok, "kaon {args:?} failed:\n{out}");
+        out
+    }
+}
+
+fn kaon(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> (bool, String) {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_kaon"));
+    c.args(args).current_dir(dir).env("CC", "clang").env("CXX", "clang++").env("NO_COLOR", "1");
+    let o = c.envs(env.iter().copied()).output().unwrap();
+    (o.status.success(), String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr))
+}
+
+fn has(program: &str) -> bool {
+    Command::new(program).arg("--version").output().is_ok_and(|o| o.status.success())
+}
+
+fn can_build() -> bool {
+    let ok = has("clang") && has("clang++") && has("shuriken");
+    if !ok {
+        eprintln!("skipped: needs clang and shuriken");
+    }
+    ok
+}
+
+/// How often something was built, from the output of `compile`.
+fn count(out: &str, what: &str) -> usize {
+    out.lines().filter(|l| l.starts_with('[') && l.contains(what)).count()
+}
+
+#[test]
+fn language() {
+    let p = Project::new(
+        "language",
+        &[
+            (
+                "meson.build",
+                r#"project('language', version: '1.2.3', default_options: {'list': 'a,b'})
+assert(meson.project_version().version_compare('>=1.2') and not '1.10'.version_compare('<1.9'))
+assert(get_option('list') == ['a', 'b'] and get_option('feature').auto() and get_option('number') == 7)
+assert('@0@ @1@'.format('a', [1, 'b', true]) == 'a [1, \'b\', true]')
+assert(['a', 'b', 'c'].slice(step: -1) == ['c', 'b', 'a'] and 'x' / '/y' == '/y' and '/x' / '' == '/x/')
+assert(-7 / 2 == -4 and -7 % 2 == 1 and 0x10 == 16 and 5.to_string(fill: 3) == '005')
+d = {'b': 1} + {'a': 2, 'b': 3}
+assert(d.keys() == ['a', 'b'] and d['b'] == 3 and d.get('c', 9) == 9 and 'a' in d and 'c' not in d)
+n = 0
+foreach k, v : d
+  if v == 2
+    continue
+  endif
+  n += v
+endforeach
+assert(n == 3)
+x = disabler()
+if x
+  error('a disabler is not true')
+else
+  error('nor false')
+endif
+assert(is_disabler([x][0]) and not x.found() and is_disabler(files(x)))
+copy = configuration_data({'A': 1})
+other = copy
+other.set('A', 2)
+assert(copy.get('A') == 1)
+name = 'f'
+assert(f'@name@@@name@@' == 'f@f@')
+subdir('sub')
+assert(from_sub == 'sub')
+subdir_done()
+error('not reached')
+"#,
+            ),
+            (
+                "meson.options",
+                "option('list', type: 'array', choices: ['a', 'b', 'c'])\noption('feature', type: 'feature')\n\
+                 option('number', type: 'integer', value: 7, min: 1, max: 9)\n",
+            ),
+            ("sub/meson.build", "from_sub = meson.current_source_dir().split('/')[-1]\n"),
+        ],
+    );
+    p.ok(&["setup", "build"]);
+    let (ok, out) = p.kaon(&["setup", "build", "-Dnumber=10"], &[]);
+    assert!(!ok && out.contains("option `number`"), "{out}");
+    let (ok, out) = p.kaon(&["setup", "build", "-Dnope=1"], &[]);
+    assert!(!ok && out.contains("unknown option `nope`"), "{out}");
+}
+
+#[test]
+fn errors_say_where() {
+    let p = Project::new("errors", &[]);
+    for (text, message) in [
+        ("project('x')\n\nfoo()\n", "meson.build:3: unknown function `foo`"),
+        ("project('x')\na = [1,\n  2\nb = 3\n", "meson.build:4: unexpected `b`"),
+        ("project('x')\nmessage(y)\n", "meson.build:2: unknown variable `y`"),
+        ("project('x')\nsubdir('s')\n", "s/meson.build:2: can't add a string to a number"),
+        ("project('x')\nmessage('x', chek: true)\n", "doesn't support the argument `chek`"),
+        ("project('x', meson_version: '>=9')\n", "needs Meson >=9"),
+        ("project('x', 'fortran')\n", "doesn't support the language `fortran`"),
+    ] {
+        p.write("meson.build", text);
+        p.write("s/meson.build", "\nx = 1 + 'a'\n");
+        let (ok, out) = p.kaon(&["setup", "build"], &[]);
+        assert!(!ok && out.contains(message), "expected {message:?} in:\n{out}");
+    }
+}
+
+/// Generated files, quoting, tests, and what is built again after which change. The folder has a space in its name.
+#[test]
+fn build_and_test() {
+    if !can_build() {
+        return;
+    }
+    let p = Project::new(
+        "build and test",
+        &[
+            (
+                "meson.build",
+                r#"project('demo', 'c', 'cpp', default_options: ['cpp_std=c++20', 'warning_level=2'])
+py = import('python').find_installation()
+conf = configure_file(input: 'conf.h.in', output: 'conf.h', configuration: {'NAME': 'demo', 'N': 3})
+gen = custom_target(output: 'gen.h', input: 'gen.py', command: [py, '@INPUT@', '@OUTPUT@'], depend_env: 'KAON_TEST')
+custom_target(output: 'cap.txt', command: [py, '-c', '''
+import os
+print("two lines", os.environ["E1"])'''], capture: true, env: {'E1': 'v "q" $x'}, build_by_default: true)
+subdir('lib')
+exe = executable('my app', 'main.cpp', gen, conf, link_with: [stat, shar], dependencies: dependency('threads'),
+  cpp_pch: 'pch.h', cpp_args: ['-DTEXT="a b"', '-DDOLLAR="$x"', '-DSLASH="c\\d"'])
+test('runs', exe, args: ['x y'], suite: 'a')
+test('fails', exe, args: 'fail', should_fail: true, suite: 'b')
+test('slow', py, args: ['-c', 'import time; time.sleep(9)'], timeout: 1, suite: 'c')
+"#,
+            ),
+            ("conf.h.in", "#define NAME \"@NAME@\"\n#mesondefine N\n#mesondefine MISSING\n"),
+            (
+                "gen.py",
+                "import sys, os\nopen(sys.argv[1], 'w').write('#define GEN \"%s\"\\n' % os.environ.get('KAON_TEST', 'unset'))\n",
+            ),
+            (
+                "lib/meson.build",
+                "stat = static_library('stat', 'a.c', 'b.c')\nshar = shared_library('shar', 'c.cpp', link_with: stat)\n",
+            ),
+            ("lib/a.c", "int a(void) { return 1; }\n"),
+            ("lib/b.c", "int b(void) { return 2; }\n"),
+            (
+                "lib/c.cpp",
+                "extern \"C\" int a();\n#ifdef _WIN32\n__declspec(dllexport)\n#endif\nint c() { return a() + 3; }\n",
+            ),
+            ("pch.h", "#include <cstdio>\n#include <cstring>\n"),
+            (
+                "main.cpp",
+                "#include \"conf.h\"\n#include \"gen.h\"\nextern \"C\" { int a(); int b(); }\nint c();\n\
+                 int main(int n, char **v) {\n  printf(\"%s %d %s %s %s %s %d\\n\", NAME, N, GEN, TEXT, DOLLAR, SLASH, a() + b() + c());\n\
+                 return n > 1 && !strcmp(v[1], \"fail\");\n}\n",
+            ),
+        ],
+    );
+    p.ok(&["setup", "build"]);
+    p.ok(&["compile", "-C", "build"]);
+    assert_eq!(p.read("build/cap.txt").trim(), "two lines v \"q\" $x");
+    let run = |env: &[(&str, &str)]| {
+        let out = p.ok_env(&["test", "-C", "build", "--suite", "a", "-v"], env);
+        out.lines().find(|l| l.starts_with("demo ")).unwrap_or_else(|| panic!("{out}")).to_string()
+    };
+    assert_eq!(run(&[]), "demo 3 unset a b $x c\\d 7");
+    let (ok, out) = p.kaon(&["test", "-C", "build"], &[]);
+    assert!(!ok && out.contains("Ok: 2  Failed: 0  Skipped: 0  Timed out: 1"), "{out}");
+
+    // Nothing to do, until the variable changes.
+    let out = p.ok(&["compile", "-C", "build"]);
+    assert!(out.contains("no work to do"), "{out}");
+    let env = [("KAON_TEST", "set")];
+    let out = p.ok_env(&["compile", "-C", "build"], &env);
+    assert_eq!((count(&out, "Generating"), count(&out, "Compiling"), count(&out, "Linking")), (1, 1, 1), "{out}");
+    assert!(p.ok_env(&["compile", "-C", "build"], &env).contains("no work to do"));
+    assert_eq!(run(&env), "demo 3 set a b $x c\\d 7");
+
+    // A source that is no longer listed also leaves the library.
+    p.write("lib/meson.build", "stat = static_library('stat', 'a.c')\nshar = shared_library('shar', 'c.cpp', link_with: stat)\n");
+    let (ok, out) = p.kaon(&["compile", "-C", "build"], &[]);
+    assert!(!ok && out.contains("undefined symbol: b") || out.contains("undefined reference to `b'"), "{out}");
+}
+
+#[test]
+fn subprojects() {
+    if !can_build() {
+        return;
+    }
+    let p = Project::new(
+        "subprojects",
+        &[
+            (
+                "meson.build",
+                "project('main', 'c', default_options: ['c_std=c17', 'sub:value=2'])\n\
+                 dep = dependency('kaon-no-such-thing', fallback: ['sub', 'sub_dep'])\nassert(dep.version() == '4')\n\
+                 assert(meson.project_name() == 'main' and get_option('c_std') == 'c17')\n\
+                 assert(not subproject('missing', required: false).found())\nrun_target('t', command: ['clang', '--version'])\n\
+                 test('main', executable('main', 'main.c', dependencies: dep))\n",
+            ),
+            ("main.c", "#include \"sub.h\"\nint main(void) { return sub() == 2 ? 0 : 1; }\n"),
+            (
+                "subprojects/sub/meson.build",
+                "project('sub', 'c', version: '4', default_options: ['c_std=c99', 'value=1'])\n\
+                 assert(meson.project_name() == 'sub' and get_option('c_std') == 'c99' and get_option('value') == 2)\n\
+                 run_target('t', command: ['clang', '--version'])\n\
+                 lib = static_library('sub', 'sub.c', c_args: '-DVALUE=@0@'.format(get_option('value')))\n\
+                 sub_dep = declare_dependency(link_with: lib, include_directories: include_directories('include'))\n",
+            ),
+            ("subprojects/sub/meson.options", "option('value', type: 'integer', value: 0)\n"),
+            ("subprojects/sub/include/sub.h", "int sub(void);\n"),
+            ("subprojects/sub/sub.c", "#include \"include/sub.h\"\nint sub(void) { return VALUE; }\n"),
+        ],
+    );
+    p.ok(&["setup", "build"]);
+    p.ok(&["test", "-C", "build"]);
+    let steps = p.read("build/build.shuriken");
+    assert!(steps.contains("-std=c17") && steps.contains("-std=c99"));
+}
+
+fn copy(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let to = to.join(e.file_name());
+        if e.file_type().unwrap().is_dir() {
+            copy(&e.path(), &to);
+        } else {
+            std::fs::copy(e.path(), to).unwrap();
+        }
+    }
+}
+
+/// Meson's own test projects, as far as Kaon supports what they use: `cargo test --release -- --ignored`. The list has
+/// those that worked on Windows. After making more of them work, set KAON_UPDATE to write it again.
+#[test]
+#[ignore = "takes a minute or two"]
+fn meson_projects() {
+    if !can_build() {
+        return;
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let list = std::fs::read_to_string(root.join("meson-passing.txt")).unwrap();
+    let passing: Vec<&str> = list.lines().collect();
+    let mut names: Vec<String> = std::fs::read_dir(root.join("meson"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| passing.contains(&n.as_str()) || std::env::var("KAON_UPDATE").is_ok())
+        .collect();
+    names.sort_by_key(|n| (n.split(' ').next().and_then(|n| n.parse::<u32>().ok()), n.clone()));
+    let work = Path::new(env!("CARGO_TARGET_TMPDIR")).join("meson");
+    let _ = std::fs::remove_dir_all(&work);
+    let next = AtomicUsize::new(0);
+    let results = Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                while let Some(n) = names.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let dir = work.join(n);
+                    copy(&root.join("meson").join(n), &dir);
+                    let steps = [&["setup", "build"][..], &["test", "-C", "build", "-j", "2"]];
+                    let failed = steps.iter().find_map(|a| {
+                        let (ok, out) = kaon(&dir, a, &[]);
+                        (!ok).then(|| format!("{n}: {}\n{out}", a[0]))
+                    });
+                    results.lock().unwrap().push((n.clone(), failed));
+                }
+            });
+        }
+    });
+    let results = results.into_inner().unwrap();
+    if std::env::var("KAON_UPDATE").is_ok() {
+        let ok: Vec<&String> = names.iter().filter(|n| results.iter().any(|(m, f)| m == *n && f.is_none())).collect();
+        let text: String = ok.iter().map(|n| format!("{n}\n")).collect();
+        std::fs::write(root.join("meson-passing.txt"), text).unwrap();
+        println!("{} of {} projects work", ok.len(), names.len());
+        return;
+    }
+    let failed: Vec<String> = results.into_iter().filter_map(|(_, f)| f).collect();
+    assert!(failed.is_empty(), "{} of {} projects failed:\n\n{}", failed.len(), names.len(), failed.join("\n\n"));
+}
