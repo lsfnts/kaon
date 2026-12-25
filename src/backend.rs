@@ -731,9 +731,8 @@ impl Backend<'_> {
             a.add_link(r.native_libs(&join(&i.private, "check"))?);
         }
         if win {
-            let sub = t.win_subsystem.split(',').next().unwrap();
             if t.kind == Kind::Executable {
-                a.add([format!("-Wl,--subsystem,{}", t.win_subsystem.replacen(',', ":", 1).replace(sub, sub))]);
+                a.add([format!("-Wl,--subsystem,{}", t.win_subsystem.replacen(',', ":", 1))]);
             }
             const WINLIBS: &str = "kernel32 user32 gdi32 winspool shell32 ole32 oleaut32 uuid comdlg32 advapi32";
             a.add(WINLIBS.split(' ').map(|l| format!("-l{l}")));

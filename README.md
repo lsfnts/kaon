@@ -17,7 +17,7 @@ kaon configure build -Doption=value
 ## Differences from Meson
 
 - **Faster.** Checks run in parallel, and their results are shared by all build folders. Godot Substrate, with 2,400
-  steps, takes 2 s to configure the first time and 1.2 s after that, instead of 16 s.
+  steps, takes 1.4 s to configure the first time and 0.5 s after that, instead of 16 s.
 - **`depend_env`** in `custom_target()`: names of environment variables that the command uses. It runs again when one of
   them changes. Meson doesn't know this argument.
 - **Stale libraries:** on Windows, a library loses the objects of sources that were removed from it.

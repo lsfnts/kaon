@@ -360,7 +360,7 @@ impl Interp {
                 if is_abs(&d) || d.is_empty() {
                     bail!("subdir() needs a folder in the project");
                 }
-                let old = std::mem::replace(&mut self.subdir, String::new());
+                let old = std::mem::take(&mut self.subdir);
                 self.subdir = join(&old, &d);
                 if !is_file(&join(&self.src, &join(&self.subdir, "meson.build"))) {
                     bail!("the folder `{}` has no meson.build", self.subdir);
@@ -592,7 +592,7 @@ impl Interp {
             self.opts.set_all(&defaults, |n| !n.contains(':'))?;
             let known = self.opts.all.clone();
             // Options of languages and subprojects may only become known later.
-            for n in given.keys().filter(|n| !known.contains_key(*n) && !n.contains(':')) {
+            if let Some(n) = given.keys().find(|n| !known.contains_key(*n) && !n.contains(':')) {
                 bail!("unknown option `{n}`");
             }
             self.opts.set_all(&given, |n| known.contains_key(n))?;
@@ -851,10 +851,11 @@ impl Interp {
             // The subproject says which of its dependencies this is, by a variable or with override_dependency().
             let dep = fallback.get(1).and_then(|v| s.vars.get(v));
             let dep = dep.or_else(|| names.iter().find_map(|n| self.dep_overrides.get(n)));
-            if let Some(Value::Dep(d)) = dep.filter(|d| matches!(d, Value::Dep(d) if d.found)) {
-                if versions.iter().all(|c| version_ok(&d.version, c)) {
-                    return Ok(Value::Dep(d.clone()));
-                }
+            if let Some(Value::Dep(d)) = dep
+                && d.found
+                && versions.iter().all(|c| version_ok(&d.version, c))
+            {
+                return Ok(Value::Dep(d.clone()));
             }
         }
         if required {
@@ -1349,15 +1350,31 @@ impl Interp {
         let flat: Vec<Value> = args.iter().flat_map(Value::flatten).collect();
         let list = || flat.iter().map(|v| str_of(v, &what)).collect::<R<Vec<_>>>();
         let tmp = join(&self.private, "check");
+        // Programs are linked by the compiler that also links them in the build, or what works here could fail there.
+        let linker: Vec<String> = match self.compilers.get("c").or_else(|| self.compilers.values().next()) {
+            Some(c) if !r.msvc() => {
+                let rest = c.link_cmd[1..].iter().map(|a| format!("-Clink-arg={a}"));
+                let linker = ["-Cdefault-linker-libraries".to_string(), format!("-Clinker={}", c.link_cmd[0])];
+                linker.into_iter().chain(rest).collect()
+            }
+            _ => vec![],
+        };
         let v: Value = match name {
             "get_id" => "rustc".into(),
             "version" => r.version.as_str().into(),
             "cmd_array" => r.cmd.clone().into(),
             "get_argument_syntax" => if r.msvc() { "msvc" } else { "gcc" }.into(),
-            "get_supported_arguments" | "has_argument" | "has_multi_arguments" | "first_supported_argument" => {
+            "get_supported_arguments" | "has_argument" | "has_multi_arguments" | "first_supported_argument"
+            | "get_supported_link_arguments" | "has_link_argument" | "has_multi_link_arguments"
+            | "first_supported_link_argument" => {
                 let list = list()?;
-                let check = |a: &[String]| r.check("fn main() {}\n", "bin", a, &tmp);
-                if name == "has_multi_arguments" {
+                let link = name.contains("link_");
+                let check = |a: &[String]| {
+                    let passed_on = a.iter().map(|a| if link { format!("-Clink-arg={a}") } else { a.clone() });
+                    let all: Vec<String> = linker.iter().cloned().chain(passed_on).collect();
+                    r.check("fn main() {}\n", "bin", &all, &tmp)
+                };
+                if name.starts_with("has_multi_") {
                     Value::Bool(check(&list)?)
                 } else {
                     let mut good = Vec::new();
@@ -1367,15 +1384,18 @@ impl Interp {
                         }
                     }
                     match name {
-                        "has_argument" => Value::Bool(!good.is_empty()),
-                        "first_supported_argument" => good.into_iter().take(1).collect::<Vec<_>>().into(),
+                        "has_argument" | "has_link_argument" => Value::Bool(!good.is_empty()),
+                        "first_supported_argument" | "first_supported_link_argument" => {
+                            good.into_iter().take(1).collect::<Vec<_>>().into()
+                        }
                         _ => good.into(),
                     }
                 }
             }
             "compiles" | "links" => {
                 let Some(code) = list()?.into_iter().next() else { bail!("{what} needs code") };
-                let extra = kw.strs("args")?;
+                let mut extra = linker;
+                extra.extend(kw.strs("args")?);
                 let shown = kw.str("name")?.unwrap_or_default();
                 let ok = r.check(&code, if name == "links" { "bin" } else { "rlib" }, &extra, &tmp)?;
                 if !shown.is_empty() {
@@ -1387,6 +1407,7 @@ impl Interp {
                 let Some(code) = list()?.into_iter().next() else { bail!("{what} needs code") };
                 let mut cmd = r.cmd.clone();
                 cmd.extend(["--crate-type", "bin", "-Dunknown_lints"].map(String::from));
+                cmd.extend(linker);
                 cmd.extend(kw.strs("args")?);
                 return self.run_check(cmd, "rs", &code, &mut kw);
             }
