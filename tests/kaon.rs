@@ -363,22 +363,31 @@ fn copy(from: &Path, to: &Path) {
 #[test]
 #[ignore = "takes a minute or two"]
 fn meson_projects() {
+    // On other systems, these get to something that Kaon doesn't have.
+    meson_tests("meson", &["26 find program", "211 dependency get_variable method", "293 link early args"]);
+}
+
+#[test]
+#[ignore = "takes a minute, and needs Rust for the C compiler that is used"]
+fn meson_rust_projects() {
+    meson_tests("meson-rust", &[]);
+}
+
+fn meson_tests(set: &str, only_windows: &[&str]) {
     if !can_build() {
         return;
     }
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
-    let list = std::fs::read_to_string(root.join("meson-passing.txt")).unwrap();
-    // On other systems, these get to something that Kaon doesn't have.
-    const ONLY_WINDOWS: &[&str] =
-        &["26 find program", "211 dependency get_variable method", "293 link early args"];
-    let passing: Vec<&str> = list.lines().filter(|n| cfg!(windows) || !ONLY_WINDOWS.contains(n)).collect();
-    let mut names: Vec<String> = std::fs::read_dir(root.join("meson"))
+    let list_file = root.join(format!("{set}-passing.txt"));
+    let list = std::fs::read_to_string(&list_file).unwrap_or_default();
+    let passing: Vec<&str> = list.lines().filter(|n| cfg!(windows) || !only_windows.contains(n)).collect();
+    let mut names: Vec<String> = std::fs::read_dir(root.join(set))
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
         .filter(|n| passing.contains(&n.as_str()) || std::env::var("KAON_UPDATE").is_ok())
         .collect();
     names.sort_by_key(|n| (n.split(' ').next().and_then(|n| n.parse::<u32>().ok()), n.clone()));
-    let work = Path::new(env!("CARGO_TARGET_TMPDIR")).join("meson");
+    let work = Path::new(env!("CARGO_TARGET_TMPDIR")).join(set);
     let _ = std::fs::remove_dir_all(&work);
     let next = AtomicUsize::new(0);
     let results = Mutex::new(Vec::new());
@@ -387,7 +396,7 @@ fn meson_projects() {
             s.spawn(|| {
                 while let Some(n) = names.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let dir = work.join(n);
-                    copy(&root.join("meson").join(n), &dir);
+                    copy(&root.join(set).join(n), &dir);
                     let steps = [&["setup", "build"][..], &["test", "-C", "build", "-j", "2"]];
                     let failed = steps.iter().find_map(|a| {
                         let (ok, out) = kaon(&dir, a, &[]);
@@ -402,7 +411,7 @@ fn meson_projects() {
     if std::env::var("KAON_UPDATE").is_ok() {
         let ok: Vec<&String> = names.iter().filter(|n| results.iter().any(|(m, f)| m == *n && f.is_none())).collect();
         let text: String = ok.iter().map(|n| format!("{n}\n")).collect();
-        std::fs::write(root.join("meson-passing.txt"), text).unwrap();
+        std::fs::write(&list_file, text).unwrap();
         println!("{} of {} projects work", ok.len(), names.len());
         return;
     }

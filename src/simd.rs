@@ -1,0 +1,288 @@
+//! Searches text for sets of characters with the widest vectors that the machine has.
+//!
+//! As in Substrate, the kernels cascade: AVX-512 takes 64 bytes at a time and hands the rest to AVX2 (32), that to
+//! SSE4.2 (16), and that to plain code. On ARM, NEON (16) comes first. Which one starts is found out at run time.
+//!
+//! All of them use the same way to look up 16 to 64 characters at once: the low half of a character picks a byte of one
+//! table, the high half one of another, and the character is in the set if both have a bit in common. So any set of ASCII
+//! characters costs the same, however many it has.
+
+use std::sync::OnceLock;
+
+pub struct ByteSet {
+    /// By the low half: which high halves are in the set with it.
+    low: [u8; 16],
+    /// By the high half: its bit. None for what isn't ASCII, so that is in no set.
+    high: [u8; 16],
+}
+
+impl ByteSet {
+    pub const fn new(chars: &[u8]) -> Self {
+        let mut s = ByteSet { low: [0; 16], high: [0; 16] };
+        let mut i = 0;
+        while i < 8 {
+            s.high[i] = 1 << i;
+            i += 1;
+        }
+        i = 0;
+        while i < chars.len() {
+            assert!(chars[i] < 128);
+            s.low[(chars[i] & 15) as usize] |= 1 << (chars[i] >> 4);
+            i += 1;
+        }
+        s
+    }
+
+    #[inline]
+    pub fn has(&self, b: u8) -> bool {
+        self.low[(b & 15) as usize] & self.high[(b >> 4) as usize] != 0
+    }
+
+    /// The first character of `text` that is in the set, or its length.
+    #[inline]
+    pub fn find(&self, text: &[u8]) -> usize {
+        // Most are near the start, where the call would cost more than it saves.
+        match text.iter().take(8).position(|b| self.has(*b)) {
+            Some(i) => i,
+            None if text.len() <= 8 => text.len(),
+            None => 8 + (kernels().0)(&text[8..], self),
+        }
+    }
+
+    /// The first character of `text` that isn't in the set, or its length.
+    #[inline]
+    pub fn skip(&self, text: &[u8]) -> usize {
+        match text.iter().take(8).position(|b| !self.has(*b)) {
+            Some(i) => i,
+            None if text.len() <= 8 => text.len(),
+            None => 8 + (kernels().1)(&text[8..], self),
+        }
+    }
+}
+
+/// Searches for a character that is in the set, or with the second function for one that isn't.
+type Kernel = fn(&[u8], &ByteSet) -> usize;
+
+fn kernels() -> &'static (Kernel, Kernel) {
+    static CHOSEN: OnceLock<(Kernel, Kernel)> = OnceLock::new();
+    CHOSEN.get_or_init(|| tiers()[0].1)
+}
+
+/// The kernels that work on this machine, from the widest to the plain one.
+fn tiers() -> Vec<(&'static str, (Kernel, Kernel))> {
+    #[allow(unused_mut)]
+    let mut all: Vec<(&'static str, (Kernel, Kernel))> = Vec::new();
+    #[cfg(target_arch = "x86_64")]
+    {
+        let sse42 = is_x86_feature_detected!("sse4.2");
+        let avx2 = sse42 && is_x86_feature_detected!("avx2");
+        // SAFETY: each is only called where the machine has its instructions and those of the narrower ones.
+        if avx2 && is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512bw") {
+            all.push(("avx512", (|t, s| unsafe { x86::avx512::<false>(t, s) }, |t, s| unsafe { x86::avx512::<true>(t, s) })));
+        }
+        if avx2 {
+            all.push(("avx2", (|t, s| unsafe { x86::avx2::<false>(t, s) }, |t, s| unsafe { x86::avx2::<true>(t, s) })));
+        }
+        if sse42 {
+            all.push(("sse4.2", (|t, s| unsafe { x86::sse42::<false>(t, s) }, |t, s| unsafe { x86::sse42::<true>(t, s) })));
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: all 64-bit ARM machines have NEON.
+    all.push(("neon", (|t, s| unsafe { arm::neon::<false>(t, s) }, |t, s| unsafe { arm::neon::<true>(t, s) })));
+    all.push(("scalar", (scalar::<false>, scalar::<true>)));
+    all
+}
+
+#[inline]
+fn scalar<const NOT: bool>(text: &[u8], set: &ByteSet) -> usize {
+    text.iter().position(|b| set.has(*b) != NOT).unwrap_or(text.len())
+}
+
+#[cfg(target_arch = "x86_64")]
+mod x86 {
+    use super::{ByteSet, scalar};
+    use std::arch::x86_64::*;
+
+    #[target_feature(enable = "avx512f,avx512bw")]
+    pub unsafe fn avx512<const NOT: bool>(text: &[u8], set: &ByteSet) -> usize {
+        let mut i = 0;
+        // SAFETY: the loop stays within the text, and unaligned loads are used.
+        unsafe {
+            let low = _mm512_broadcast_i32x4(_mm_loadu_si128(set.low.as_ptr().cast()));
+            let high = _mm512_broadcast_i32x4(_mm_loadu_si128(set.high.as_ptr().cast()));
+            let half = _mm512_set1_epi8(15);
+            while i + 64 <= text.len() {
+                let v = _mm512_loadu_si512(text.as_ptr().add(i).cast());
+                let l = _mm512_shuffle_epi8(low, _mm512_and_si512(v, half));
+                let h = _mm512_shuffle_epi8(high, _mm512_and_si512(_mm512_srli_epi16::<4>(v), half));
+                let hit = _mm512_test_epi8_mask(l, h);
+                let hit = if NOT { !hit } else { hit };
+                if hit != 0 {
+                    return i + hit.trailing_zeros() as usize;
+                }
+                i += 64;
+            }
+            i + avx2::<NOT>(&text[i..], set)
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn avx2<const NOT: bool>(text: &[u8], set: &ByteSet) -> usize {
+        let mut i = 0;
+        // SAFETY: as above.
+        unsafe {
+            let low = _mm256_broadcastsi128_si256(_mm_loadu_si128(set.low.as_ptr().cast()));
+            let high = _mm256_broadcastsi128_si256(_mm_loadu_si128(set.high.as_ptr().cast()));
+            let half = _mm256_set1_epi8(15);
+            while i + 32 <= text.len() {
+                let v = _mm256_loadu_si256(text.as_ptr().add(i).cast());
+                let l = _mm256_shuffle_epi8(low, _mm256_and_si256(v, half));
+                let h = _mm256_shuffle_epi8(high, _mm256_and_si256(_mm256_srli_epi16::<4>(v), half));
+                let none = _mm256_cmpeq_epi8(_mm256_and_si256(l, h), _mm256_setzero_si256());
+                let miss = _mm256_movemask_epi8(none) as u32;
+                let hit = if NOT { miss } else { !miss };
+                if hit != 0 {
+                    return i + hit.trailing_zeros() as usize;
+                }
+                i += 32;
+            }
+            i + sse42::<NOT>(&text[i..], set)
+        }
+    }
+
+    #[target_feature(enable = "sse4.2")]
+    pub unsafe fn sse42<const NOT: bool>(text: &[u8], set: &ByteSet) -> usize {
+        let mut i = 0;
+        // SAFETY: as above.
+        unsafe {
+            let low = _mm_loadu_si128(set.low.as_ptr().cast());
+            let high = _mm_loadu_si128(set.high.as_ptr().cast());
+            let half = _mm_set1_epi8(15);
+            while i + 16 <= text.len() {
+                let v = _mm_loadu_si128(text.as_ptr().add(i).cast());
+                let l = _mm_shuffle_epi8(low, _mm_and_si128(v, half));
+                let h = _mm_shuffle_epi8(high, _mm_and_si128(_mm_srli_epi16::<4>(v), half));
+                let none = _mm_cmpeq_epi8(_mm_and_si128(l, h), _mm_setzero_si128());
+                let miss = _mm_movemask_epi8(none) as u32;
+                let hit = if NOT { miss } else { !miss & 0xffff };
+                if hit != 0 {
+                    return i + hit.trailing_zeros() as usize;
+                }
+                i += 16;
+            }
+        }
+        i + scalar::<NOT>(&text[i..], set)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod arm {
+    use super::{ByteSet, scalar};
+    use std::arch::aarch64::*;
+
+    #[target_feature(enable = "neon")]
+    pub unsafe fn neon<const NOT: bool>(text: &[u8], set: &ByteSet) -> usize {
+        let mut i = 0;
+        // SAFETY: the loop stays within the text.
+        unsafe {
+            let low = vld1q_u8(set.low.as_ptr());
+            let high = vld1q_u8(set.high.as_ptr());
+            while i + 16 <= text.len() {
+                let v = vld1q_u8(text.as_ptr().add(i));
+                let l = vqtbl1q_u8(low, vandq_u8(v, vdupq_n_u8(15)));
+                let h = vqtbl1q_u8(high, vshrq_n_u8::<4>(v));
+                let hit = vtstq_u8(l, h);
+                let hit = if NOT { vmvnq_u8(hit) } else { hit };
+                // Four bits for each character.
+                let bits = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(vreinterpretq_u16_u8(hit))));
+                if bits != 0 {
+                    return i + bits.trailing_zeros() as usize / 4;
+                }
+                i += 16;
+            }
+        }
+        i + scalar::<NOT>(&text[i..], set)
+    }
+}
+
+/// Appends `s` to `out`, with what `with` returns in place of each character of the set.
+pub fn replace_into(out: &mut String, s: &str, set: &ByteSet, with: impl Fn(u8) -> &'static str) {
+    let mut rest = s;
+    loop {
+        let n = set.find(rest.as_bytes());
+        // The set only has ASCII characters, so these are never within another.
+        out.push_str(&rest[..n]);
+        let Some(b) = rest.as_bytes().get(n) else { return };
+        out.push_str(with(*b));
+        rest = &rest[n + 1..];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// All tiers against the plain loop: every length and position around the widths of the vectors, and all bytes.
+    #[test]
+    fn tiers_agree() {
+        let sets = [ByteSet::new(b"$\n"), ByteSet::new(b" \t\n\"'\\"), ByteSet::new(b"\0\x7fAz09_")];
+        let names: Vec<_> = tiers().into_iter().map(|t| t.0).collect();
+        println!("tiers here: {names:?}");
+        let mut seed = 1u32;
+        for set in &sets {
+            for b in 0..=255u8 {
+                let expect = set.low[(b & 15) as usize] & set.high[(b >> 4) as usize] != 0;
+                assert_eq!(expect, set.has(b));
+                assert!(b < 128 || !expect);
+            }
+            for len in 0..200 {
+                for round in 0..12 {
+                    let text: Vec<u8> = (0..len)
+                        .map(|_| {
+                            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                            // Mostly characters outside of the set, or all kinds.
+                            if round < 8 && !seed.is_multiple_of(61) { b'x' + (seed >> 24) as u8 % 2 } else { (seed >> 16) as u8 }
+                        })
+                        .collect();
+                    let first = text.iter().position(|b| set.has(*b)).unwrap_or(len);
+                    let other = text.iter().position(|b| !set.has(*b)).unwrap_or(len);
+                    let same = vec![b'$'; len];
+                    for (name, (find, skip)) in tiers() {
+                        assert_eq!(find(&text, set), first, "{name} {text:?}");
+                        assert_eq!(skip(&text, set), other, "{name} {text:?}");
+                        assert_eq!(skip(&same, &sets[0]), len, "{name}");
+                    }
+                    assert_eq!((set.find(&text), set.skip(&text)), (first, other));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn replacing() {
+        let mut out = String::new();
+        replace_into(&mut out, "a$bä\n$", &ByteSet::new(b"$\n"), |b| if b == b'$' { "$$" } else { "$^" });
+        assert_eq!(out, "a$$bä$^$$");
+    }
+
+    /// `cargo test --release simd -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a measurement"]
+    fn speed() {
+        let set = ByteSet::new(b"$\n");
+        for len in [16, 60, 200, 4000] {
+            let text = vec![b'x'; len];
+            print!("{len:5} bytes:");
+            for (name, (find, _)) in tiers() {
+                let start = std::time::Instant::now();
+                let rounds = 40_000_000 / len;
+                for _ in 0..rounds {
+                    std::hint::black_box(find(std::hint::black_box(&text), &set));
+                }
+                print!("  {name} {:.1} GB/s", (rounds * len) as f64 / start.elapsed().as_nanos() as f64);
+            }
+            println!();
+        }
+    }
+}

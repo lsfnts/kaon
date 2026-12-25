@@ -1,7 +1,9 @@
 1 trivial
 2 cpp
 5 linkstatic
+6 linkshared
 7 mixed
+8 install
 11 subdir
 15 if
 16 comparison
@@ -10,6 +12,7 @@
 20 global arg
 21 target arg
 23 endian
+24 library versions
 25 config subdir
 26 find program
 27 multiline string
@@ -21,16 +24,21 @@
 35 string operations
 36 has function
 38 alignment
+39 library chain
 43 subproject options
+45 custom install dirs
 46 subproject subproject
 47 same file name
 48 file grabber
+50 custom target chain
 51 run target
+53 install script
 54 custom target source output
 55 exe static shared
 56 array methods
 57 custom header generator
 58 multiple generators
+60 foreach
 61 number arithmetic
 62 string arithmetic
 63 array arithmetic
@@ -45,6 +53,7 @@
 76 has type
 78 internal dependency
 79 same basename
+81 extract all
 82 add language
 83 identical target name in subproject
 84 plusassign
@@ -67,6 +76,7 @@
 118 llvm ir and assembly
 119 cpp and asm
 122 no buildincdir
+123 custom target directory install
 124 dependency file generation
 130 include order
 132 get define
@@ -74,10 +84,12 @@
 135 custom target object output
 136 empty build file
 137 whole archive
+140 custom target multiple outputs
 142 nested links
 144 link depends custom target
 146 library at root
 149 dotinclude
+151 duplicate source names
 154 includedir subproj
 155 subproject dir name collision
 157 custom target subdir depend files
@@ -108,7 +120,11 @@
 193 feature option disabled
 194 static threads
 199 argument syntax
+200 install name_prefix name_suffix
+201 kwarg entry
+202 custom target build by default
 204 line continuation
+205 native file path override
 207 warning level 0
 211 dependency get_variable method
 217 test priorities
@@ -125,6 +141,9 @@
 243 escape++
 244 variable scope
 245 custom target index source
+248 install_emptydir
+256 subproject extracted objects
+260 declare_dependency objects
 263 internal dependency includes in checks
 265 default_options dict
 270 int_to_str_fill
@@ -135,3 +154,4 @@
 293 link early args
 297 redundant version check
 300 built file by path
+303 repeated objects

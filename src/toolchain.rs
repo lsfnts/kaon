@@ -79,8 +79,19 @@ impl Cache {
         *self.changed.borrow_mut() = true;
     }
 
+    /// Runs a program that only tells about itself, unless the answer is known.
+    pub fn ask(&self, cmd: &[String]) -> Result<Output, String> {
+        let key = sha1(&stamp_of(cmd, &cmd[0]));
+        if let Some(o) = self.get(&key) {
+            return Ok(o);
+        }
+        let o = run(cmd, "", &[], None)?;
+        self.put(&key, &o);
+        Ok(o)
+    }
+
     pub fn save(&self) {
-        if !*self.changed.borrow() {
+        if !self.changed.replace(false) {
             return;
         }
         // A cache that can't be written only costs time.
@@ -144,8 +155,9 @@ pub enum Mode {
     Link,
 }
 
-fn stamp_of(cmd: &[String]) -> String {
-    let path = which(cmd.last().unwrap()).unwrap_or_default();
+/// Identifies a command and the version of the program in it.
+fn stamp_of(cmd: &[String], program: &str) -> String {
+    let path = which(program).unwrap_or_default();
     // A shim or link stays the same when it leads to another compiler.
     let real = std::fs::canonicalize(&path).unwrap_or_default();
     let time = std::fs::metadata(&real).ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
@@ -255,7 +267,7 @@ impl Compiler {
             defines: HashMap::new(),
             libstdcxx: false,
             host: host.clone(),
-            stamp: stamp_of(&link_cmd),
+            stamp: stamp_of(&link_cmd, link_cmd.last().unwrap()),
             cache: cache.clone(),
         };
         let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();

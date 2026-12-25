@@ -1,7 +1,9 @@
 //! Paths, processes and files. All paths are strings with forward slashes.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::{LazyLock, Mutex};
 
 pub const WINDOWS: bool = cfg!(windows);
 
@@ -85,8 +87,60 @@ pub fn stem(p: &str) -> &str {
     b.rfind('.').filter(|i| *i > 0).map_or(b, |i| &b[..i])
 }
 
+/// What is in a folder: by name, whether it's a file, or `None` for a link, which only the system can follow. All of it is
+/// `None` if the folder can't be listed.
+type Listing = Option<HashMap<String, Option<bool>>>;
+
+/// Folders that have been listed. Asking the system for each file took most of the time of configuring.
+static LISTINGS: LazyLock<Mutex<HashMap<String, Listing>>> = LazyLock::new(Default::default);
+
+/// Has to be called after anything that may have created or deleted files.
+pub fn forget_listings() {
+    LISTINGS.lock().unwrap().clear();
+}
+
+fn list(dir: &str) -> Listing {
+    // With the slash, as `C:` is not the root of that drive.
+    let entries = match std::fs::read_dir(format!("{dir}/")) {
+        Ok(e) => e,
+        // There is nothing in a folder that doesn't exist.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(HashMap::new()),
+        Err(_) => return None,
+    };
+    let entry = |e: std::io::Result<std::fs::DirEntry>| {
+        let e = e.ok()?;
+        let kind = e.file_type().ok()?;
+        let name = e.file_name().to_string_lossy().into_owned();
+        Some((if WINDOWS { name.to_ascii_lowercase() } else { name }, (!kind.is_symlink()).then_some(kind.is_file())))
+    };
+    entries.map(entry).collect()
+}
+
+/// Whether there is a file, or a link to one.
 pub fn is_file(p: &str) -> bool {
-    Path::new(p).is_file()
+    let ask = || Path::new(p).is_file();
+    let (dir, name) = match p.rsplit_once('/') {
+        Some((d, n)) if !matches!(n, "" | "." | "..") => (d, n),
+        _ => return ask(),
+    };
+    // Names that Windows and macOS may know by another spelling than the one in the listing.
+    if cfg!(target_os = "macos") || WINDOWS && (!name.is_ascii() || name.contains('~') || name.ends_with([' ', '.'])) {
+        return ask();
+    }
+    // Held while listing, so that `forget_listings()` can't come before an old listing is stored.
+    let mut known = LISTINGS.lock().unwrap();
+    if !known.contains_key(dir) {
+        known.insert(dir.to_string(), list(dir));
+    }
+    let found = known[dir].as_ref().map(|l| match WINDOWS {
+        true => l.get(&name.to_ascii_lowercase()),
+        false => l.get(name),
+    });
+    match found {
+        Some(None) => false,
+        Some(Some(Some(file))) => *file,
+        _ => ask(),
+    }
 }
 
 pub fn is_dir(p: &str) -> bool {
@@ -119,6 +173,7 @@ pub fn write_if_changed(p: &str, content: &str) -> Result<bool, String> {
     let tmp = format!("{p}~");
     std::fs::write(&tmp, content).map_err(|e| format!("can't write {tmp}: {e}"))?;
     std::fs::rename(&tmp, p).map_err(|e| format!("can't write {p}: {e}"))?;
+    forget_listings();
     Ok(true)
 }
 
@@ -176,6 +231,17 @@ pub fn program_path(name: &str) -> String {
 
 /// Runs a command and collects what it prints, with `\n` line ends.
 pub fn run(cmd: &[String], cwd: &str, env: &[(String, String)], input: Option<&str>) -> Result<Output, String> {
+    let start = std::time::Instant::now();
+    let r = run_inner(cmd, cwd, env, input);
+    forget_listings();
+    WAITED.fetch_add(start.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+    r
+}
+
+/// Microseconds that `run()` took, added up.
+pub static WAITED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn run_inner(cmd: &[String], cwd: &str, env: &[(String, String)], input: Option<&str>) -> Result<Output, String> {
     use std::io::Write;
     let mut c = Command::new(program_path(&cmd[0]));
     c.args(&cmd[1..]).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -248,6 +314,30 @@ mod tests {
             assert_eq!(relative("C:/a", "D:/a"), None);
             assert_eq!(normalize("C:/a/../b"), "C:/b");
         }
+    }
+
+    #[test]
+    fn files() {
+        let dir = slashes(&std::env::temp_dir().join(format!("kaon-files-{}", std::process::id())).to_string_lossy());
+        mkdir(&format!("{dir}/sub")).unwrap();
+        write_if_changed(&format!("{dir}/Name.txt"), "").unwrap();
+        for _ in 0..2 {
+            assert!(is_file(&format!("{dir}/Name.txt")));
+            assert_eq!(is_file(&format!("{dir}/name.TXT")), Path::new(&format!("{dir}/name.TXT")).is_file());
+            assert!(!is_file(&format!("{dir}/sub")) && !is_file(&format!("{dir}/")) && !is_file(&format!("{dir}/..")));
+            assert!(!is_file(&format!("{dir}/new")) && !is_file(&format!("{dir}/none/x")));
+            assert!(is_file(&format!("{dir}/sub/../Name.txt")));
+        }
+        write_if_changed(&format!("{dir}/new"), "").unwrap();
+        assert!(is_file(&format!("{dir}/new")));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("new", format!("{dir}/link")).unwrap();
+            std::os::unix::fs::symlink("gone", format!("{dir}/broken")).unwrap();
+            forget_listings();
+            assert!(is_file(&format!("{dir}/link")) && !is_file(&format!("{dir}/broken")));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

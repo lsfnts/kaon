@@ -1,5 +1,6 @@
 //! Lexer and parser for `meson.build` and `meson.options`.
 
+use crate::simd::ByteSet;
 use std::rc::Rc;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -93,6 +94,10 @@ const KEYWORDS: &[&str] = &[
     "break",
 ];
 
+static LINE_END: ByteSet = ByteSet::new(b"\n");
+static STRING_END: ByteSet = ByteSet::new(b"'\\\n");
+static NAME: ByteSet = ByteSet::new(b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_");
+
 fn lex(src: &str) -> R<Vec<(Tok, u32)>> {
     let b = src.as_bytes();
     let mut out = Vec::new();
@@ -111,19 +116,13 @@ fn lex(src: &str) -> R<Vec<(Tok, u32)>> {
                 line += 1;
                 i += 1;
             }
-            b'#' => {
-                while i < b.len() && b[i] != b'\n' {
-                    i += 1;
-                }
-            }
+            b'#' => i += LINE_END.find(&b[i..]),
             b'\\' => {
                 // Continues the line: only blanks and a comment may follow.
                 i += 1;
                 while i < b.len() && b[i] != b'\n' {
                     if b[i] == b'#' {
-                        while i < b.len() && b[i] != b'\n' {
-                            i += 1;
-                        }
+                        i += LINE_END.find(&b[i..]);
                         break;
                     }
                     if !b[i].is_ascii_whitespace() {
@@ -153,13 +152,11 @@ fn lex(src: &str) -> R<Vec<(Tok, u32)>> {
                     let start = i + 1;
                     let mut j = start;
                     loop {
+                        j += STRING_END.find(b.get(j..).unwrap_or(&[]));
                         match b.get(j) {
                             Some(b'\\') => j += 2,
                             Some(b'\'') => break,
-                            Some(b'\n') | None => {
-                                return Err(ParseError { line, msg: "unterminated string".into() });
-                            }
-                            _ => j += 1,
+                            _ => return Err(ParseError { line, msg: "unterminated string".into() }),
                         }
                     }
                     text = unescape(&src[start..j]);
@@ -183,9 +180,7 @@ fn lex(src: &str) -> R<Vec<(Tok, u32)>> {
             }
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
                 let start = i;
-                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
-                    i += 1;
-                }
+                i += NAME.skip(&b[i..]);
                 out.push((Tok::Id(src[start..i].to_string()), line));
             }
             _ => {

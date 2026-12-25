@@ -8,6 +8,7 @@ mod options;
 mod parse;
 mod runner;
 mod rustc;
+mod simd;
 mod toolchain;
 mod util;
 mod value;
@@ -364,8 +365,15 @@ fn generate(state: &State, build: &str, clear: bool, by_hand: bool) -> Result<()
         }
     }
 
+    let read = start.elapsed();
     let kaon = std::env::current_exe().map_err(|e| e.to_string())?;
     backend::write(&i, &slashes(&kaon.to_string_lossy())).map_err(|e| e.msg)?;
+    cache.save();
+    if i.verbose {
+        let waited = WAITED.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0;
+        let (read, write) = (read.as_secs_f64() * 1000.0, (start.elapsed() - read).as_secs_f64() * 1000.0);
+        println!("Reading {read:.1} ms, of which {waited:.1} ms for other programs. Writing {write:.1} ms");
+    }
     let options: Vec<Json> = i
         .opts
         .all

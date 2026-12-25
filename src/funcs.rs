@@ -788,6 +788,7 @@ impl Interp {
                 let new = std::fs::read(&from).map_err(|e| format!("can't read {from}: {e}"))?;
                 if !std::fs::read(&out).is_ok_and(|old| old == new) {
                     std::fs::write(&out, new).map_err(|e| format!("can't write {out}: {e}"))?;
+                    forget_listings();
                 }
             }
             (None, Some(command), _) => {

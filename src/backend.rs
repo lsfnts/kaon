@@ -3,10 +3,12 @@
 mod rust;
 
 use crate::interp::*;
+use crate::simd::{ByteSet, replace_into};
 use crate::toolchain::*;
 use crate::util::*;
 use crate::value::*;
 use serde_json::{Value as Json, json};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::rc::Rc;
@@ -100,14 +102,16 @@ impl ArgList {
 
 /// Quotes an argument for the shell, or on Windows for the program that gets the command line.
 pub fn quote(a: &str) -> String {
+    static PLAIN: ByteSet =
+        ByteSet::new(b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789@%+=:,./-_");
+    static QUOTED: ByteSet = ByteSet::new(b" \t\n\"");
     if !WINDOWS {
-        let plain = |c: char| c.is_ascii_alphanumeric() || "@%+=:,./-_".contains(c);
-        if !a.is_empty() && a.chars().all(plain) {
+        if !a.is_empty() && PLAIN.skip(a.as_bytes()) == a.len() {
             return a.to_string();
         }
         return format!("'{}'", a.replace('\'', "'\\''"));
     }
-    if !a.is_empty() && !a.contains([' ', '\t', '\n', '"']) {
+    if !a.is_empty() && QUOTED.find(a.as_bytes()) == a.len() {
         return a.to_string();
     }
     let mut out = String::from("\"");
@@ -130,19 +134,33 @@ pub fn quote(a: &str) -> String {
 
 /// Escapes text for a value in a `.shuriken` file.
 fn escape(s: &str) -> String {
-    s.replace('$', "$$").replace('\n', "$^")
+    static SPECIAL: ByteSet = ByteSet::new(b"$\n");
+    let mut out = String::with_capacity(s.len() + 8);
+    replace_into(&mut out, s, &SPECIAL, |b| if b == b'$' { "$$" } else { "$^" });
+    out
+}
+
+fn path_into(out: &mut String, p: &str) {
+    static SPECIAL: ByteSet = ByteSet::new(b"$ :");
+    replace_into(out, p, &SPECIAL, |b| match b {
+        b'$' => "$$",
+        b' ' => "$ ",
+        _ => "$:",
+    });
 }
 
 /// Escapes a path for a build statement.
 fn path(p: &str) -> String {
-    p.replace('$', "$$").replace(' ', "$ ").replace(':', "$:")
+    let mut out = String::with_capacity(p.len() + 8);
+    path_into(&mut out, p);
+    out
 }
 
 fn paths<'a>(p: impl IntoIterator<Item = &'a String>) -> String {
     let mut out = String::new();
     for p in p {
         out.push(' ');
-        out.push_str(&path(p));
+        path_into(&mut out, p);
     }
     out
 }
@@ -171,6 +189,10 @@ pub struct Backend<'a> {
     i: &'a Interp,
     out: String,
     compile_db: Vec<Json>,
+    /// How many variables for arguments there are, as each has another name.
+    variables: usize,
+    /// Whether these folders are in the build folder.
+    dirs: RefCell<HashMap<String, bool>>,
     /// Rust crates, for `rust-project.json`.
     crates: Vec<Json>,
     ar: Option<Archiver>,
@@ -189,6 +211,8 @@ pub fn write(i: &Interp, kaon: &str) -> R<()> {
         i,
         out: String::with_capacity(1 << 22),
         compile_db: vec![],
+        variables: 0,
+        dirs: RefCell::default(),
         crates: vec![],
         ar: None,
         archives: vec![],
@@ -295,7 +319,7 @@ impl Backend<'_> {
             .or_else(|| env.map(|e| e.split_whitespace().map(str::to_string).collect()))
             .or_else(|| names.iter().find(|n| which(n).is_some()).map(|n| vec![n.to_string()]));
         let Some(cmd) = cmd else { bail!("no archiver found: {} isn't in PATH", names.join(" or ")) };
-        let help = run(&cmd.iter().cloned().chain(["-h".to_string()]).collect::<Vec<_>>(), "", &[], None)?;
+        let help = self.i.cache.ask(&cmd.iter().cloned().chain(["-h".to_string()]).collect::<Vec<_>>())?;
         let help = help.out + &help.err;
         let mut flags = "csr".to_string();
         if help.contains("[D]") {
@@ -333,7 +357,11 @@ impl Backend<'_> {
         for d in inc.dirs.iter().rev() {
             let rel = join(&inc.curdir, d);
             args.add(flag(&normalize(&join(&self.i.to_src, &rel))));
-            if !is_abs(&rel) && !normalize(&rel).starts_with("..") && is_dir(&join(&self.i.build, &rel)) {
+            let built = |rel: &str| {
+                let mut known = self.dirs.borrow_mut();
+                *known.entry(rel.to_string()).or_insert_with(|| is_dir(&join(&self.i.build, rel)))
+            };
+            if !is_abs(&rel) && !normalize(&rel).starts_with("..") && built(&rel) {
                 args.add(flag(&normalize(&rel)));
             }
         }
@@ -473,10 +501,20 @@ impl Backend<'_> {
     fn build_target(&mut self, t: &Rc<Target>) -> R<()> {
         mkdir(&join(&self.i.build, &t.private_dir()))?;
         let headers = self.header_deps(t);
-        let order = if headers.is_empty() { String::new() } else { format!(" ||{}", paths(headers.iter())) };
+        // What all sources of the target need is written once, as this is most of the file for large projects.
+        let order = if headers.len() > 1 {
+            let all = path(&format!("{}/headers", t.private_dir()));
+            write!(self.out, "build {all}: phony{}\n\n", paths(headers.iter())).unwrap();
+            format!(" || {all}")
+        } else if let Some(h) = headers.first() {
+            format!(" || {}", path(h))
+        } else {
+            String::new()
+        };
         let suffix = self.i.compilers.values().next().map_or("o", |c| c.object_suffix());
         let mut objects = Vec::new();
-        let mut args: HashMap<&'static str, (Rc<Compiler>, String)> = HashMap::new();
+        // For each language, the name of the variable with its arguments, and these as a command line.
+        let mut args: HashMap<&'static str, (String, String)> = HashMap::new();
         let use_pch = !t.pch.is_empty() && self.opt(t, "b_pch") == "true";
         let mut langs: Vec<&'static str> = Vec::new();
 
@@ -513,10 +551,13 @@ impl Backend<'_> {
         let mut pch_done = HashSet::new();
         for f in &files {
             let Some(lang) = lang_of(&f.path).filter(|l| *l != "rust") else { continue };
-            let c =self.compiler(lang, &f.path)?;
+            let c = self.compiler(lang, &f.path)?;
             if !args.contains_key(lang) {
-                let text = escape(&command(&self.compile_args(t, &c, use_pch && lang != "asm")));
-                args.insert(lang, (c.clone(), text));
+                let text = command(&self.compile_args(t, &c, use_pch && lang != "asm"));
+                self.variables += 1;
+                let name = format!("args{}", self.variables);
+                write!(self.out, "{name} = {}\n\n", escape(&text)).unwrap();
+                args.insert(lang, (name, format!("{} {text}", command(&c.cmd))));
                 langs.push(c.lang);
             }
             let mut deps = String::new();
@@ -541,24 +582,17 @@ impl Backend<'_> {
             if !self.outputs.insert(obj.clone()) {
                 bail!("`{}` is compiled twice in the target `{}`", f.path, t.name);
             }
-            let (_, text) = &args[lang];
+            let (name, start) = &args[lang];
             write!(
                 self.out,
-                "build {}: {}_COMPILER {}{deps}{order}\n  ARGS = {text}\n\n",
+                "build {}: {}_COMPILER {}{deps}{order}\n  ARGS = ${name}\n\n",
                 path(&obj),
                 c.lang,
                 path(&src)
             )
             .unwrap();
-            let shell = |p: &str| quote(p);
-            let full = format!(
-                "{} {} -MD -MQ {o} -MF {} -o {o} -c {}",
-                command(&c.cmd),
-                text.replace("$^", "\n").replace("$$", "$"),
-                shell(&format!("{obj}.d")),
-                shell(&src),
-                o = shell(&obj)
-            );
+            let (o, dep) = (quote(&obj), quote(&format!("{obj}.d")));
+            let full = format!("{start} -MD -MQ {o} -MF {dep} -o {o} -c {}", quote(&src));
             self.compile_db.push(json!({"directory": self.i.build, "command": full, "file": src, "output": obj}));
             objects.push(obj);
         }

@@ -20,6 +20,7 @@ def read(folder: str, file: str) -> dict:
     rules: dict = {}
     edges: dict = {}
     current: dict = {}
+    top: dict = {}
 
     def paths(s: str) -> list[str]:
         return [clean(re.sub(r"\$(.)", r"\1", p)) for p in re.findall(r"(?:\$.|[^\s$])+", s)]
@@ -37,7 +38,7 @@ def read(folder: str, file: str) -> dict:
             name = m[1] or m[2]
             if name is None:
                 return {"^": "\n"}.get(m[3], m[3])
-            return env.get(name, "")
+            return env.get(name, top.get(name, ""))
 
         for _ in range(4):
             if "$" not in s:
@@ -65,9 +66,16 @@ def read(folder: str, file: str) -> dict:
             current[k.strip()] = v.strip()
         else:
             current = {}
+            if m := re.match(r"(\w+) = (.*)", line):
+                top[m[1]] = m[2]
 
+    # Kaon has one step for all generated headers of a target.
+    headers = {o: e[1] for o, e in edges.items() if e[0] == "phony" and o.endswith(".p/headers")}
     result = {}
     for out, (rule, ins, deps, order, env, outs) in edges.items():
+        if out in headers:
+            continue
+        order = {f for o in order for f in headers.get(o, [o])}
         r = rules.get(rule, {})
         scope = {**env, "in": " ".join(ins), "out": " ".join(paths(outs))}
         command = expand(r.get("command", ""), scope)
