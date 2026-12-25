@@ -30,7 +30,8 @@ kaon watch build --test          # native OS-event watcher (ReadDirectoryChanges
 kaon ide -C build                # sync compile_commands.json & rust-project.json to project root
 kaon cache [stats|explain|gc|clear|-- CMD] # built-in zero-spawn Lithify compiler cache
 kaon fmt [--check] [--style=google|llvm|webkit|allman] [--sort-includes] [PATH...] # C/C++/ObjC + build formatter
-kaon lsp                         # built-in polyglot C/C++ & kaon.build Language Server (no clice/clangd)
+kaon lsif [SOURCE_DIR] [-o dump.lsif]    # LSIF 0.6.0 code-intelligence index emitter
+kaon lsp [--listen ADDR | --daemon]      # LSP 3.18 C/C++ & build server (single-process multi-client)
 ```
 
 `kaon --help` lists all options. Set `KAON_EXTERNAL_SHURIKEN=1` to delegate to an external `shuriken` binary, or `LITHIFY_DISABLE=1` / `KAON_NO_CACHE=1` to bypass the embedded compiler cache.

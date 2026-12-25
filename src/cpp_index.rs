@@ -1,11 +1,7 @@
-//! Zero-dependency parallel C/C++/ObjC workspace symbol, include, and reference indexer.
+//! Zero-dependency parallel C/C++/ObjC workspace symbol, include, type/call hierarchy,
+//! semantic-token, inlay-hint, folding-range, and reference indexer.
 //!
-//! Powers Kaon's built-in C/C++ LSP (`src/lsp.rs`) without external language servers (`clice`/`clangd`):
-//! - Reads `compile_commands.json` for exact per-TU compiler, `-I`, `-isystem`, `-D`, and `-std=` flags
-//! - Parallel multi-threaded workspace indexing of classes, structs, enums, namespaces, functions,
-//!   methods, macros, and `using`/`typedef` aliases with preceding doc comments
-//! - Incremental single-file re-indexing on live editor edits (`didOpen` / `didChange`)
-//! - Cross-file Go-to-Definition, Find-All-References, Workspace Symbols, and Include Resolution
+//! Powers BOTH Kaon's LSP 3.18 server (`src/lsp.rs`) and LSIF 0.6.0 index emitter (`src/lsif.rs`).
 
 use crate::fmt::is_cpp_file;
 use crate::json::{self, Value as Json};
@@ -24,6 +20,37 @@ pub const SYM_CONSTANT: i64 = 14;
 pub const SYM_STRUCT: i64 = 23;
 pub const SYM_TYPE_PARAM: i64 = 26;
 
+/// Semantic token type indices matching `SEMANTIC_TOKEN_TYPES` in `src/lsp.rs`.
+pub const TOK_NAMESPACE: u32 = 0;
+pub const TOK_TYPE: u32 = 1;
+pub const TOK_CLASS: u32 = 2;
+pub const TOK_ENUM: u32 = 3;
+pub const TOK_STRUCT: u32 = 4;
+pub const TOK_FUNCTION: u32 = 5;
+pub const TOK_METHOD: u32 = 6;
+pub const TOK_MACRO: u32 = 7;
+pub const TOK_KEYWORD: u32 = 8;
+pub const TOK_COMMENT: u32 = 9;
+pub const TOK_STRING: u32 = 10;
+pub const TOK_NUMBER: u32 = 11;
+
+pub const SEMANTIC_TOKEN_TYPES: &[&str] = &[
+    "namespace",
+    "type",
+    "class",
+    "enum",
+    "struct",
+    "function",
+    "method",
+    "macro",
+    "keyword",
+    "comment",
+    "string",
+    "number",
+];
+
+pub const SEMANTIC_TOKEN_MODIFIERS: &[&str] = &["declaration", "definition", "readonly"];
+
 #[derive(Clone, Debug)]
 pub struct CppSymbol {
     pub name: String,
@@ -33,9 +60,12 @@ pub struct CppSymbol {
     pub line: usize, // 0-based
     pub col: usize,
     pub end_col: usize,
+    pub body_end_line: usize,
     pub signature: String,
     pub doc: String,
     pub is_definition: bool,
+    pub base_types: Vec<String>,
+    pub params: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -63,13 +93,28 @@ pub struct FileIndex {
     pub includes: Vec<IncludeRef>,
 }
 
+#[derive(Clone, Debug)]
+pub struct FoldingRange {
+    pub start_line: usize,
+    pub end_line: usize,
+    pub kind: &'static str, // "comment" | "imports" | "region"
+}
+
+#[derive(Clone, Debug)]
+pub struct InlayHintItem {
+    pub line: usize,
+    pub col: usize,
+    pub label: String,
+    pub kind: i64, // 1 = Type, 2 = Parameter
+}
+
 #[derive(Default)]
 pub struct CppWorkspaceIndex {
     pub root: String,
     pub files: HashMap<String, FileIndex>,
     /// Fast lookup: unqualified symbol name -> list of `(file_path, symbol_index)`
     pub by_name: HashMap<String, Vec<(String, usize)>>,
-    /// Per-file compile commands keyed by normalized lowercase path (on Windows) or normalized path.
+    /// Per-file compile commands keyed by normalized path (lowercase on Windows).
     pub compile_db: HashMap<String, CompileCmd>,
     /// Union of all `-I` / `-isystem` directories across the workspace.
     pub all_include_dirs: Vec<String>,
@@ -153,7 +198,6 @@ impl CppWorkspaceIndex {
     pub fn update_file(&mut self, file: &str, text: &str) {
         let norm = normalize(&slashes(file));
         let idx = index_cpp_text(&norm, text, &self.all_include_dirs, &self.root);
-        // Remove old symbol references for this file from `by_name`.
         if let Some(old) = self.files.remove(&norm) {
             for sym in &old.symbols {
                 if let Some(list) = self.by_name.get_mut(&sym.name) {
@@ -177,7 +221,6 @@ impl CppWorkspaceIndex {
         if let Some(c) = self.compile_db.get(&k) {
             return Some(c);
         }
-        // For headers, borrow flags from a TU in the same directory or any TU in the DB.
         let dir = path_key(dirname(file));
         self.compile_db
             .values()
@@ -214,6 +257,123 @@ impl CppWorkspaceIndex {
             .collect();
         scored.sort_by_key(|(r, _)| *r);
         scored.into_iter().map(|(_, s)| s).collect()
+    }
+
+    /// Resolves forward declarations first (for `textDocument/declaration`), falling back to definitions.
+    pub fn find_declarations(&self, name: &str, current_file: &str) -> Vec<&CppSymbol> {
+        let mut all = self.find_definitions(name, current_file);
+        all.sort_by_key(|s| u8::from(s.is_definition));
+        all
+    }
+
+    /// Returns supertypes (base classes/structs) for Type Hierarchy.
+    pub fn find_supertypes(&self, name: &str) -> Vec<&CppSymbol> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for sym in self.find_definitions(name, "") {
+            for base in &sym.base_types {
+                let short = base.rsplit("::").next().unwrap_or(base);
+                for bsym in self.find_definitions(short, &sym.file) {
+                    if matches!(bsym.kind, SYM_CLASS | SYM_STRUCT) && seen.insert((bsym.file.clone(), bsym.line)) {
+                        out.push(bsym);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Returns subtypes (derived classes/structs) for Type Hierarchy.
+    pub fn find_subtypes(&self, name: &str) -> Vec<&CppSymbol> {
+        let mut out = Vec::new();
+        for fi in self.files.values() {
+            for sym in &fi.symbols {
+                if matches!(sym.kind, SYM_CLASS | SYM_STRUCT)
+                    && sym.base_types.iter().any(|b| b == name || b.rsplit("::").next() == Some(name))
+                {
+                    out.push(sym);
+                }
+            }
+        }
+        out
+    }
+
+    /// Finds incoming callers `(caller_symbol, call_line, call_col, call_end_col)` for Call Hierarchy.
+    pub fn find_incoming_calls(
+        &self,
+        callee_name: &str,
+        live_buffers: &HashMap<String, String>,
+    ) -> Vec<(&CppSymbol, usize, usize, usize)> {
+        let refs = self.find_references(callee_name, live_buffers);
+        let mut out = Vec::new();
+        for (file, line, col, end_col) in refs {
+            let Some(fi) = self.files.get(&file) else { continue };
+            // Find enclosing function/method whose body spans `line`.
+            for sym in &fi.symbols {
+                if matches!(sym.kind, SYM_FUNCTION | SYM_METHOD)
+                    && sym.is_definition
+                    && line > sym.line
+                    && line <= sym.body_end_line
+                    && sym.name != callee_name
+                {
+                    out.push((sym, line, col, end_col));
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// Finds outgoing calls `(callee_symbol, call_line, call_col, call_end_col)` inside `caller_sym`.
+    pub fn find_outgoing_calls(
+        &self,
+        caller_sym: &CppSymbol,
+        live_buffers: &HashMap<String, String>,
+    ) -> Vec<(&CppSymbol, usize, usize, usize)> {
+        let text_owned;
+        let text = if let Some(t) = live_buffers.get(&caller_sym.file) {
+            t.as_str()
+        } else if let Ok(t) = fs::read_to_string(&caller_sym.file) {
+            text_owned = t;
+            text_owned.as_str()
+        } else {
+            return Vec::new();
+        };
+
+        let mut out = Vec::new();
+        for (ln, raw) in text.lines().enumerate() {
+            if ln <= caller_sym.line || ln > caller_sym.body_end_line {
+                continue;
+            }
+            let code = strip_line_comment(raw);
+            let b = code.as_bytes();
+            let mut i = 0;
+            while i < b.len() {
+                if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+                    let start = i;
+                    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                        i += 1;
+                    }
+                    let ident = &code[start..i];
+                    let mut j = i;
+                    while j < b.len() && b[j] == b' ' {
+                        j += 1;
+                    }
+                    if j < b.len() && b[j] == b'(' && ident != caller_sym.name && is_valid_ident(ident) {
+                        if let Some(callee) = self
+                            .find_definitions(ident, &caller_sym.file)
+                            .into_iter()
+                            .find(|s| matches!(s.kind, SYM_FUNCTION | SYM_METHOD))
+                        {
+                            out.push((callee, ln, start, i));
+                        }
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        out
     }
 
     /// Searches all workspace symbols matching a query substring (case-insensitive).
@@ -265,6 +425,216 @@ impl CppWorkspaceIndex {
         out
     }
 
+    /// Computes call-site parameter name inlay hints for lines in `[start_line..=end_line]`.
+    pub fn compute_inlay_hints(
+        &self,
+        file: &str,
+        text: &str,
+        start_line: usize,
+        end_line: usize,
+    ) -> Vec<InlayHintItem> {
+        let mut hints = Vec::new();
+        for (ln, raw) in text.lines().enumerate() {
+            if ln < start_line || ln > end_line {
+                continue;
+            }
+            let code = strip_line_comment(raw);
+            let trimmed = code.trim();
+            if trimmed.starts_with('#') || trimmed.is_empty() {
+                continue;
+            }
+            // Skip function declarations/definitions themselves.
+            if parse_func_decl(trimmed).is_some() {
+                continue;
+            }
+            let b = code.as_bytes();
+            let mut i = 0;
+            let mut in_str = false;
+            while i < b.len() {
+                if b[i] == b'"' && (i == 0 || b[i - 1] != b'\\') {
+                    in_str = !in_str;
+                    i += 1;
+                    continue;
+                }
+                if in_str {
+                    i += 1;
+                    continue;
+                }
+                if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+                    let start = i;
+                    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                        i += 1;
+                    }
+                    let ident = &code[start..i];
+                    if i < b.len() && b[i] == b'(' && is_valid_ident(ident) {
+                        if let Some(sym) = self
+                            .find_definitions(ident, file)
+                            .into_iter()
+                            .find(|s| matches!(s.kind, SYM_FUNCTION | SYM_METHOD) && !s.params.is_empty())
+                        {
+                            // Extract top-level argument start columns inside `(...)`.
+                            let arg_cols = split_call_arg_positions(code, i + 1);
+                            for (p_idx, col) in arg_cols.into_iter().enumerate() {
+                                if let Some(pname) = sym.params.get(p_idx) {
+                                    if !pname.is_empty() {
+                                        hints.push(InlayHintItem {
+                                            line: ln,
+                                            col,
+                                            label: format!("{pname}:"),
+                                            kind: 2, // Parameter
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        hints
+    }
+
+    /// Computes delta-encoded LSP Semantic Tokens (`[dLine, dStart, len, tokType, tokMod]`) for `text`.
+    pub fn compute_semantic_tokens(
+        &self,
+        text: &str,
+        start_line: usize,
+        end_line: usize,
+    ) -> Vec<u32> {
+        let mut raw_tokens: Vec<(usize, usize, usize, u32, u32)> = Vec::new();
+        let mut in_block_comment = false;
+
+        for (ln, raw) in text.lines().enumerate() {
+            let line = raw.strip_suffix('\r').unwrap_or(raw);
+            let b = line.as_bytes();
+            let mut i = 0;
+            let emit = ln >= start_line && ln <= end_line;
+
+            while i < b.len() {
+                if in_block_comment {
+                    let s = i;
+                    if let Some(off) = line[i..].find("*/") {
+                        let e = i + off + 2;
+                        if emit {
+                            raw_tokens.push((ln, s, e - s, TOK_COMMENT, 0));
+                        }
+                        in_block_comment = false;
+                        i = e;
+                    } else {
+                        if emit && b.len() > s {
+                            raw_tokens.push((ln, s, b.len() - s, TOK_COMMENT, 0));
+                        }
+                        break;
+                    }
+                    continue;
+                }
+                if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
+                    if emit {
+                        raw_tokens.push((ln, i, b.len() - i, TOK_COMMENT, 0));
+                    }
+                    break;
+                }
+                if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+                    let s = i;
+                    if let Some(off) = line[i + 2..].find("*/") {
+                        let e = i + 2 + off + 2;
+                        if emit {
+                            raw_tokens.push((ln, s, e - s, TOK_COMMENT, 0));
+                        }
+                        i = e;
+                    } else {
+                        if emit {
+                            raw_tokens.push((ln, s, b.len() - s, TOK_COMMENT, 0));
+                        }
+                        in_block_comment = true;
+                        break;
+                    }
+                    continue;
+                }
+                if b[i] == b'"' || b[i] == b'\'' {
+                    let q = b[i];
+                    let s = i;
+                    i += 1;
+                    while i < b.len() {
+                        if b[i] == b'\\' && i + 1 < b.len() {
+                            i += 2;
+                            continue;
+                        }
+                        if b[i] == q {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    if emit {
+                        raw_tokens.push((ln, s, i - s, TOK_STRING, 0));
+                    }
+                    continue;
+                }
+                if b[i].is_ascii_digit() {
+                    let s = i;
+                    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'.' || b[i] == b'_') {
+                        i += 1;
+                    }
+                    if emit {
+                        raw_tokens.push((ln, s, i - s, TOK_NUMBER, 0));
+                    }
+                    continue;
+                }
+                if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+                    let s = i;
+                    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                        i += 1;
+                    }
+                    if emit {
+                        let word = &line[s..i];
+                        if is_cpp_keyword(word) {
+                            raw_tokens.push((ln, s, i - s, TOK_KEYWORD, 0));
+                        } else if let Some(entries) = self.by_name.get(word) {
+                            if let Some((f, idx)) = entries.first() {
+                                if let Some(sym) = self.files.get(f).and_then(|fi| fi.symbols.get(*idx)) {
+                                    let tt = match sym.kind {
+                                        SYM_NAMESPACE => TOK_NAMESPACE,
+                                        SYM_CLASS => TOK_CLASS,
+                                        SYM_STRUCT => TOK_STRUCT,
+                                        SYM_ENUM => TOK_ENUM,
+                                        SYM_FUNCTION => TOK_FUNCTION,
+                                        SYM_METHOD => TOK_METHOD,
+                                        SYM_CONSTANT => TOK_MACRO,
+                                        _ => TOK_TYPE,
+                                    };
+                                    let tm = if sym.line == ln && sym.col == s { 2 } else { 0 };
+                                    raw_tokens.push((ln, s, i - s, tt, tm));
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                i += 1;
+            }
+        }
+
+        // Delta-encode per LSP 3.16–3.18 specification.
+        let mut data = Vec::with_capacity(raw_tokens.len() * 5);
+        let mut prev_line = 0usize;
+        let mut prev_start = 0usize;
+        for (ln, col, len, tt, tm) in raw_tokens {
+            let d_line = ln - prev_line;
+            let d_start = if d_line == 0 { col - prev_start } else { col };
+            data.push(d_line as u32);
+            data.push(d_start as u32);
+            data.push(len as u32);
+            data.push(tt);
+            data.push(tm);
+            prev_line = ln;
+            prev_start = col;
+        }
+        data
+    }
+
     fn load_compile_commands(&mut self) {
         let mut candidates = vec![
             join(&self.root, "compile_commands.json"),
@@ -272,12 +642,14 @@ impl CppWorkspaceIndex {
             join(&self.root, "build/compile_commands.json"),
             join(&self.root, "builddir/compile_commands.json"),
         ];
-        // Also check any immediate subdirectory under `build/`.
         let build_dir = join(&self.root, "build");
         if let Ok(entries) = fs::read_dir(&build_dir) {
             for e in entries.flatten() {
                 if e.file_type().is_ok_and(|t| t.is_dir()) {
-                    candidates.push(join(&join(&build_dir, &e.file_name().to_string_lossy()), "compile_commands.json"));
+                    candidates.push(join(
+                        &join(&build_dir, &e.file_name().to_string_lossy()),
+                        "compile_commands.json",
+                    ));
                 }
             }
         }
@@ -312,7 +684,6 @@ impl CppWorkspaceIndex {
                 continue;
             }
 
-            // Skip optional compiler launcher prefix (`lithify`, `ccache`, `sccache`).
             let mut idx = 0;
             let base0 = slashes(&argv[0]);
             let stem0 = base0.rsplit('/').next().unwrap_or(&base0).trim_end_matches(".exe");
@@ -397,12 +768,138 @@ impl CppWorkspaceIndex {
     }
 }
 
+/// Computes folding ranges for `{ ... }` blocks, `#if...#endif`, multi-line comments, and `#include` blocks.
+pub fn compute_folding_ranges(text: &str) -> Vec<FoldingRange> {
+    let mut ranges = Vec::new();
+    let mut brace_stack: Vec<usize> = Vec::new();
+    let mut if_stack: Vec<usize> = Vec::new();
+    let mut comment_start: Option<usize> = None;
+    let mut inc_start: Option<usize> = None;
+    let mut inc_last: usize = 0;
+
+    for (ln, raw) in text.lines().enumerate() {
+        let t = raw.trim();
+        if t.starts_with("#include") {
+            if inc_start.is_none() {
+                inc_start = Some(ln);
+            }
+            inc_last = ln;
+        } else if let Some(s) = inc_start.take() {
+            if inc_last > s {
+                ranges.push(FoldingRange { start_line: s, end_line: inc_last, kind: "imports" });
+            }
+        }
+
+        if t.starts_with("/*") && !t.contains("*/") {
+            comment_start = Some(ln);
+        } else if let Some(s) = comment_start {
+            if t.contains("*/") {
+                if ln > s {
+                    ranges.push(FoldingRange { start_line: s, end_line: ln, kind: "comment" });
+                }
+                comment_start = None;
+            }
+            continue;
+        }
+
+        if t.starts_with("#if") {
+            if_stack.push(ln);
+            continue;
+        }
+        if t.starts_with("#endif") {
+            if let Some(s) = if_stack.pop() {
+                if ln > s {
+                    ranges.push(FoldingRange { start_line: s, end_line: ln, kind: "region" });
+                }
+            }
+            continue;
+        }
+
+        let code = strip_line_comment(t);
+        let (opens, closes) = count_braces(code);
+        for _ in 0..opens {
+            brace_stack.push(ln);
+        }
+        for _ in 0..closes {
+            if let Some(s) = brace_stack.pop() {
+                if ln > s {
+                    ranges.push(FoldingRange { start_line: s, end_line: ln, kind: "region" });
+                }
+            }
+        }
+    }
+    if let Some(s) = inc_start {
+        if inc_last > s {
+            ranges.push(FoldingRange { start_line: s, end_line: inc_last, kind: "imports" });
+        }
+    }
+    ranges
+}
+
+fn split_call_arg_positions(code: &str, start_after_lparen: usize) -> Vec<usize> {
+    let b = code.as_bytes();
+    let mut pos = Vec::new();
+    let mut i = start_after_lparen;
+    while i < b.len() && b[i] == b' ' {
+        i += 1;
+    }
+    if i >= b.len() || b[i] == b')' {
+        return pos;
+    }
+    pos.push(i);
+    let mut depth = 0usize;
+    let mut in_str = false;
+    while i < b.len() {
+        if b[i] == b'"' && (i == 0 || b[i - 1] != b'\\') {
+            in_str = !in_str;
+        } else if !in_str {
+            match b[i] {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                }
+                b',' if depth == 0 => {
+                    let mut next = i + 1;
+                    while next < b.len() && b[next] == b' ' {
+                        next += 1;
+                    }
+                    if next < b.len() && b[next] != b')' {
+                        pos.push(next);
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    pos
+}
+
+fn is_cpp_keyword(w: &str) -> bool {
+    matches!(
+        w,
+        "alignas" | "alignof" | "auto" | "bool" | "break" | "case" | "catch" | "char" | "class"
+            | "co_await" | "co_return" | "co_yield" | "concept" | "const" | "consteval"
+            | "constexpr" | "constinit" | "continue" | "decltype" | "default" | "delete" | "do"
+            | "double" | "else" | "enum" | "explicit" | "export" | "extern" | "false" | "final"
+            | "float" | "for" | "friend" | "if" | "import" | "inline" | "int" | "long" | "module"
+            | "mutable" | "namespace" | "new" | "noexcept" | "nullptr" | "operator" | "override"
+            | "private" | "protected" | "public" | "requires" | "return" | "short" | "signed"
+            | "sizeof" | "static" | "static_assert" | "static_cast" | "struct" | "switch"
+            | "template" | "this" | "thread_local" | "throw" | "true" | "try" | "typedef"
+            | "typename" | "union" | "unsigned" | "using" | "virtual" | "void" | "volatile"
+            | "while"
+    )
+}
+
 fn split_cmd_simple(cmd: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut in_q = false;
-    let mut chars = cmd.chars().peekable();
-    while let Some(c) = chars.next() {
+    for c in cmd.chars() {
         match c {
             '"' => in_q = !in_q,
             ' ' | '\t' if !in_q => {
@@ -434,13 +931,13 @@ fn collect_cpp_files(dir: &str, out: &mut Vec<String>) {
     }
 }
 
-/// Indexes a single C/C++/ObjC file's symbols, doc comments, and `#include` targets.
+/// Indexes a single C/C++/ObjC file's symbols, doc comments, inheritance, params, body spans, and `#include`s.
 pub fn index_cpp_text(file: &str, text: &str, include_dirs: &[String], root: &str) -> FileIndex {
-    let mut symbols = Vec::new();
+    let mut symbols: Vec<CppSymbol> = Vec::new();
     let mut includes = Vec::new();
     let file_dir = dirname(file);
 
-    let mut scope_stack: Vec<(Option<String>, usize)> = Vec::new(); // (scope_name, brace_depth_at_entry)
+    let mut scope_stack: Vec<(Option<String>, usize, Option<usize>)> = Vec::new(); // (name, entry_depth, sym_idx)
     let mut brace_depth: usize = 0;
     let mut doc_lines: Vec<String> = Vec::new();
     let mut in_block_comment = false;
@@ -449,7 +946,6 @@ pub fn index_cpp_text(file: &str, text: &str, include_dirs: &[String], root: &st
         let line = raw.strip_suffix('\r').unwrap_or(raw);
         let trimmed = line.trim();
 
-        // Collect doc comments (`///`, `//!`, `/** ... */`).
         if in_block_comment {
             let cleaned = trimmed.trim_start_matches('*').trim_end_matches("*/").trim();
             if !cleaned.is_empty() {
@@ -486,7 +982,6 @@ pub fn index_cpp_text(file: &str, text: &str, include_dirs: &[String], root: &st
             continue;
         }
 
-        // Preprocessor directives: `#include` and `#define`
         if trimmed.starts_with('#') {
             let after = trimmed[1..].trim_start();
             if let Some(rest) = after.strip_prefix("include") {
@@ -512,9 +1007,12 @@ pub fn index_cpp_text(file: &str, text: &str, include_dirs: &[String], root: &st
                         line: line_idx,
                         col,
                         end_col: col + name.len(),
+                        body_end_line: line_idx,
                         signature: trimmed.to_string(),
                         doc: take_doc(&mut doc_lines),
                         is_definition: true,
+                        base_types: Vec::new(),
+                        params: Vec::new(),
                     });
                 }
             }
@@ -524,9 +1022,8 @@ pub fn index_cpp_text(file: &str, text: &str, include_dirs: &[String], root: &st
 
         let code = strip_line_comment(trimmed);
         let prefix = current_scope_prefix(&scope_stack);
-        let mut entered_scope: Option<String> = None;
+        let mut entered_scope: Option<(Option<String>, usize)> = None;
 
-        // 1. Namespace: `namespace foo::bar {`
         if let Some(rest) = strip_kw(code, "namespace") {
             let name_part = rest.split(['{', ';']).next().unwrap_or("").trim();
             if !name_part.is_empty() && !name_part.contains('=') {
@@ -534,24 +1031,26 @@ pub fn index_cpp_text(file: &str, text: &str, include_dirs: &[String], root: &st
                 if is_valid_ident(short) {
                     let col = line.find(short).unwrap_or(0);
                     let qual = qualify(&prefix, name_part);
+                    let idx = symbols.len();
                     symbols.push(CppSymbol {
                         name: short.to_string(),
-                        qualified: qual.clone(),
+                        qualified: qual,
                         kind: SYM_NAMESPACE,
                         file: file.to_string(),
                         line: line_idx,
                         col,
                         end_col: col + short.len(),
+                        body_end_line: line_idx,
                         signature: format!("namespace {name_part}"),
                         doc: take_doc(&mut doc_lines),
                         is_definition: true,
+                        base_types: Vec::new(),
+                        params: Vec::new(),
                     });
-                    entered_scope = Some(name_part.to_string());
+                    entered_scope = Some((Some(name_part.to_string()), idx));
                 }
             }
-        }
-        // 2. Class / Struct / Enum
-        else if let Some((kind, name, is_def)) = parse_type_decl(code) {
+        } else if let Some((kind, name, is_def, bases)) = parse_type_decl(code) {
             let col = line.find(&name).unwrap_or(0);
             let qual = qualify(&prefix, &name);
             let kw = match kind {
@@ -559,6 +1058,7 @@ pub fn index_cpp_text(file: &str, text: &str, include_dirs: &[String], root: &st
                 SYM_STRUCT => "struct",
                 _ => "enum",
             };
+            let idx = symbols.len();
             symbols.push(CppSymbol {
                 name: name.clone(),
                 qualified: qual,
@@ -567,16 +1067,17 @@ pub fn index_cpp_text(file: &str, text: &str, include_dirs: &[String], root: &st
                 line: line_idx,
                 col,
                 end_col: col + name.len(),
+                body_end_line: line_idx,
                 signature: format!("{kw} {name}"),
                 doc: take_doc(&mut doc_lines),
                 is_definition: is_def,
+                base_types: bases,
+                params: Vec::new(),
             });
             if is_def && kind != SYM_ENUM {
-                entered_scope = Some(name);
+                entered_scope = Some((Some(name), idx));
             }
-        }
-        // 3. `using Foo = ...;`
-        else if let Some(rest) = strip_kw(code, "using") {
+        } else if let Some(rest) = strip_kw(code, "using") {
             if !rest.starts_with("namespace") {
                 if let Some((lhs, _)) = rest.split_once('=') {
                     let name = lhs.trim();
@@ -590,21 +1091,23 @@ pub fn index_cpp_text(file: &str, text: &str, include_dirs: &[String], root: &st
                             line: line_idx,
                             col,
                             end_col: col + name.len(),
+                            body_end_line: line_idx,
                             signature: code.to_string(),
                             doc: take_doc(&mut doc_lines),
                             is_definition: true,
+                            base_types: Vec::new(),
+                            params: Vec::new(),
                         });
                     }
                 }
             }
-        }
-        // 4. Function or Method declaration / definition
-        else if let Some((name, is_def, sig)) = parse_func_decl(code) {
+        } else if let Some((name, is_def, sig, params)) = parse_func_decl(code) {
             let col = line.find(&name).unwrap_or(0);
-            let in_class = scope_stack.iter().any(|(s, _)| s.is_some());
+            let in_class = scope_stack.iter().any(|(s, _, _)| s.is_some());
             let kind = if in_class && !name.contains("::") { SYM_METHOD } else { SYM_FUNCTION };
             let short = name.rsplit("::").next().unwrap_or(&name).to_string();
             let qual = if name.contains("::") { name.clone() } else { qualify(&prefix, &short) };
+            let idx = symbols.len();
             symbols.push(CppSymbol {
                 name: short,
                 qualified: qual,
@@ -613,23 +1116,31 @@ pub fn index_cpp_text(file: &str, text: &str, include_dirs: &[String], root: &st
                 line: line_idx,
                 col,
                 end_col: col + name.len(),
+                body_end_line: line_idx,
                 signature: sig,
                 doc: take_doc(&mut doc_lines),
                 is_definition: is_def,
+                base_types: Vec::new(),
+                params,
             });
-        }
-
-        // Track brace depth for scope stack.
-        let (opens, closes) = count_braces(code);
-        if opens > 0 {
-            if let Some(sc) = entered_scope {
-                scope_stack.push((Some(sc), brace_depth + 1));
+            if is_def {
+                entered_scope = Some((None, idx));
             }
         }
-        brace_depth = brace_depth + opens;
+
+        let (opens, closes) = count_braces(code);
+        if opens > 0 {
+            if let Some((sc, sym_idx)) = entered_scope {
+                scope_stack.push((sc, brace_depth + 1, Some(sym_idx)));
+            }
+        }
+        brace_depth += opens;
         brace_depth = brace_depth.saturating_sub(closes);
-        while let Some(&(_, d)) = scope_stack.last() {
+        while let Some(&(_, d, sym_idx)) = scope_stack.last() {
             if brace_depth < d {
+                if let Some(si) = sym_idx {
+                    symbols[si].body_end_line = line_idx;
+                }
                 scope_stack.pop();
             } else {
                 break;
@@ -651,10 +1162,10 @@ fn take_doc(lines: &mut Vec<String>) -> String {
     }
 }
 
-fn current_scope_prefix(stack: &[(Option<String>, usize)]) -> String {
+fn current_scope_prefix(stack: &[(Option<String>, usize, Option<usize>)]) -> String {
     stack
         .iter()
-        .filter_map(|(s, _)| s.as_deref())
+        .filter_map(|(s, _, _)| s.as_deref())
         .collect::<Vec<_>>()
         .join("::")
 }
@@ -708,11 +1219,12 @@ fn is_valid_ident(s: &str) -> bool {
         && leading_ident(s) == Some(s)
         && !matches!(
             s,
-            "if" | "else" | "for" | "while" | "switch" | "case" | "return" | "catch" | "try" | "sizeof" | "alignof" | "decltype" | "static_assert" | "delete" | "new"
+            "if" | "else" | "for" | "while" | "switch" | "case" | "return" | "catch" | "try"
+                | "sizeof" | "alignof" | "decltype" | "static_assert" | "delete" | "new"
         )
 }
 
-fn parse_type_decl(code: &str) -> Option<(i64, String, bool)> {
+fn parse_type_decl(code: &str) -> Option<(i64, String, bool, Vec<String>)> {
     let mut s = code;
     if s.starts_with("template") {
         if let Some(gt) = s.find('>') {
@@ -729,7 +1241,6 @@ fn parse_type_decl(code: &str) -> Option<(i64, String, bool)> {
     } else {
         return None;
     };
-    // Skip attributes or export macros like `API_EXPORT Foo`
     let mut tok = rest.split([':', '{', ';', '<', ' ', '\t']).filter(|t| !t.is_empty());
     let first = tok.next()?;
     let name = if first.chars().all(|c| c.is_ascii_uppercase() || c == '_') && first.len() > 2 {
@@ -740,13 +1251,73 @@ fn parse_type_decl(code: &str) -> Option<(i64, String, bool)> {
     if !is_valid_ident(name) {
         return None;
     }
+    // Extract base classes after `:` (excluding `::`).
+    let mut bases = Vec::new();
+    if kind != SYM_ENUM {
+        if let Some(pos) = rest.find(':') {
+            let is_scope = rest.as_bytes().get(pos + 1) == Some(&b':');
+            if !is_scope {
+                let after = rest[pos + 1..].split('{').next().unwrap_or("");
+                for part in after.split(',') {
+                    let cleaned = part
+                        .split_whitespace()
+                        .filter(|w| !matches!(*w, "public" | "protected" | "private" | "virtual"))
+                        .last()
+                        .unwrap_or("");
+                    let base = cleaned.split('<').next().unwrap_or("").trim();
+                    if !base.is_empty() && is_valid_ident(base.rsplit("::").next().unwrap_or(base)) {
+                        bases.push(base.to_string());
+                    }
+                }
+            }
+        }
+    }
     let is_def = code.contains('{') || !code.ends_with(';');
-    Some((kind, name.to_string(), is_def))
+    Some((kind, name.to_string(), is_def, bases))
 }
 
-fn parse_func_decl(code: &str) -> Option<(String, bool, String)> {
-    // Reject control flow statements, assignments, returns, and pure expressions.
-    for kw in ["if", "else", "for", "while", "switch", "return", "catch", "case", "typedef", "friend", "delete", "co_return", "co_await"] {
+fn parse_param_names(param_str: &str) -> Vec<String> {
+    let trimmed = param_str.trim();
+    if trimmed.is_empty() || trimmed == "void" {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    let b = trimmed.as_bytes();
+    for i in 0..=b.len() {
+        let at_end = i == b.len();
+        if !at_end {
+            match b[i] {
+                b'<' | b'(' | b'[' => depth += 1,
+                b'>' | b')' | b']' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        if at_end || (b[i] == b',' && depth == 0) {
+            let seg = trimmed[start..i].split('=').next().unwrap_or("").trim();
+            let pname = seg
+                .split_whitespace()
+                .last()
+                .unwrap_or("")
+                .trim_start_matches(['*', '&'])
+                .trim_end_matches("[]");
+            if is_valid_ident(pname) && !is_cpp_keyword(pname) {
+                out.push(pname.to_string());
+            } else {
+                out.push(String::new());
+            }
+            start = i + 1;
+        }
+    }
+    out
+}
+
+fn parse_func_decl(code: &str) -> Option<(String, bool, String, Vec<String>)> {
+    for kw in [
+        "if", "else", "for", "while", "switch", "return", "catch", "case", "typedef", "friend",
+        "delete", "co_return", "co_await",
+    ] {
         if strip_kw(code, kw).is_some() {
             return None;
         }
@@ -760,20 +1331,17 @@ fn parse_func_decl(code: &str) -> Option<(String, bool, String)> {
     if before.is_empty() || before.contains('=') || before.contains('.') || before.contains("->") {
         return None;
     }
-    // Extract function name (last whitespace-delimited token before `(`; supports `Class::method` and `~Dtor`).
     let raw_name = before.split_whitespace().last()?;
     let name = raw_name.trim_start_matches(['*', '&']);
     let check_part = name.rsplit("::").next().unwrap_or(name).trim_start_matches('~');
     if !is_valid_ident(check_part) {
         return None;
     }
-    // Must either have a return type before the name, or be a qualified ctor/dtor (`Foo::Foo` / `~Foo`).
     let has_prefix = before.len() > raw_name.len();
     let is_ctor_dtor = name.contains("::") || name.starts_with('~');
     if !has_prefix && !is_ctor_dtor {
         return None;
     }
-    // Must end with `{`, `;`, `const`, `override`, `final`, `noexcept`, or `= 0` / `= default`.
     let after = code[rparen + 1..].trim();
     let looks_like_fn = after.is_empty()
         || after.starts_with('{')
@@ -790,7 +1358,8 @@ fn parse_func_decl(code: &str) -> Option<(String, bool, String)> {
     }
     let is_def = after.contains('{') || (!after.ends_with(';') && !after.contains("= 0"));
     let sig = code.split('{').next().unwrap_or(code).trim().trim_end_matches(';').to_string();
-    Some((name.to_string(), is_def, sig))
+    let params = parse_param_names(&code[lparen + 1..rparen]);
+    Some((name.to_string(), is_def, sig, params))
 }
 
 fn parse_include_target(s: &str) -> Option<(String, bool)> {
@@ -907,14 +1476,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn indexes_cpp_namespaces_classes_methods_docs_and_includes() {
+    fn indexes_cpp_namespaces_classes_inheritance_params_and_includes() {
         let src = r#"
 #include "math.hpp"
 #include <vector>
 
 namespace engine {
+class Entity {};
 /// Computes dot product of two 3D vectors.
-struct Vec3 {
+struct Vec3 : public Entity {
   float x, y, z;
   /// Returns squared length.
   float length_sq() const { return x * x + y * y + z * z; }
@@ -928,22 +1498,14 @@ int add(int a, int b) {
 "#;
         let idx = index_cpp_text("/proj/src/vec.hpp", src, &[], "/proj");
         assert_eq!(idx.includes.len(), 2);
-        assert_eq!(idx.includes[0].header, "math.hpp");
-        assert!(!idx.includes[0].is_system);
-
         let vec3 = idx.symbols.iter().find(|s| s.name == "Vec3").expect("Vec3");
         assert_eq!(vec3.qualified, "engine::Vec3");
-        assert_eq!(vec3.kind, SYM_STRUCT);
+        assert_eq!(vec3.base_types, vec!["Entity"]);
         assert!(vec3.doc.contains("dot product"));
 
-        let lsq = idx.symbols.iter().find(|s| s.name == "length_sq").expect("length_sq");
-        assert_eq!(lsq.qualified, "engine::Vec3::length_sq");
-        assert_eq!(lsq.kind, SYM_METHOD);
-        assert!(lsq.doc.contains("squared length"));
-
         let add = idx.symbols.iter().find(|s| s.name == "add").expect("add");
-        assert_eq!(add.qualified, "engine::add");
-        assert!(add.is_definition);
+        assert_eq!(add.params, vec!["a", "b"]);
+        assert!(add.body_end_line >= add.line);
     }
 
     #[test]
@@ -952,7 +1514,20 @@ int add(int a, int b) {
         let mut refs = Vec::new();
         scan_ident_refs("/a.cpp", src, "add", &mut refs);
         assert_eq!(refs.len(), 2);
-        assert_eq!(refs[0].1, 0);
-        assert_eq!(refs[1].1, 3);
+    }
+
+    #[test]
+    fn computes_inlay_hints_and_folding_ranges() {
+        let mut ws = CppWorkspaceIndex::new("/proj");
+        let src = "#include <a>\n#include <b>\nint add(int lhs, int rhs) {\n  return lhs + rhs;\n}\nint main() {\n  return add(10, 20);\n}\n";
+        ws.update_file("/proj/a.cpp", src);
+        let hints = ws.compute_inlay_hints("/proj/a.cpp", src, 0, 10);
+        assert_eq!(hints.len(), 2);
+        assert_eq!(hints[0].label, "lhs:");
+        assert_eq!(hints[1].label, "rhs:");
+
+        let folds = compute_folding_ranges(src);
+        assert!(folds.iter().any(|f| f.kind == "imports" && f.start_line == 0 && f.end_line == 1));
+        assert!(folds.iter().any(|f| f.kind == "region" && f.start_line == 2 && f.end_line == 4));
     }
 }

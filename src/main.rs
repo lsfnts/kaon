@@ -11,6 +11,7 @@ mod interp;
 mod introspect;
 mod json;
 mod lithify;
+mod lsif;
 mod lsp;
 mod machine_file;
 mod options;
@@ -62,7 +63,8 @@ With build folders of your own:
        kaon ide [-C BUILD_FOLDER]
        kaon fmt [--check] [--style=google|llvm|webkit|allman] [--sort-includes] [FILE_OR_DIR...]
        kaon cache [stats [--json] | explain CMD... | gc | clear | -- CMD...]
-       kaon lsp
+       kaon lsif [SOURCE_DIR] [-o dump.lsif | --stdout]
+       kaon lsp [--listen HOST:PORT | --connect HOST:PORT | --daemon [--port PORT]]
 
 setup options:
   -Doption=value         set an option of the project, or a built-in one
@@ -110,7 +112,7 @@ fn main() -> ExitCode {
 
 fn dispatch(args: &[String]) -> Result<u8, String> {
     // These don't work on a build folder that could be found here.
-    let others = ["setup", "diff", "fmt", "cache", "lsp", "regenerate", "exec", "copy", "--version", "-V", "--help", "-h", "help"];
+    let others = ["setup", "diff", "fmt", "cache", "lsif", "lsp", "regenerate", "exec", "copy", "--version", "-V", "--help", "-h", "help"];
     if args.first().is_some_and(|a| others.contains(&a.as_str())) {
         return command(args);
     }
@@ -137,7 +139,8 @@ fn command(args: &[String]) -> Result<u8, String> {
         Some("ide") => runner::ide(&args[1..]),
         Some("fmt") => fmt::fmt_cmd(&args[1..]),
         Some("cache") => lithify::cache_cmd(&args[1..]),
-        Some("lsp") => lsp::run_lsp(),
+        Some("lsif") => lsif::lsif_cmd(&args[1..]),
+        Some("lsp") => lsp::run_lsp_cmd(&args[1..]),
         Some("regenerate") if args.len() == 2 => {
             let build = absolute(&args[1]);
             generate(&State::load(&build)?, &build, false, false)?;
