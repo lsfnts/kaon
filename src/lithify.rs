@@ -743,6 +743,37 @@ pub fn cache_cmd(args: &[String]) -> Result<u8, String> {
             println!("{} GC evicted {evicted} blob(s); remaining {:.2} MiB", paint("OK:", 32), total as f64 / (1024.0 * 1024.0));
             Ok(0)
         }
+        Some("bench") => {
+            let path = args.get(1).ok_or("cache bench needs a file path")?;
+            let raw = fs::read(path).map_err(|e| format!("can't read {path}: {e}"))?;
+            let mb = raw.len() as f64 / (1024.0 * 1024.0);
+            println!("KCAS v2 codec benchmark on `{path}` ({} bytes, {:.2} MiB):", raw.len(), mb);
+            for (name, profile) in [
+                ("KAON-LZ  (Fast)", crate::cas::CompressionProfile::Fast),
+                ("KAON-DEEP (BCJ/Shuf+SplitLZ+rANS8)", crate::cas::CompressionProfile::Deep),
+            ] {
+                let t0 = Instant::now();
+                let enc = crate::cas::encode_kcas_profile(&raw, profile);
+                let enc_s = t0.elapsed().as_secs_f64().max(1e-6);
+                let t1 = Instant::now();
+                let dec = crate::cas::decode_kcas(&enc)?;
+                let dec_s = t1.elapsed().as_secs_f64().max(1e-6);
+                if dec != raw {
+                    return Err(format!("{name}: roundtrip verification FAILED"));
+                }
+                let ratio = raw.len() as f64 / enc.len().max(1) as f64;
+                let pct = (enc.len() as f64 * 100.0) / raw.len().max(1) as f64;
+                println!(
+                    "  {name:<36} -> {:>9} B ({:>5.1}%, {:>4.2}x) | enc {:>7.1} MiB/s | dec {:>7.1} MiB/s",
+                    enc.len(),
+                    pct,
+                    ratio,
+                    mb / enc_s,
+                    mb / dec_s
+                );
+            }
+            Ok(0)
+        }
         Some("--") => {
             let cmd = &args[1..];
             if cmd.is_empty() {
