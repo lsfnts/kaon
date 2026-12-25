@@ -405,10 +405,11 @@ fn generate(state: &State, build: &str, clear: bool, by_hand: bool) -> Result<()
         }
     }
     if by_hand && is_file(&format!("{build}/.shuriken_log")) {
+        // Shuriken has to know that this file is new, or it would configure again. Not so for other files, as Meson does:
+        // those from a compiler cache, or that a step left as they were, have old time stamps, and would be made again.
+        runner::shuriken_quiet(build, &["-t", "restat", "build.shuriken"]);
         // Outputs that nothing makes any more are deleted. When Shuriken runs this itself, it has its logs open.
-        for t in ["restat", "cleandead"] {
-            runner::shuriken_quiet(build, &["-t", t]);
-        }
+        runner::shuriken_quiet(build, &["-t", "cleandead"]);
     }
 
     for (section, rows) in &i.summary {

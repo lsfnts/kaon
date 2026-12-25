@@ -215,6 +215,14 @@ test('slow', py, args: ['-c', 'import time; time.sleep(9)'], timeout: 1, suite: 
     assert!(p.ok_env(&["compile", "-C", "build"], &env).contains("no work to do"));
     assert_eq!(run(&env), "demo 3 set a b $x c\\d 7");
 
+    // A step may leave its output as it was, with an old time stamp. Configuring again doesn't make that a reason to run it.
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(1 << 30);
+    std::fs::File::options().write(true).open(p.dir.join("build/gen.h")).unwrap().set_modified(old).unwrap();
+    for args in [&["compile", "-C", "build"][..], &["setup", "build"], &["compile", "-C", "build"]] {
+        let out = p.ok_env(args, &env);
+        assert!(args[0] == "setup" || out.contains("no work to do"), "{out}");
+    }
+
     // A source that is no longer listed also leaves the library.
     p.write("lib/meson.build", "stat = static_library('stat', 'a.c')\nshar = shared_library('shar', 'c.cpp', link_with: stat)\n");
     let (ok, out) = p.kaon(&["compile", "-C", "build"], &[]);
