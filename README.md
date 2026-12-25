@@ -39,6 +39,12 @@ kaon watch build --test     # auto-reconfigure, rebuild, and re-test on file edi
 - **A smaller build file.** What all sources of a target have in common is written once: 1.9 MB instead of 19 MB for
   Godot Substrate, which Shuriken reads on every build.
 
+## Compiler cache
+
+If `lithify` is in `PATH`, Kaon compiles C, C++, Objective-C and Rust through it, without any setup. For all but Rust,
+`sccache` and `ccache` are next in line. A compiler that you name yourself, in `CC`, `CXX`, `RUSTC` or a machine file, is
+used as it is: write `CC="lithify clang"` to have both. `LITHIFY_DISABLE=1` turns the cache off for one build.
+
 ## What it has
 
 - Languages: C, C++, Objective-C and Objective-C++, assembly in these, and Rust.

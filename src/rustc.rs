@@ -9,6 +9,8 @@ pub struct Rustc {
     pub cmd: Vec<String>,
     /// Without `--target`, for procedural macros: they run in the compiler.
     pub host_cmd: Vec<String>,
+    /// What crates are compiled through, to cache them: lithify, unless the compiler was given.
+    pub launcher: Option<String>,
     pub version: String,
     pub target: String,
     /// Where the target's standard library is. Programs with a shared one need it to run.
@@ -22,7 +24,9 @@ impl Rustc {
     pub fn detect(given: Option<Vec<String>>, c: Option<&Compiler>, cross: bool, cache: &Rc<Cache>) -> Result<Self, String> {
         let env = std::env::var("RUSTC").ok().filter(|v| !v.trim().is_empty() && !cross);
         let env = env.map(|v| v.split_whitespace().map(str::to_string).collect());
-        let mut cmd = given.or(env).unwrap_or_else(|| vec!["rustc".into()]);
+        let given = given.or(env);
+        let launcher = if given.is_none() { which("lithify") } else { None };
+        let mut cmd = given.unwrap_or_else(|| vec!["rustc".into()]);
         if which(&cmd[0]).is_none() {
             return Err(format!("no Rust compiler found: {} isn't in PATH", cmd[0]));
         }
@@ -64,6 +68,7 @@ impl Rustc {
             stamp: format!("rustc {cmd:?} {}", o.out),
             cmd,
             host_cmd,
+            launcher,
             version,
             target,
             lib_dir: String::new(),

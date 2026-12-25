@@ -582,7 +582,8 @@ impl Interp {
             let c = self.compilers.values().next().cloned();
             let given = self.binaries.get("rust").cloned();
             let r = Rustc::detect(given, c.as_deref(), self.cross, &self.cache)?;
-            self.log(format!("Rust compiler: {} ({}, target {})", crate::paint(&r.cmd[0], 1), r.version, r.target));
+            let shown = r.launcher.iter().chain(&r.cmd[..1]).cloned().collect::<Vec<_>>().join(" ");
+            self.log(format!("Rust compiler: {} ({}, target {})", crate::paint(&shown, 1), r.version, r.target));
             self.rust = Some(Rc::new(r));
             return Ok(());
         }

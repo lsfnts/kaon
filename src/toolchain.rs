@@ -8,7 +8,9 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 pub const LANGS: &[&str] = &["c", "cpp", "objc", "objcpp"];
-const LAUNCHERS: &[&str] = &["ccache", "sccache", "kache", "lithify"];
+const LAUNCHERS: &[&str] = &["lithify", "sccache", "ccache", "kache"];
+/// Those that Kaon uses by itself if they are in `PATH`, the best one first.
+const DEFAULT_LAUNCHERS: &[&str] = &["lithify", "sccache", "ccache"];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Machine {
@@ -240,7 +242,7 @@ impl Compiler {
                 ("c" | "objc", false) => &["cc", "gcc", "clang"],
                 (_, false) => &["c++", "g++", "clang++"],
             };
-            let launcher = ["sccache", "ccache"].iter().find(|l| which(l).is_some());
+            let launcher = DEFAULT_LAUNCHERS.iter().find(|l| which(l).is_some());
             names
                 .iter()
                 .filter(|n| which(n).is_some())

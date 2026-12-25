@@ -353,6 +353,55 @@ test('dylib', executable('use-dyn', 'use_dyn.rs', link_with: dyn))
     assert!(!ok && out.contains("only Rust can use the library `my-lib`"), "{out}");
 }
 
+/// Without a compiler in the environment, Kaon compiles through lithify, and building from nothing again stores nothing new.
+#[test]
+fn lithify() {
+    if !can_build() || !has("lithify") {
+        return;
+    }
+    let p = Project::new(
+        "lithify",
+        &[
+            ("meson.build", "project('cached', 'c', 'cpp')\nexecutable('app', 'main.cpp', 'part.c')\n"),
+            ("main.cpp", "extern \"C\" int part(void);\nint main() { return part(); }\n"),
+            ("part.c", "int part(void) { return 0; }\n"),
+            ("rs/meson.build", "project('cached-rs', 'c', 'rust')\nstatic_library('one', 'one.rs')\n"),
+            ("rs/one.rs", "pub fn one() -> i32 { 1 }\n"),
+        ],
+    );
+    let cache = p.dir.join("cache").to_string_lossy().into_owned();
+    let env = [("CC", ""), ("CXX", ""), ("LITHIFY_DIR", cache.as_str()), ("LITHIFY_DAEMON", "0")];
+    let stored = || {
+        let o = Command::new("lithify").args(["stats", "--json"]).envs(env).output().unwrap();
+        let out = String::from_utf8_lossy(&o.stdout).into_owned();
+        let line = out.lines().find(|l| l.contains("\"entry_count\"")).unwrap_or_else(|| panic!("{out}"));
+        line.chars().filter(char::is_ascii_digit).collect::<String>().parse::<usize>().unwrap()
+    };
+    // A source that was just written isn't stored.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    // Without debug information, objects don't have the path of the build folder, so that all of them share these.
+    for (i, build) in ["one", "one", "two"].iter().enumerate() {
+        let _ = std::fs::remove_dir_all(p.dir.join(build));
+        p.ok_env(&["setup", build, "-Dbuildtype=release"], &env);
+        let out = p.ok_env(&["compile", "-C", build], &env);
+        assert_eq!((count(&out, "Compiling"), stored()), (2, 2), "build {i}: {out}");
+    }
+    let text = p.read("one/build.shuriken");
+    let rule = |text: &str, name: &str| {
+        let at = text.find(&format!("rule {name}_COMPILER\n")).unwrap();
+        text[at..].lines().nth(1).unwrap().to_string()
+    };
+    assert!(rule(&text, "c").contains("lithify") && rule(&text, "cpp").contains("lithify"), "{text}");
+    if has("rustc") {
+        p.ok_env(&["setup", "rs/build", "rs"], &env);
+        assert!(rule(&p.read("rs/build/build.shuriken"), "rust").contains("lithify"));
+    }
+
+    // One that was named is used as it is.
+    p.ok(&["setup", "named"]);
+    assert!(!rule(&p.read("named/build.shuriken"), "c").contains("lithify"));
+}
+
 /// A program that runs while building, and gets neither the arguments of the project nor, in a cross build, its compiler.
 #[test]
 fn native_program() {
