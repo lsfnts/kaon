@@ -1,107 +1,89 @@
-<p align="center">
-<img src="https://mesonbuild.com/assets/images/meson_logo.png">
-</p>
-Meson® is a project to create the best possible next-generation
-build system.
+# Kaon
 
-#### Status
+Kaon configures C, C++ and Rust projects that have `meson.build` files, and builds them with
+[Shuriken](https://github.com/lsfnts/shuriken). It's a rewrite in Rust of the part of
+[Meson](https://github.com/mesonbuild/meson) that such projects use, with the language of Meson 1.13.1. It needs no
+Python.
 
-[![PyPI](https://img.shields.io/pypi/v/meson.svg)](https://pypi.python.org/pypi/meson)
-[![Build Status](https://dev.azure.com/jussi0947/jussi/_apis/build/status/mesonbuild.meson)](https://dev.azure.com/jussi0947/jussi/_build/latest?definitionId=1)
-[![Codecov](https://codecov.io/gh/mesonbuild/meson/coverage.svg?branch=master)](https://codecov.io/gh/mesonbuild/meson/branch/master)
-
-#### Dependencies
-
- - [Python](https://python.org) (version 3.10 or newer)
- - [Ninja](https://ninja-build.org) (version 1.8.2 or newer)
-
-Latest Meson version supporting previous Python versions:
-- Python 3.9: **1.11**
-- Python 3.8: **1.11**
-- Python 3.7: **1.11**
-- Python 3.6: **0.61.5**
-- Python 3.5: **0.56.2**
-- Python 3.4: **0.45.1**
-
-#### Installing from source
-
-Meson is available on [PyPI](https://pypi.python.org/pypi/meson), so
-it can be installed with `pip3 install meson`.  The exact command to
-type to install with `pip` can vary between systems, be sure to use
-the Python 3 version of `pip`.
-
-If you wish you can install it locally with the standard Python command:
-
-```console
-python3 -m pip install meson
+```
+kaon setup build            # reads meson.build, writes build/build.shuriken
+kaon compile -C build       # or: shuriken -C build
+kaon test -C build          # --setup, --benchmark, --failfast, --repeat, --junit, --json
+kaon configure build -Doption=value
+kaon introspect build --targets
+kaon graph build --format mermaid
+kaon analyze build          # critical path, header fan-out bottlenecks, unity savings
+kaon diff build_a build_b   # structural build configuration diff
+kaon doctor build --strict  # static build hygiene and toolchain auditor
+kaon clean build            # remove built artifacts and object folders
+kaon watch build --test     # auto-reconfigure, rebuild, and re-test on file edits
 ```
 
-For builds using Ninja, Ninja can be downloaded directly from Ninja
-[GitHub release page](https://github.com/ninja-build/ninja/releases)
-or via [PyPI](https://pypi.python.org/pypi/ninja)
+`kaon --help` lists the options. `shuriken` has to be in `PATH`, or its path in the variable `SHURIKEN`.
 
-```console
-python3 -m pip install ninja
+## Differences from Meson
+
+- **Zero external dependencies.** Built purely on the Rust standard library — custom RFC 8259 SIMD JSON parser/writer,
+  pure-Rust FIPS 180-4 SHA-1, and cascading AVX-512/AVX2/SSE4.2/NEON string kernels.
+- **Faster.** Compiler probes run in parallel, results are shared across build folders, argument deduplication is O(1),
+  and `compile_commands.json` streams directly without building a DOM.
+- **Built-in build intelligence.** `kaon introspect`, `kaon graph` (DOT, Mermaid, JSON), `kaon analyze` (longest-chain
+  critical path, generated-header fan-out bottlenecks, unity build savings estimate, and unreferenced targets),
+  `kaon diff` (instant structural diff of two build directories), `kaon doctor` (static build hygiene auditor), and
+  `kaon clean`.
+- **`depend_env`** in `custom_target()`: names of environment variables that the command uses. It runs again when one of
+  them changes. Meson doesn't know this argument.
+- **Stale libraries:** on Windows, a library loses the objects of sources that were removed from it.
+- **An argument that Kaon doesn't know is an error,** not a warning, as ignoring it would build something else. Only
+  installing is skipped with a warning, as the build is the same without it.
+- **A smaller build file.** What all sources of a target have in common is written once: 1.9 MB instead of 19 MB for
+  Godot Substrate, which Shuriken reads on every build.
+
+## What it has
+
+- Languages: C, C++, Objective-C and Objective-C++, assembly in these, and Rust.
+- Compilers: Clang and GCC, natively and with cross files, and through ccache, sccache, kache and lithify. For Rust, rustc
+  with the target that fits the C compiler: with MinGW, that is `*-pc-windows-gnullvm` or `-gnu`, which has to be installed.
+- Rust: programs, all kinds of libraries, procedural macros, unit tests, linking with C and C++ in both directions, and
+  `rust-project.json` for rust-analyzer. Crates from Cargo and `bindgen` aren't supported.
+- Programs, static, shared, and `both_libraries()` (with zero double-compilation object reuse), unity builds
+  (`-Dunity=on|off|subprojects`, `-Dunity_size=N`), precompiled headers, `generator()`, `custom_target()`,
+  `add_project_dependencies()`, `test()`, `benchmark()`, `add_test_setup()`, subprojects that are already there, and
+  dependencies from pkg-config, `find_library()`, `threads` and the Vulkan SDK.
+- Modules: `fs`, `pkgconfig` (`generate()`), `python` (only to find Python), `rust` (only `test()` and
+  `proc_macro()`) and `windows` (only `compile_resources()`).
+
+What it doesn't have: installing, MSVC, Fortran, D, Java, C#, Vala, Swift and Cython, downloading subprojects, CMake
+dependencies and subprojects, coverage, and the other modules and backends. Apart from installing, these stop with an
+error that says so.
+
+## Working on it
+
+```
+cargo build --release
+cargo test --release                  # needs clang and shuriken in PATH for some tests
+cargo test --release -- --ignored     # also Meson's own test projects, as far as Kaon supports them
 ```
 
-More on Installing Meson build can be found at the
-[getting meson page](https://mesonbuild.com/Getting-meson.html).
+`tools/compare.py` compares what Meson and Kaon write for the same project, step by step. That is how to check a change:
+set the project up with both, with the same options, and run `tools/compare.py MESON_FOLDER KAON_FOLDER`.
 
-#### Creating a standalone script
+| File | |
+|---|---|
+| `src/parse.rs` | the language: words, expressions, statements |
+| `src/interp.rs` | runs it: variables, operators, methods of values |
+| `src/funcs.rs` | functions such as `executable()`, methods of compilers, modules |
+| `src/toolchain.rs` | finds compilers, runs checks and keeps their results |
+| `src/rustc.rs` | the same for Rust |
+| `src/backend.rs` | writes `build.shuriken`, `compile_commands.json`, and unity sources |
+| `src/backend/rust.rs` | the Rust part of that |
+| `src/introspect.rs` | `introspect`, `graph`, `analyze`, `diff`, `doctor`, and `clean` |
+| `src/json.rs` | zero-dependency RFC 8259 SIMD JSON parser and writer |
+| `src/simd.rs` | searches text with AVX-512, AVX2, SSE4.2 or NEON |
+| `src/runner.rs` | runs Shuriken, tests, benchmarks, setups, JUnit/JSON reports, `watch` |
 
-Meson can be run as a [Python zip
-app](https://docs.python.org/3/library/zipapp.html). To generate the
-executable run the following command:
+`KAON_DEBUG=1 kaon setup build` shows where the time goes. Asking the system about files was most of it, so `is_file()` lists
+each folder once.
 
-    ./packaging/create_zipapp.py --outfile meson.pyz --interpreter '/usr/bin/env python3' <source checkout>
-
-#### Running
-
-Meson requires that you have a source directory and a build directory
-and that these two are different. In your source root must exist a
-file called `meson.build`. To generate the build system run this
-command:
-
-`meson setup <source directory> <build directory>`
-
-Depending on how you obtained Meson the command might also be called
-`meson.py` instead of plain `meson`. In the rest of this document we
-are going to use the latter form.
-
-You can omit either of the two directories, and Meson will substitute
-the current directory and autodetect what you mean. This allows you to
-do things like this:
-
-```console
-cd <source root>
-meson setup builddir
-```
-
-To compile, cd into your build directory and type `ninja`. To run unit
-tests, type `ninja test`.
-
-More on running Meson build system commands can be found at the
-[running meson page](https://mesonbuild.com/Running-Meson.html)
-or by typing `meson --help`.
-
-#### Contributing
-
-We love code contributions. See the [contribution
-page](https://mesonbuild.com/Contributing.html) on the website for
-details.
-
-
-#### IRC
-
-The channel to use is `#mesonbuild` either via Matrix ([web
-interface][matrix_web]) or [OFTC IRC][oftc_irc].
-
-[matrix_web]: https://app.element.io/#/room/#mesonbuild:matrix.org
-[oftc_irc]: https://www.oftc.net/
-
-#### Further info
-
-More information about the Meson build system can be found at the
-[project's home page](https://mesonbuild.com).
-
-Meson is a registered trademark of ***Jussi Pakkanen***.
+`tests/meson` and `tests/meson-rust` have test projects of Meson, and the behaviour is modelled on Meson's source. Kaon has the same license,
+Apache 2.0. Meson's guidelines don't allow contributions written with AI, which Kaon is: don't send code from here there.

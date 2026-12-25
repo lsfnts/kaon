@@ -1,0 +1,19 @@
+1 basic
+2 sharedlib
+3 staticlib
+6 named staticlib
+7 private crate collision
+8 many files
+10 language stds
+14 external libm
+16 internal c dependencies
+17 staticlib link staticlib
+20 rust and cpp
+21 transitive dependencies
+23 crt-static
+29 self-contained
+30 rlib link subdir
+31 both machines
+36 staticlib rlib deps
+39 rustflags env
+41 shared-lib-no-static-libc

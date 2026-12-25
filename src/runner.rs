@@ -1,0 +1,597 @@
+//! Runs Shuriken, tests, and commands that need an environment or files for their input and output.
+
+use crate::util::*;
+use crate::{paint, value_of};
+use crate::json;
+use crate::json::Value as Json;
+use std::io::{Read, Write};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+fn find_shuriken() -> Result<String, String> {
+    if let Ok(s) = std::env::var("SHURIKEN") {
+        return which(&s).ok_or_else(|| format!("the program {s} in the variable SHURIKEN doesn't exist"));
+    }
+    which("shuriken").ok_or_else(|| {
+        "shuriken isn't in PATH. Get it from https://github.com/lsfnts/shuriken, or set the variable SHURIKEN".into()
+    })
+}
+
+pub fn shuriken(build: &str, args: &[String]) -> Result<u8, String> {
+    if !is_file(&join(build, "build.shuriken")) {
+        return Err(format!("{build} isn't a build folder of Kaon"));
+    }
+    let status = Command::new(find_shuriken()?).arg("-C").arg(build).args(args).status();
+    let code = status.map_err(|e| format!("can't run shuriken: {e}"))?.code().unwrap_or(1);
+    Ok(u8::try_from(code).unwrap_or(1))
+}
+
+/// Housekeeping, which the build works without.
+pub fn shuriken_quiet(build: &str, args: &[&str]) {
+    if let Ok(s) = find_shuriken() {
+        let null = Stdio::null;
+        let _ = Command::new(s).arg("-C").arg(build).args(args).stdout(null()).stderr(null()).status();
+    }
+}
+
+/// `kaon exec [--env K=V]... [--capture FILE] [--feed FILE] -- COMMAND...`
+pub fn exec(args: &[String]) -> Result<u8, String> {
+    let mut c_args = &args[..0];
+    let (mut env, mut capture, mut feed) = (Vec::new(), None, None);
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--" {
+            c_args = &args[i + 1..];
+            break;
+        }
+        if let Some(e) = value_of(args, &mut i, "--env")? {
+            env.push(e);
+        } else if let Some(f) = value_of(args, &mut i, "--capture")? {
+            capture = Some(f);
+        } else if let Some(f) = value_of(args, &mut i, "--feed")? {
+            feed = Some(f);
+        } else {
+            return Err(format!("exec: unknown option {}", args[i]));
+        }
+        i += 1;
+    }
+    let Some(program) = c_args.first() else { return Err("exec needs a command".into()) };
+    let mut c = Command::new(program_path(program));
+    c.args(&c_args[1..]).envs(env.iter().filter_map(|e| e.split_once('=')));
+    if let Some(f) = &feed {
+        c.stdin(std::fs::File::open(f).map_err(|e| format!("can't read {f}: {e}"))?);
+    }
+    let fail = |e| format!("can't run {program}: {e}");
+    let Some(out) = capture else {
+        return Ok(u8::try_from(c.status().map_err(fail)?.code().unwrap_or(1)).unwrap_or(1));
+    };
+    let o = c.stderr(Stdio::inherit()).output().map_err(fail)?;
+    if !o.status.success() {
+        return Ok(u8::try_from(o.status.code().unwrap_or(1)).unwrap_or(1));
+    }
+    // An output that didn't change keeps its time stamp, so that nothing after it is built again.
+    if !std::fs::read(&out).is_ok_and(|old| old == o.stdout) {
+        std::fs::write(&out, &o.stdout).map_err(|e| format!("can't write {out}: {e}"))?;
+    }
+    Ok(0)
+}
+
+struct TestCase {
+    name: String,
+    suites: Vec<String>,
+    cmd: Vec<String>,
+    env: Vec<(String, String)>,
+    workdir: String,
+    timeout: i64,
+    should_fail: bool,
+    parallel: bool,
+    priority: i64,
+}
+
+struct TestSetupCfg {
+    name: String,
+    env: Vec<(String, String)>,
+    exe_wrapper: Vec<String>,
+    timeout_multiplier: Option<f64>,
+    exclude_suites: Vec<String>,
+    is_default: bool,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Outcome {
+    Ok,
+    Fail,
+    Skip,
+    Timeout,
+}
+
+fn strings(j: &Json) -> Vec<String> {
+    j.as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default()
+}
+
+fn pairs(j: &Json) -> Vec<(String, String)> {
+    let pair = |p: &Json| Some((p[0].as_str()?.to_string(), p[1].as_str()?.to_string()));
+    j.as_array().map(|a| a.iter().filter_map(pair).collect()).unwrap_or_default()
+}
+
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c if (c as u32) < 0x20 && !matches!(c, '\t' | '\n' | '\r') => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn run_test(
+    t: &TestCase,
+    env: &[(String, String)],
+    wrapper: &[String],
+    factor: f64,
+) -> (Outcome, i32, String, Duration) {
+    let start = Instant::now();
+    let mut full_cmd: Vec<&str> = wrapper.iter().map(String::as_str).collect();
+    full_cmd.extend(t.cmd.iter().map(String::as_str));
+    let mut c = Command::new(program_path(full_cmd[0]));
+    c.args(&full_cmd[1..]).current_dir(&t.workdir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    c.envs(env.iter().chain(&t.env).map(|(k, v)| (k, v)));
+    let mut child = match c.spawn() {
+        Ok(c) => c,
+        Err(e) => return (Outcome::Fail, -1, format!("can't run {}: {e}", full_cmd[0]), start.elapsed()),
+    };
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    let mut readers = Vec::new();
+    let streams: [Box<dyn Read + Send>; 2] =
+        [Box::new(child.stdout.take().unwrap()), Box::new(child.stderr.take().unwrap())];
+    for mut s in streams {
+        let tx = tx.clone();
+        readers.push(std::thread::spawn(move || {
+            let mut buf = [0; 8192];
+            while let Ok(n) = s.read(&mut buf) {
+                if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+    drop(tx);
+    let limit = t.timeout as f64 * factor;
+    let mut timed_out = false;
+    let code = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s.code().unwrap_or(-1),
+            Ok(None) if limit > 0.0 && start.elapsed().as_secs_f64() > limit => {
+                let _ = child.kill();
+                timed_out = true;
+                break child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+            Err(_) => break -1,
+        }
+    };
+    let time = start.elapsed();
+    let mut out = Vec::new();
+    // A program that the test started may still have these open: don't wait for it.
+    while let Ok(b) = rx.recv_timeout(Duration::from_millis(500)) {
+        out.extend(b);
+    }
+    let out = String::from_utf8_lossy(&out).replace("\r\n", "\n");
+    let outcome = match (timed_out, code) {
+        (true, _) => Outcome::Timeout,
+        (_, 77) => Outcome::Skip,
+        (_, c) if (c == 0) != t.should_fail => Outcome::Ok,
+        _ => Outcome::Fail,
+    };
+    (outcome, code, out, time)
+}
+
+pub fn test(args: &[String]) -> Result<u8, String> {
+    let mut build = absolute(".");
+    let (mut suites, mut no_suites, mut names) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut list, mut rebuild, mut verbose, mut errors) = (false, true, false, false);
+    let (mut benchmark, mut failfast, mut as_json) = (false, false, false);
+    let mut setup_name: Option<String> = None;
+    let mut junit_path: Option<String> = None;
+    let mut repeat: usize = 1;
+    let mut jobs = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let mut factor: Option<f64> = None;
+    let mut i = 0;
+    while i < args.len() {
+        if let Some(v) = value_of(args, &mut i, "-C")? {
+            build = absolute(&v);
+        } else if let Some(v) = value_of(args, &mut i, "--suite")? {
+            suites.push(v);
+        } else if let Some(v) = value_of(args, &mut i, "--no-suite")? {
+            no_suites.push(v);
+        } else if let Some(v) = value_of(args, &mut i, "--setup")? {
+            setup_name = Some(v);
+        } else if let Some(v) = value_of(args, &mut i, "--junit")? {
+            junit_path = Some(v);
+        } else if let Some(v) = value_of(args, &mut i, "--repeat")? {
+            repeat = v.parse().ok().filter(|n| *n > 0).ok_or_else(|| format!("--repeat {v}: not a positive number"))?;
+        } else if let Some(v) =
+            value_of(args, &mut i, "-j")?.or(value_of(args, &mut i, "--num-processes")?)
+        {
+            jobs = v.parse().ok().filter(|n| *n > 0).ok_or_else(|| format!("-j {v}: not a number of tests"))?;
+        } else if let Some(v) =
+            value_of(args, &mut i, "-t")?.or(value_of(args, &mut i, "--timeout-multiplier")?)
+        {
+            factor = Some(v.parse().map_err(|_| format!("-t {v}: not a number"))?);
+        } else {
+            match args[i].as_str() {
+                "--list" => list = true,
+                "--no-rebuild" => rebuild = false,
+                "-v" | "--verbose" => verbose = true,
+                "--print-errorlogs" => errors = true,
+                "--benchmark" => benchmark = true,
+                "--failfast" | "-x" => failfast = true,
+                "--json" => as_json = true,
+                a if a.starts_with('-') => return Err(format!("test: unknown option {a}")),
+                a => names.push(a.to_string()),
+            }
+        }
+        i += 1;
+    }
+    let file = join(&build, "kaon-private/tests.json");
+    let load = || -> Result<Json, String> {
+        let text = read(&file).map_err(|_| format!("{build} isn't a build folder of Kaon"))?;
+        json::from_str(&text).map_err(|e| format!("{file}: {e}"))
+    };
+    load()?;
+    if rebuild && !list {
+        let code = shuriken(&build, &["all".into(), "kaon-test-prereq".into()])?;
+        if code != 0 {
+            return Ok(code);
+        }
+    }
+    // Building may have configured again, so this is read now.
+    let j = load()?;
+    let project = j["project"].as_str().unwrap_or_default().to_string();
+    let mut env = pairs(&j["env"]);
+    let mut setups: Vec<TestSetupCfg> = Vec::new();
+    for s in j["setups"].as_array().into_iter().flatten() {
+        setups.push(TestSetupCfg {
+            name: s["name"].as_str().unwrap_or_default().to_string(),
+            env: pairs(&s["env"]),
+            exe_wrapper: strings(&s["exe_wrapper"]),
+            timeout_multiplier: s["timeout_multiplier"].as_f64(),
+            exclude_suites: strings(&s["exclude_suites"]),
+            is_default: s["is_default"] == true,
+        });
+    }
+    let active_setup = match &setup_name {
+        Some(name) => Some(setups.iter().find(|s| s.name == *name).ok_or_else(|| format!("there is no test setup `{name}`"))?),
+        None => setups.iter().find(|s| s.is_default),
+    };
+    let mut wrapper: Vec<String> = Vec::new();
+    let mut effective_factor = factor.unwrap_or(1.0);
+    if let Some(s) = active_setup {
+        env.extend(s.env.iter().cloned());
+        wrapper = s.exe_wrapper.clone();
+        if factor.is_none()
+            && let Some(m) = s.timeout_multiplier
+        {
+            effective_factor = m;
+        }
+        no_suites.extend(s.exclude_suites.iter().cloned());
+    }
+
+    let mut tests: Vec<TestCase> = Vec::new();
+    for t in j["tests"].as_array().into_iter().flatten() {
+        let is_bench = t["is_benchmark"] == true;
+        if is_bench != benchmark {
+            continue;
+        }
+        tests.push(TestCase {
+            name: t["name"].as_str().unwrap_or_default().to_string(),
+            suites: strings(&t["suites"]),
+            cmd: strings(&t["cmd"]),
+            env: pairs(&t["env"]),
+            workdir: t["workdir"].as_str().unwrap_or_default().to_string(),
+            timeout: t["timeout"].as_i64().unwrap_or(30),
+            should_fail: t["should_fail"] == true,
+            parallel: t["parallel"] != false,
+            priority: t["priority"].as_i64().unwrap_or(0),
+        });
+    }
+    // A suite may be given with its project, as in `project:suite`.
+    let in_suite = |t: &TestCase, s: &String| {
+        t.suites.iter().any(|x| x == s || format!("{project}:{x}") == *s) || *s == project
+    };
+    for n in &names {
+        if !tests.iter().any(|t| t.name == *n) {
+            return Err(format!("there is no test `{n}`"));
+        }
+    }
+    for s in &suites {
+        if !tests.iter().any(|t| in_suite(t, s)) {
+            return Err(format!("there is no suite `{s}`"));
+        }
+    }
+    tests.retain(|t| {
+        (names.is_empty() || names.contains(&t.name))
+            && (suites.is_empty() || suites.iter().any(|s| in_suite(t, s)))
+            && !no_suites.iter().any(|s| in_suite(t, s))
+    });
+    tests.sort_by_key(|t| -t.priority);
+    if list {
+        for t in &tests {
+            let s = t.suites.iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join(", ");
+            println!("{}{}", t.name, if s.is_empty() { s } else { format!(" ({s})") });
+        }
+        return Ok(0);
+    }
+
+    let total = tests.len() * repeat;
+    let done = AtomicUsize::new(0);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let failed: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let counts = Mutex::new([0usize; 4]);
+    let log = Mutex::new(String::new());
+    let records: Mutex<Vec<(String, Outcome, i32, f64, String)>> = Mutex::new(Vec::new());
+    let run_start = Instant::now();
+
+    let one = |t: &TestCase| {
+        if failfast && stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let (outcome, code, out, time) = run_test(t, &env, &wrapper, effective_factor);
+        let (text, color) = match outcome {
+            Outcome::Ok => ("OK", 32),
+            Outcome::Fail => ("FAIL", 31),
+            Outcome::Skip => ("SKIP", 33),
+            Outcome::Timeout => ("TIMEOUT", 31),
+        };
+        let bad = matches!(outcome, Outcome::Fail | Outcome::Timeout);
+        if bad && failfast {
+            stop.store(true, Ordering::Relaxed);
+        }
+        let note = if outcome == Outcome::Fail { format!("  exit code {code}") } else { String::new() };
+        let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+        let line = format!("{n:>4}/{total} {:<44} {:<8} {:>7.2} s{note}", t.name, text, time.as_secs_f32());
+        counts.lock().unwrap()[outcome as usize] += 1;
+        records.lock().unwrap().push((t.name.clone(), outcome, code, time.as_secs_f64(), out.clone()));
+        let mut log = log.lock().unwrap();
+        *log += &format!("{line}\n$ {}\n{out}\n", t.cmd.join(" "));
+        if !as_json {
+            println!("{}", line.replacen(text, &paint(text, color), 1));
+            if verbose || errors && bad {
+                print!("{out}");
+                let _ = std::io::stdout().flush();
+            }
+        }
+        if bad {
+            failed.lock().unwrap().push(format!("{} ({})", t.name, text));
+        }
+    };
+
+    for _ in 0..repeat {
+        if failfast && stop.load(Ordering::Relaxed) {
+            break;
+        }
+        // First those that can run together, then one at a time those that can't.
+        let (together, alone): (Vec<&TestCase>, Vec<&TestCase>) = tests.iter().partition(|t| t.parallel);
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..jobs.min(together.len()) {
+                s.spawn(|| {
+                    while !stop.load(Ordering::Relaxed) {
+                        let Some(t) = together.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
+                        one(t);
+                    }
+                });
+            }
+        });
+        for t in alone {
+            if failfast && stop.load(Ordering::Relaxed) {
+                break;
+            }
+            one(t);
+        }
+    }
+
+    let log_file = join(&build, "kaon-private/testlog.txt");
+    std::fs::write(&log_file, log.into_inner().unwrap()).map_err(|e| format!("can't write {log_file}: {e}"))?;
+    let [ok, fail, skip, timeout] = counts.into_inner().unwrap();
+    let failed = failed.into_inner().unwrap();
+    let mut records = records.into_inner().unwrap();
+
+    if let Some(jp) = &junit_path {
+        use std::fmt::Write as _;
+        let mut xml = String::new();
+        writeln!(
+            xml,
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuite name=\"{}\" tests=\"{}\" failures=\"{}\" skipped=\"{}\" time=\"{:.3}\">",
+            xml_escape(&project),
+            records.len(),
+            fail + timeout,
+            skip,
+            run_start.elapsed().as_secs_f64()
+        )
+        .unwrap();
+        for (name, outcome, code, secs, out) in &records {
+            writeln!(xml, "  <testcase name=\"{}\" time=\"{secs:.3}\">", xml_escape(name)).unwrap();
+            match outcome {
+                Outcome::Fail => writeln!(xml, "    <failure message=\"exit code {code}\">{}</failure>", xml_escape(out)).unwrap(),
+                Outcome::Timeout => writeln!(xml, "    <failure message=\"timeout\">{}</failure>", xml_escape(out)).unwrap(),
+                Outcome::Skip => writeln!(xml, "    <skipped/>").unwrap(),
+                Outcome::Ok => {}
+            }
+            writeln!(xml, "  </testcase>").unwrap();
+        }
+        xml.push_str("</testsuite>\n");
+        std::fs::write(jp, xml).map_err(|e| format!("can't write {jp}: {e}"))?;
+    }
+
+    if as_json {
+        let items: Vec<Json> = records
+            .iter()
+            .map(|(name, outcome, code, secs, _)| {
+                let status = match outcome {
+                    Outcome::Ok => "ok",
+                    Outcome::Fail => "fail",
+                    Outcome::Skip => "skip",
+                    Outcome::Timeout => "timeout",
+                };
+                json!({"name": name, "status": status, "exit_code": code, "duration_s": secs})
+            })
+            .collect();
+        println!(
+            "{:#}",
+            json!({
+                "project": project,
+                "ok": ok,
+                "failed": fail,
+                "skipped": skip,
+                "timeout": timeout,
+                "duration_s": run_start.elapsed().as_secs_f64(),
+                "tests": items,
+            })
+        );
+        return Ok(u8::from(!failed.is_empty()));
+    }
+
+    println!("\nOk: {ok}  Failed: {fail}  Skipped: {skip}  Timed out: {timeout}\nLog: {log_file}");
+    if records.len() > 3 {
+        records.sort_by(|a, b| b.3.total_cmp(&a.3));
+        let top: Vec<String> = records.iter().take(3).map(|(n, _, _, s, _)| format!("{n} ({s:.2}s)")).collect();
+        println!("Slowest: {}", top.join(", "));
+    }
+    for f in &failed {
+        println!("  {}", paint(f, 31));
+    }
+    Ok(u8::from(!failed.is_empty()))
+}
+
+/// `kaon watch [-C BUILD_FOLDER | BUILD_FOLDER] [--test] [--interval MS] [--once]`
+pub fn watch(args: &[String]) -> Result<u8, String> {
+    let mut build = String::new();
+    let mut run_tests = false;
+    let mut once = false;
+    let mut interval_ms: u64 = 250;
+    let mut i = 0;
+    while i < args.len() {
+        if let Some(v) = value_of(args, &mut i, "-C")? {
+            build = absolute(&v);
+        } else if let Some(v) = value_of(args, &mut i, "--interval")? {
+            interval_ms = v.parse().ok().filter(|n| *n >= 20).ok_or_else(|| format!("--interval {v}: must be >= 20 ms"))?;
+        } else {
+            match args[i].as_str() {
+                "--test" | "-t" => run_tests = true,
+                "--once" => once = true,
+                a if a.starts_with('-') => return Err(format!("watch: unknown option {a}")),
+                a if build.is_empty() => build = absolute(a),
+                a => return Err(format!("watch: unexpected argument {a}")),
+            }
+        }
+        i += 1;
+    }
+    if build.is_empty() {
+        build = absolute(".");
+    }
+
+    let collect_files = |build: &str| -> Result<(Vec<String>, Vec<String>), String> {
+        let p = join(build, "kaon-private/introspect.json");
+        let text = read(&p).map_err(|_| format!("{build} isn't a configured Kaon build folder"))?;
+        let meta: Json = json::from_str(&text).map_err(|e| format!("{p}: {e}"))?;
+        let mut buildsys: Vec<String> = meta["buildsystem_files"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect();
+        buildsys.sort();
+        buildsys.dedup();
+        let mut sources: Vec<String> = Vec::new();
+        for t in meta["targets"].as_array().into_iter().flatten() {
+            for s in t["sources"].as_array().into_iter().flatten().filter_map(|v| v.as_str()) {
+                if !s.starts_with(build) {
+                    sources.push(s.to_string());
+                }
+            }
+        }
+        sources.sort();
+        sources.dedup();
+        Ok((buildsys, sources))
+    };
+
+    let mtime_of = |path: &str| -> Option<std::time::SystemTime> {
+        std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
+    };
+    let snapshot = |files: &[String]| -> Vec<(String, Option<std::time::SystemTime>)> {
+        files.iter().map(|f| (f.clone(), mtime_of(f))).collect()
+    };
+
+    let (mut buildsys, mut sources) = collect_files(&build)?;
+    println!(
+        "{} {} buildsystem file(s) and {} source file(s) in {build} (poll {}ms{})",
+        paint("Watching", 32),
+        buildsys.len(),
+        sources.len(),
+        interval_ms,
+        if run_tests { ", +test" } else { "" }
+    );
+    if once {
+        return Ok(0);
+    }
+
+    let mut snap_bs = snapshot(&buildsys);
+    let mut snap_src = snapshot(&sources);
+    let me = std::env::current_exe().map_err(|e| format!("can't locate kaon executable: {e}"))?;
+
+    loop {
+        std::thread::sleep(Duration::from_millis(interval_ms));
+        let next_bs = snapshot(&buildsys);
+        let next_src = snapshot(&sources);
+        let bs_changed = next_bs != snap_bs;
+        let src_changed = next_src != snap_src;
+        if !bs_changed && !src_changed {
+            continue;
+        }
+        if bs_changed {
+            println!("\n{} buildsystem change detected, reconfiguring...", paint("[watch]", 36));
+            let st = Command::new(&me).args(["regenerate", &build]).status().map_err(|e| format!("regenerate: {e}"))?;
+            if !st.success() {
+                eprintln!("{} reconfigure failed", paint("[watch]", 31));
+                snap_bs = next_bs;
+                snap_src = next_src;
+                continue;
+            }
+            if let Ok((new_bs, new_src)) = collect_files(&build) {
+                buildsys = new_bs;
+                sources = new_src;
+            }
+        } else {
+            println!("\n{} source change detected, rebuilding...", paint("[watch]", 36));
+        }
+
+        let mut build_ok = true;
+        if find_shuriken().is_ok() {
+            match shuriken(&build, &[]) {
+                Ok(0) => {}
+                Ok(code) => {
+                    eprintln!("{} build failed (exit {code})", paint("[watch]", 31));
+                    build_ok = false;
+                }
+                Err(e) => {
+                    eprintln!("{} {e}", paint("[watch]", 31));
+                    build_ok = false;
+                }
+            }
+        }
+        if build_ok && run_tests {
+            let _ = test(&["-C".into(), build.clone(), "--no-rebuild".into()]);
+        }
+        snap_bs = snapshot(&buildsys);
+        snap_src = snapshot(&sources);
+    }
+}

@@ -1,0 +1,457 @@
+//! Kaon: configures projects with `meson.build` files, and builds them with Shuriken.
+
+mod backend;
+mod funcs;
+mod interp;
+mod introspect;
+mod json;
+mod machine_file;
+mod options;
+mod parse;
+mod runner;
+mod rustc;
+mod simd;
+mod toolchain;
+mod util;
+mod value;
+
+use interp::Interp;
+use json::Value as Json;
+use std::collections::{BTreeMap, HashMap};
+use std::io::IsTerminal;
+use std::process::ExitCode;
+use std::rc::Rc;
+use toolchain::{Cache, Machine};
+use util::*;
+
+const USAGE: &str = "\
+usage: kaon setup [options] BUILD_FOLDER [SOURCE_FOLDER]
+       kaon compile [-C BUILD_FOLDER] [-j N] [-v] [TARGET...]
+       kaon test [-C BUILD_FOLDER] [options] [TEST...]
+       kaon configure [BUILD_FOLDER] [-Doption=value...]
+       kaon introspect [-C BUILD_FOLDER] [--targets|--buildoptions|--tests|--benchmarks|--projectinfo|--dependencies|--compilers|--buildsystem-files|--all]
+       kaon graph [-C BUILD_FOLDER] [--format dot|mermaid|json] [--target NAME]
+       kaon analyze [-C BUILD_FOLDER] [--json]
+       kaon diff BUILD_A BUILD_B [--json]
+       kaon doctor [-C BUILD_FOLDER] [--strict] [--json]
+       kaon clean [-C BUILD_FOLDER] [--dry-run]
+       kaon watch [-C BUILD_FOLDER] [--test] [--interval MS] [--once]
+
+setup options:
+  -Doption=value         set an option of the project, or a built-in one
+  --buildtype TYPE       the same as -Dbuildtype=TYPE
+  --native-file FILE     compilers and options for this machine
+  --cross-file FILE      compilers and options for another machine
+  --wipe                 forget the earlier options and results of checks
+  --clearcache           forget the earlier results of checks
+
+test options:
+  --suite NAME           only tests of this suite (repeatable)
+  --no-suite NAME        no tests of this suite (repeatable)
+  --setup NAME           apply a test setup registered with add_test_setup()
+  --benchmark            run benchmarks instead of unit tests
+  --list                 list the tests instead of running them
+  --no-rebuild           don't build first
+  --failfast, -x         stop on first failure
+  --repeat N             run each test N times
+  --junit FILE           write a JUnit XML test report
+  --json                 print machine-readable JSON results
+  -j N                   how many tests run at the same time
+  -t FACTOR              multiply the time limits, 0 for no limit
+  -v                     show what the tests print
+  --print-errorlogs      show what failed tests print
+";
+
+pub fn paint(s: &str, color: u8) -> String {
+    let on = std::io::stdout().is_terminal() || std::env::var("CLICOLOR_FORCE").is_ok_and(|v| v != "0");
+    if on && std::env::var("NO_COLOR").is_err() { format!("\x1b[{color}m{s}\x1b[0m") } else { s.to_string() }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // Reading nested expressions takes more stack than Windows gives the main thread.
+    let job = std::thread::Builder::new().stack_size(64 << 20).spawn(move || dispatch(&args));
+    match job.expect("can't start a thread").join() {
+        Ok(Ok(code)) => ExitCode::from(code),
+        Ok(Err(e)) => {
+            eprintln!("{} {e}", paint("ERROR:", 31));
+            ExitCode::from(1)
+        }
+        Err(_) => ExitCode::from(2),
+    }
+}
+
+fn dispatch(args: &[String]) -> Result<u8, String> {
+    match args.first().map(String::as_str) {
+        Some("setup") => setup(&args[1..]),
+        Some("compile") => compile(&args[1..]),
+        Some("test") => runner::test(&args[1..]),
+        Some("configure") => configure(&args[1..]),
+        Some("introspect") => introspect::introspect(&args[1..]),
+        Some("graph") => introspect::graph(&args[1..]),
+        Some("analyze") => introspect::analyze(&args[1..]),
+        Some("diff") => introspect::diff(&args[1..]),
+        Some("doctor") => introspect::doctor(&args[1..]),
+        Some("clean") => introspect::clean(&args[1..]),
+        Some("watch") => runner::watch(&args[1..]),
+        Some("regenerate") if args.len() == 2 => {
+            let build = absolute(&args[1]);
+            generate(&State::load(&build)?, &build, false, false)?;
+            Ok(0)
+        }
+        Some("exec") => runner::exec(&args[1..]),
+        Some("copy") if args.len() == 3 => {
+            let text = std::fs::read(&args[1]).map_err(|e| format!("can't read {}: {e}", args[1]))?;
+            std::fs::write(&args[2], text).map_err(|e| format!("can't write {}: {e}", args[2]))?;
+            Ok(0)
+        }
+        Some("--version" | "-V") => {
+            println!("{}", env!("CARGO_PKG_VERSION"));
+            Ok(0)
+        }
+        Some("--help" | "-h" | "help") | None => {
+            print!("{USAGE}");
+            Ok(0)
+        }
+        Some(c) => Err(format!("unknown command `{c}`\n\n{USAGE}")),
+    }
+}
+
+/// How a build folder was set up.
+#[derive(Default)]
+pub struct State {
+    pub src: String,
+    pub options: BTreeMap<String, String>,
+    pub native: Vec<String>,
+    pub cross: Vec<String>,
+}
+
+impl State {
+    fn path(build: &str) -> String {
+        format!("{build}/kaon-private/setup.json")
+    }
+
+    pub fn load(build: &str) -> Result<State, String> {
+        let text = read(&Self::path(build)).map_err(|_| format!("{build} isn't a build folder of Kaon"))?;
+        let j: Json = json::from_str(&text).map_err(|e| format!("{}: {e}", Self::path(build)))?;
+        let list = |k: &str| -> Vec<String> {
+            j[k].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default()
+        };
+        Ok(State {
+            src: j["source"].as_str().unwrap_or_default().to_string(),
+            options: j["options"]
+                .as_object()
+                .map(|o| o.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string())).collect())
+                .unwrap_or_default(),
+            native: list("native_files"),
+            cross: list("cross_files"),
+        })
+    }
+
+    fn save(&self, build: &str) -> Result<(), String> {
+        let j = json!({"source": self.src, "options": self.options, "native_files": self.native, "cross_files": self.cross});
+        write_if_changed(&Self::path(build), &format!("{j:#}\n")).map(drop)
+    }
+}
+
+/// The value of an option such as `--native-file x` or `--native-file=x`.
+pub fn value_of(args: &[String], i: &mut usize, name: &str) -> Result<Option<String>, String> {
+    let a = &args[*i];
+    if a == name {
+        *i += 1;
+        return args.get(*i).cloned().map(Some).ok_or_else(|| format!("{name} needs a value"));
+    }
+    Ok(a.strip_prefix(name).and_then(|r| r.strip_prefix('=')).map(String::from))
+}
+
+fn define(state: &mut State, text: &str) -> Result<(), String> {
+    let (k, v) = text.split_once('=').ok_or_else(|| format!("-D{text} has no value"))?;
+    state.options.insert(k.to_string(), v.to_string());
+    Ok(())
+}
+
+fn setup(args: &[String]) -> Result<u8, String> {
+    let mut new = State::default();
+    let mut folders = Vec::new();
+    let (mut wipe, mut clear) = (false, false);
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if let Some(v) = value_of(args, &mut i, "--native-file")? {
+            new.native.push(absolute(&v));
+        } else if let Some(v) = value_of(args, &mut i, "--cross-file")? {
+            new.cross.push(absolute(&v));
+        } else if let Some(v) = value_of(args, &mut i, "--buildtype")? {
+            new.options.insert("buildtype".into(), v);
+        } else if a == "-D" {
+            i += 1;
+            define(&mut new, args.get(i).ok_or("-D needs an option")?)?;
+        } else if let Some(d) = a.strip_prefix("-D") {
+            define(&mut new, d)?;
+        } else if a == "--wipe" {
+            (wipe, clear) = (true, true);
+        } else if a == "--clearcache" {
+            clear = true;
+        } else if a == "--reconfigure" {
+            // This is what a second `setup` does anyway.
+        } else if a.starts_with('-') {
+            return Err(format!("unknown option {a}\n\n{USAGE}"));
+        } else {
+            folders.push(absolute(a));
+        }
+        i += 1;
+    }
+    let here = absolute(".");
+    let (a, b) = match folders.as_slice() {
+        [] => return Err("setup needs a build folder".into()),
+        [a] => (a.clone(), here),
+        [a, b] => (a.clone(), b.clone()),
+        _ => return Err("setup takes at most two folders".into()),
+    };
+    // They may be given in either order: the source folder is the one with a meson.build.
+    let has = |d: &str| is_file(&join(d, "meson.build"));
+    let (build, src) = if !has(&b) && has(&a) { (b, a) } else { (a, b) };
+    let old = State::load(&build).ok();
+    let src = match &old {
+        Some(o) if !has(&src) => o.src.clone(),
+        _ if has(&src) => src,
+        _ => return Err(format!("{src} has no meson.build")),
+    };
+    if build == src {
+        return Err("the build folder can't be the source folder".into());
+    }
+    let mut state = match old {
+        Some(o) if !wipe => o,
+        _ => State::default(),
+    };
+    state.src = src;
+    state.options.extend(new.options);
+    if !new.native.is_empty() {
+        state.native = new.native;
+    }
+    if !new.cross.is_empty() {
+        state.cross = new.cross;
+    }
+    generate(&state, &build, clear, true)?;
+    Ok(0)
+}
+
+fn configure(args: &[String]) -> Result<u8, String> {
+    let mut changes = State::default();
+    let mut build = None;
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "-D" {
+            i += 1;
+            define(&mut changes, args.get(i).ok_or("-D needs an option")?)?;
+        } else if let Some(d) = a.strip_prefix("-D") {
+            define(&mut changes, d)?;
+        } else if a.starts_with('-') {
+            return Err(format!("unknown option {a}\n\n{USAGE}"));
+        } else {
+            build = Some(absolute(a));
+        }
+        i += 1;
+    }
+    let build = build.unwrap_or_else(|| absolute("."));
+    let mut state = State::load(&build)?;
+    if changes.options.is_empty() {
+        let text = read(&format!("{build}/kaon-private/options.json"))?;
+        let j: Json = json::from_str(&text)?;
+        for (title, project) in [("Project options", true), ("Built-in options", false)] {
+            println!("{}", paint(title, 1));
+            for o in j.as_array().into_iter().flatten().filter(|o| o["project"] == project) {
+                let s = |k: &str| o[k].as_str().unwrap_or_default().to_string();
+                println!("  {:<32} {:<24} {}", s("name"), s("value"), s("description"));
+            }
+            println!();
+        }
+        return Ok(0);
+    }
+    state.options.extend(changes.options);
+    generate(&state, &build, false, true)?;
+    Ok(0)
+}
+
+fn compile(args: &[String]) -> Result<u8, String> {
+    let mut build = absolute(".");
+    let mut pass = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if let Some(v) = value_of(args, &mut i, "-C")? {
+            build = absolute(&v);
+        } else if args[i] == "--clean" {
+            pass.extend(["-t".to_string(), "clean".into()]);
+        } else {
+            pass.push(args[i].clone());
+        }
+        i += 1;
+    }
+    runner::shuriken(&build, &pass)
+}
+
+/// Reads the project and writes the build files.
+fn generate(state: &State, build: &str, clear: bool, by_hand: bool) -> Result<(), String> {
+    let start = std::time::Instant::now();
+    let private = format!("{build}/kaon-private");
+    mkdir(&private)?;
+    let cache = Rc::new(Cache::load(&private));
+    if clear {
+        cache.clear();
+    }
+    let build_machine = Machine::build();
+    let mut i = Interp {
+        opts: options::Options::new(),
+        src: state.src.clone(),
+        build: build.to_string(),
+        to_src: relative(&state.src, build).unwrap_or(state.src.clone()),
+        private: private.clone(),
+        subdir: String::new(),
+        subproject: String::new(),
+        project_dir: String::new(),
+        vars: HashMap::new(),
+        compilers: BTreeMap::new(),
+        native_compilers: BTreeMap::new(),
+        native_binaries: HashMap::new(),
+        rust: None,
+        machine: Rc::new(build_machine.clone()),
+        build_machine: Rc::new(build_machine),
+        cross: !state.cross.is_empty(),
+        binaries: HashMap::new(),
+        properties: HashMap::new(),
+        cache: cache.clone(),
+        project_name: String::new(),
+        project_version: String::new(),
+        project_license: vec![],
+        project_args: HashMap::new(),
+        project_link_args: HashMap::new(),
+        project_deps: HashMap::new(),
+        global_args: HashMap::new(),
+        global_link_args: HashMap::new(),
+        targets: vec![],
+        tests: vec![],
+        test_setups: vec![],
+        post: vec![],
+        regen: vec![],
+        summary: vec![],
+        subproject_dir: "subprojects".into(),
+        subprojects: HashMap::new(),
+        dep_overrides: HashMap::new(),
+        dep_cache: HashMap::new(),
+        program_overrides: HashMap::new(),
+        program_cache: HashMap::new(),
+        files_read: vec![],
+        warned_install: false,
+        verbose: std::env::var("KAON_DEBUG").is_ok(),
+    };
+    println!("{}", paint(&format!("Kaon {}", env!("CARGO_PKG_VERSION")), 1));
+    println!("Source folder: {}\nBuild folder: {build}", i.src);
+    // Options of variables such as CFLAGS come first, then machine files, then the command line.
+    if !i.cross {
+        for (var, opts) in [
+            ("CPPFLAGS", &["c_args", "cpp_args", "objc_args", "objcpp_args"][..]),
+            ("CFLAGS", &["c_args"]),
+            ("CXXFLAGS", &["cpp_args"]),
+            ("OBJCFLAGS", &["objc_args"]),
+            ("OBJCXXFLAGS", &["objcpp_args"]),
+            ("RUSTFLAGS", &["rust_args"]),
+            ("LDFLAGS",&["c_link_args", "cpp_link_args", "objc_link_args", "objcpp_link_args"]),
+        ] {
+            let Ok(v) = std::env::var(var) else { continue };
+            for o in opts {
+                let e = i.opts.given.entry(o.to_string()).or_default();
+                for w in v.split_whitespace() {
+                    if !e.is_empty() {
+                        e.push(',');
+                    }
+                    e.push_str(w);
+                }
+            }
+        }
+    }
+    let given = i.opts.given.clone();
+    for f in &state.native {
+        machine_file::load(&mut i, f)?;
+    }
+    if !state.cross.is_empty() {
+        // Only the programs are of use then.
+        i.native_binaries = std::mem::take(&mut i.binaries);
+        i.properties.clear();
+        i.opts.given = given;
+        for f in &state.cross {
+            machine_file::load(&mut i, f)?;
+        }
+    }
+    i.opts.given.extend(state.options.iter().map(|(k, v)| (k.clone(), v.clone())));
+
+    let result = i.run_file();
+    cache.save();
+    result.map_err(|e| match e.at {
+        Some((file, 0)) => format!("{file}: {}", e.msg),
+        Some((file, line)) => format!("{file}:{line}: {}", e.msg),
+        None => e.msg,
+    })?;
+    if i.project_name.is_empty() {
+        return Err("meson.build doesn't call project()".into());
+    }
+    for n in state.options.keys() {
+        if !i.opts.all.contains_key(n) {
+            return Err(format!("unknown option `{n}`"));
+        }
+    }
+
+    let read = start.elapsed();
+    let kaon = std::env::current_exe().map_err(|e| e.to_string())?;
+    backend::write(&i, &slashes(&kaon.to_string_lossy())).map_err(|e| e.msg)?;
+    cache.save();
+    if i.verbose {
+        let waited = WAITED.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0;
+        let (read, write) = (read.as_secs_f64() * 1000.0, (start.elapsed() - read).as_secs_f64() * 1000.0);
+        println!("Reading {read:.1} ms, of which {waited:.1} ms for other programs. Writing {write:.1} ms");
+    }
+    let options: Vec<Json> = i
+        .opts
+        .all
+        .iter()
+        .map(|(n, o)| {
+            json!({"name": n, "value": o.value.to_text(), "description": o.description, "project": o.project})
+        })
+        .collect();
+    write_if_changed(&format!("{private}/options.json"), &format!("{:#}\n", Json::Array(options)))?;
+    write_if_changed(&format!("{build}/.gitignore"), "# Written by Kaon.\n*\n")?;
+    state.save(build)?;
+    for p in &i.post {
+        let o = run(&p.cmd, build, &i.script_env(), None)?;
+        print!("{}{}", o.out, o.err);
+        if o.code != 0 {
+            return Err(format!("the script {} failed with exit code {}", p.cmd.join(" "), o.code));
+        }
+    }
+    if by_hand && is_file(&format!("{build}/.shuriken_log")) {
+        // Shuriken has to know that this file is new, or it would configure again. Not so for other files, as Meson does:
+        // those from a compiler cache, or that a step left as they were, have old time stamps, and would be made again.
+        runner::shuriken_quiet(build, &["-t", "restat", "build.shuriken"]);
+        // Outputs that nothing makes any more are deleted. When Shuriken runs this itself, it has its logs open.
+        runner::shuriken_quiet(build, &["-t", "cleandead"]);
+    }
+
+    for (section, rows) in &i.summary {
+        println!("\n  {}", paint(section, 1));
+        let width = rows.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+        for (k, v) in rows {
+            println!("    {k:<width$}: {}", v.replace('\n', &format!("\n{}", " ".repeat(width + 6))));
+        }
+    }
+    let count = |build: bool| i.targets.iter().filter(|t| matches!(t, value::AnyTarget::Build(_)) == build).count();
+    let (hits, runs) = *cache.hits.borrow();
+    println!(
+        "\n{} targets, {} custom targets, {} tests. {hits} of {} checks from the cache. Done in {:.1} s.",
+        count(true),
+        count(false),
+        i.tests.len(),
+        hits + runs,
+        start.elapsed().as_secs_f32()
+    );
+    Ok(())
+}
