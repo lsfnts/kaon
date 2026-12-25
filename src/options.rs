@@ -50,8 +50,8 @@ impl Opt {
         Ok(match &self.kind {
             OptKind::Str => OptValue::Str(text.to_string()),
             OptKind::Bool => match text.to_ascii_lowercase().as_str() {
-                "true" => OptValue::Bool(true),
-                "false" => OptValue::Bool(false),
+                "true" | "yes" | "on" => OptValue::Bool(true),
+                "false" | "no" | "off" => OptValue::Bool(false),
                 _ => return Err(bad("true or false")),
             },
             OptKind::Int(min, max) => {
@@ -69,6 +69,8 @@ impl Opt {
             }
             OptKind::Feature => match text {
                 "enabled" | "disabled" | "auto" => OptValue::Feature(text.to_string()),
+                "true" | "yes" | "on" => OptValue::Feature("enabled".into()),
+                "false" | "no" | "off" => OptValue::Feature("disabled".into()),
                 _ => return Err(bad("enabled, disabled or auto")),
             },
             OptKind::Array(choices) => {

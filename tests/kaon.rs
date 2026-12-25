@@ -353,6 +353,72 @@ test('dylib', executable('use-dyn', 'use_dyn.rs', link_with: dyn))
     assert!(!ok && out.contains("only Rust can use the library `my-lib`"), "{out}");
 }
 
+/// Building from the project's folder, without naming a build folder.
+#[test]
+fn from_project_folder() {
+    if !can_build() {
+        return;
+    }
+    let p = Project::new(
+        "from project",
+        &[
+            (
+                "meson.build",
+                "project('auto', 'c')\nexe = executable('app', 'main.c', c_args: '-DWHO=\"@0@ @1@ @2@\"'.format(\n  \
+                 get_option('who'), get_option('loud'), get_option('extra').enabled()))\ntest('t', exe)\nsubdir('sub')\n",
+            ),
+            (
+                "meson.options",
+                "option('who', type: 'string', value: 'nobody')\noption('loud', type: 'boolean', value: false)\n\
+                 option('extra', type: 'feature')\n",
+            ),
+            ("main.c", "#include <stdio.h>\nint main(void) { puts(WHO); return 0; }\n"),
+            ("sub/meson.build", "x = 1\n"),
+        ],
+    );
+    let says = |args: &[&str], what: &str| {
+        let out = p.ok(&[&["test", "-v"], args].concat());
+        assert!(out.lines().any(|l| l == what), "{args:?}: {out}");
+    };
+    assert_eq!(count(&p.ok(&[]), "Compiling"), 1);
+    // Nothing is configured or built again.
+    let out = p.ok(&[]);
+    assert!(out.contains("no work to do") && !out.contains("Source folder"), "{out}");
+    says(&[], "nobody false false");
+    // Options have a folder of their own, and aren't remembered.
+    says(&["who=me", "loud=yes", "extra=on"], "me true true");
+    assert!(p.dir.join("build/extra-yes.loud-yes.who-me/build.shuriken").exists());
+    assert!(p.ok(&["who=me", "loud=true", "extra=on"]).contains("no work to do"));
+    assert!(p.ok(&[]).contains("no work to do"));
+    // Also from a folder inside, and in the build folder.
+    for d in ["sub", "build/default"] {
+        let (ok, out) = kaon(&p.dir.join(d), &[], &[]);
+        assert!(ok && out.contains("no work to do"), "{d}: {out}");
+    }
+
+    // custom.ini, then the profile, then the command line. A change of the files counts.
+    p.write("custom.ini", "[project options]\nwho = 'custom'\nloud = true\n");
+    p.write("profiles/fast.ini", "[project options]\nwho = 'fast'\n");
+    says(&[], "custom true false");
+    says(&["profile=fast"], "fast true false");
+    says(&["profile=fast", "loud=no"], "fast false false");
+    assert!(p.dir.join("build/fast.loud-no/build.shuriken").exists());
+    let out = p.kaon(&["profile=slow"], &[]).1;
+    assert!(out.contains("no profile `slow`: there is fast"), "{out}");
+    std::fs::remove_file(p.dir.join("custom.ini")).unwrap();
+    says(&[], "nobody false false");
+
+    // A mistake doesn't leave a folder.
+    let (ok, out) = p.kaon(&["wo=me"], &[]);
+    assert!(!ok && out.contains("unknown option `wo`") && !p.dir.join("build/wo-me").exists(), "{out}");
+
+    assert!(p.ok(&["-c"]).contains("Cleaned"));
+    assert!(p.ok(&["-c", "who=never"]).contains("Nothing to clean"));
+    assert!(!p.dir.join("build/who-never").exists());
+    assert_eq!(count(&p.ok(&["-j", "2", "all"]), "Compiling"), 1);
+    assert!(p.ok(&["configure"]).contains("who"));
+}
+
 /// Without a compiler in the environment, Kaon compiles through lithify, and building from nothing again stores nothing new.
 #[test]
 fn lithify() {

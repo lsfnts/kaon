@@ -6,6 +6,16 @@ Kaon configures C, C++ and Rust projects that have `meson.build` files, and buil
 Python.
 
 ```
+cd my-project
+kaon                        # sets up build/default if needed, and builds
+kaon buildtype=release      # in build/buildtype-release, next to the other
+kaon test                   # builds, and runs the tests
+kaon -c                     # removes what was built
+```
+
+With build folders of your own:
+
+```
 kaon setup build            # reads meson.build, writes build/build.shuriken
 kaon compile -C build       # or: shuriken -C build
 kaon test -C build          # --setup, --benchmark, --failfast, --repeat, --junit, --json
@@ -38,6 +48,27 @@ kaon watch build --test     # auto-reconfigure, rebuild, and re-test on file edi
   installing is skipped with a warning, as the build is the same without it.
 - **A smaller build file.** What all sources of a target have in common is written once: 1.9 MB instead of 19 MB for
   Godot Substrate, which Shuriken reads on every build.
+
+## Building from the project's folder
+
+This works as with SCons: there is no step to set anything up, and what you don't give isn't changed by an earlier build.
+
+- `kaon name=value` sets options, of the project or built-in ones. `yes` and `no` work for booleans and features.
+- Each set of options has its own folder in `build/`, so going back and forth doesn't build everything again.
+- `custom.ini` next to `meson.build` has your own defaults, for all builds. `profile=release` adds `profiles/release.ini`
+  (or the file you name). The command line counts over the profile, and that over `custom.ini`. Both are
+  [machine files](https://mesonbuild.com/Machine-files.html), so they can name compilers as well:
+
+  ```ini
+  [project options]
+  tests = 'enabled'
+
+  [built-in options]
+  buildtype = 'debugoptimized'
+  ```
+- `test`, `watch`, `clean`, `graph`, `doctor` and so on take the same options, to say which build they are about.
+- Folders inside of the project work too. `-C FOLDER`, or being in a build folder, uses that one. Cross builds need
+  `kaon setup --cross-file`.
 
 ## Compiler cache
 
@@ -76,6 +107,7 @@ set the project up with both, with the same options, and run `tools/compare.py M
 
 | File | |
 |---|---|
+| `src/project.rs` | finds the build folder for a command given in the project's folder |
 | `src/parse.rs` | the language: words, expressions, statements |
 | `src/interp.rs` | runs it: variables, operators, methods of values |
 | `src/funcs.rs` | functions such as `executable()`, methods of compilers, modules |

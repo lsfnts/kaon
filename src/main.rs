@@ -8,6 +8,7 @@ mod json;
 mod machine_file;
 mod options;
 mod parse;
+mod project;
 mod runner;
 mod rustc;
 mod simd;
@@ -25,7 +26,21 @@ use toolchain::{Cache, Machine};
 use util::*;
 
 const USAGE: &str = "\
-usage: kaon setup [options] BUILD_FOLDER [SOURCE_FOLDER]
+usage: kaon [OPTION=VALUE...] [profile=NAME] [-j N] [-v] [-c] [TARGET...]
+
+From the folder of a project, this builds it. The build folder is build/default, or one named after the options, and is
+set up when needed. Options are not remembered: keep those you always want in custom.ini, and sets of them in
+profiles/NAME.ini. The commands below that work on a build folder take OPTION=VALUE as well, to say which one.
+
+  kaon                          build with the usual options
+  kaon buildtype=release        the same with another option, in a folder of its own
+  kaon profile=release          with custom.ini, then profiles/release.ini
+  kaon -c buildtype=release     remove what that built
+  kaon test buildtype=release   build it, and run its tests
+  kaon configure                list the options
+
+With build folders of your own:
+       kaon setup [options] BUILD_FOLDER [SOURCE_FOLDER]
        kaon compile [-C BUILD_FOLDER] [-j N] [-v] [TARGET...]
        kaon test [-C BUILD_FOLDER] [options] [TEST...]
        kaon configure [BUILD_FOLDER] [-Doption=value...]
@@ -82,6 +97,19 @@ fn main() -> ExitCode {
 }
 
 fn dispatch(args: &[String]) -> Result<u8, String> {
+    // These don't work on a build folder that could be found here.
+    let others = ["setup", "diff", "regenerate", "exec", "copy", "--version", "-V", "--help", "-h", "help"];
+    if args.first().is_some_and(|a| others.contains(&a.as_str())) {
+        return command(args);
+    }
+    match project::resolve(args)? {
+        project::Meaning::Run(args) => command(&args),
+        project::Meaning::Done => Ok(0),
+        project::Meaning::AsWritten => command(args),
+    }
+}
+
+fn command(args: &[String]) -> Result<u8, String> {
     match args.first().map(String::as_str) {
         Some("setup") => setup(&args[1..]),
         Some("compile") => compile(&args[1..]),
@@ -113,12 +141,12 @@ fn dispatch(args: &[String]) -> Result<u8, String> {
             print!("{USAGE}");
             Ok(0)
         }
-        Some(c) => Err(format!("unknown command `{c}`\n\n{USAGE}")),
+        Some(c) => Err(format!("unknown command `{c}`, and there is no project here to build\n\n{USAGE}")),
     }
 }
 
 /// How a build folder was set up.
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 pub struct State {
     pub src: String,
     pub options: BTreeMap<String, String>,
