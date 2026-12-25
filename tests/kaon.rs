@@ -408,6 +408,306 @@ test('uses it', executable('app', 'app.c', h), args: meson.is_cross_build() ? 'c
     assert!(!ok && out.contains("has to come before the first target"), "{out}");
 }
 
+#[test]
+fn generator_and_project_deps() {
+    if !has("clang") {
+        return;
+    }
+    let kaon_bin = env!("CARGO_BIN_EXE_kaon").replace('\\', "/");
+    let p = Project::new(
+        "gen_and_proj_deps",
+        &[
+            (
+                "meson.build",
+                &format!(
+                    r#"project('genproj', 'c')
+d = declare_dependency(compile_args: ['-DPROJ_DEP=42'])
+add_project_dependencies(d, language: 'c')
+prog = find_program('{kaon_bin}')
+gen = generator(prog, output: '@BASENAME@.c', arguments: ['--version', '@INPUT@', '@OUTPUT@'])
+srcs = gen.process('a.in', 'b.in')
+executable('app', 'main.c', srcs)
+"#
+                ),
+            ),
+            ("a.in", "a\n"),
+            ("b.in", "b\n"),
+            ("main.c", "int main(void) { return 0; }\n"),
+        ],
+    );
+    p.ok(&["setup", "build"]);
+    let build = p.read("build/build.shuriken");
+    assert!(build.contains("a.c") && build.contains("b.c"), "missing generated outputs in build.shuriken:\n{build}");
+    assert!(build.contains("-DPROJ_DEP=42"), "missing project dep flag in build.shuriken:\n{build}");
+    let cdb = p.read("build/compile_commands.json");
+    assert!(cdb.starts_with('[') && cdb.trim_end().ends_with(']'), "invalid compile_commands.json:\n{cdb}");
+    assert!(cdb.contains("-DPROJ_DEP=42") && cdb.contains("a.c") && cdb.contains("b.c"), "{cdb}");
+}
+
+#[test]
+fn both_libraries_and_object_reuse() {
+    if !has("clang") {
+        return;
+    }
+    let p = Project::new(
+        "both_libs",
+        &[
+            (
+                "meson.build",
+                r#"project('bothlibs', 'c')
+bl = both_libraries('mylib', 'a.c', 'b.c')
+s = bl.get_static_lib()
+d = bl.get_shared_lib()
+assert(s.name() == 'mylib' and d.name() == 'mylib')
+auto_b = library('autoboth', 'c.c')
+executable('use_static', 'main.c', link_with: s)
+executable('use_shared', 'main.c', link_with: d)
+executable('use_both', 'main.c', link_with: [bl, auto_b])
+"#,
+            ),
+            ("a.c", "int fa(void) { return 1; }\n"),
+            ("b.c", "int fb(void) { return 2; }\n"),
+            ("c.c", "int fc(void) { return 3; }\n"),
+            ("main.c", "int main(void) { return 0; }\n"),
+        ],
+    );
+    p.ok(&["setup", "build", "-Ddefault_library=both"]);
+    let build = p.read("build/build.shuriken");
+    assert!(build.contains("libmylib.a"), "missing static mylib:\n{build}");
+    assert!(build.contains("mylib.dll") || build.contains("libmylib.so") || build.contains("libmylib.dylib"), "missing shared mylib:\n{build}");
+    assert!(build.contains("libautoboth.a"), "missing static autoboth:\n{build}");
+    assert!(build.contains("autoboth.dll") || build.contains("libautoboth.so") || build.contains("libautoboth.dylib"), "missing shared autoboth:\n{build}");
+    let a_compiles = build.lines().filter(|l| l.contains(": c_COMPILER ") && l.contains("a.c")).count();
+    let b_compiles = build.lines().filter(|l| l.contains(": c_COMPILER ") && l.contains("b.c")).count();
+    assert_eq!(a_compiles, 1, "expected 1 compile edge for a.c (shared objects), got {a_compiles}:\n{build}");
+    assert_eq!(b_compiles, 1, "expected 1 compile edge for b.c (shared objects), got {b_compiles}:\n{build}");
+}
+
+#[test]
+fn unity_builds() {
+    if !has("clang") {
+        return;
+    }
+    let p = Project::new(
+        "unity_builds",
+        &[
+            (
+                "meson.build",
+                r#"project('unitytest', 'c')
+sub = subproject('sub')
+executable('app', 's1.c', 's2.c', 's3.c', 's4.c', 's5.c')
+"#,
+            ),
+            ("s1.c", "int f1(void) { return 1; }\n"),
+            ("s2.c", "int f2(void) { return 2; }\n"),
+            ("s3.c", "int f3(void) { return 3; }\n"),
+            ("s4.c", "int f4(void) { return 4; }\n"),
+            ("s5.c", "int main(void) { return 0; }\n"),
+            ("subprojects/sub/meson.build", "project('sub', 'c')\nstatic_library('sublib', 'u1.c', 'u2.c', 'u3.c')\n"),
+            ("subprojects/sub/u1.c", "int u1(void) { return 1; }\n"),
+            ("subprojects/sub/u2.c", "int u2(void) { return 2; }\n"),
+            ("subprojects/sub/u3.c", "int u3(void) { return 3; }\n"),
+        ],
+    );
+    p.ok(&["setup", "build_on", "-Dunity=on", "-Dunity_size=2"]);
+    let build_on = p.read("build_on/build.shuriken");
+    assert!(build_on.contains("app-unity0.c") && build_on.contains("app-unity1.c"), "{build_on}");
+    assert!(!build_on.lines().any(|l| l.contains(": c_COMPILER ") && l.contains("s1.c")), "individual s1.c should not be compiled directly:\n{build_on}");
+
+    p.ok(&["setup", "build_sub", "-Dunity=subprojects", "-Dunity_size=2"]);
+    let build_sub = p.read("build_sub/build.shuriken");
+    assert!(build_sub.lines().any(|l| l.contains(": c_COMPILER ") && l.contains("s1.c")), "root app should not be unified under unity=subprojects:\n{build_sub}");
+    assert!(build_sub.contains("sublib-unity0.c"), "subproject should be unified under unity=subprojects:\n{build_sub}");
+}
+
+#[test]
+fn introspect_graph_and_analyze() {
+    if !has("clang") {
+        return;
+    }
+    let kaon_bin = env!("CARGO_BIN_EXE_kaon").replace('\\', "/");
+    let p = Project::new(
+        "introspect_graph_analyze",
+        &[
+            (
+                "meson.build",
+                &format!(
+                    r#"project('intel', 'c', version: '2.5.0')
+prog = find_program('{kaon_bin}')
+hdr = custom_target('gen_hdr', output: 'gen.h', command: [prog, '--version'])
+core = static_library('core', 'c1.c', 'c2.c', 'c3.c', 'c4.c', hdr)
+mid = static_library('mid', 'm1.c', hdr, link_with: core)
+app = executable('app', 'main.c', hdr, link_with: mid)
+tool = executable('unused_tool', 'tool.c', build_by_default: false)
+test('t_ok', prog, args: ['--version'])
+benchmark('b_fast', prog, args: ['--version'])
+"#
+                ),
+            ),
+            ("c1.c", "int c1(void) { return 1; }\n"),
+            ("c2.c", "int c2(void) { return 2; }\n"),
+            ("c3.c", "int c3(void) { return 3; }\n"),
+            ("c4.c", "int c4(void) { return 4; }\n"),
+            ("m1.c", "int m1(void) { return 1; }\n"),
+            ("main.c", "int main(void) { return 0; }\n"),
+            ("tool.c", "int main(void) { return 0; }\n"),
+        ],
+    );
+    p.ok(&["setup", "build"]);
+
+    let pi = p.ok(&["introspect", "build", "--projectinfo"]);
+    assert!(pi.contains("\"descriptive_name\": \"intel\"") && pi.contains("\"version\": \"2.5.0\""), "{pi}");
+    let tgts = p.ok(&["introspect", "build", "--targets"]);
+    assert!(tgts.contains("\"name\": \"core\"") && tgts.contains("\"name\": \"app\""), "{tgts}");
+    let opts = p.ok(&["introspect", "build", "--buildoptions"]);
+    assert!(opts.contains("\"name\": \"unity\"") && opts.contains("\"name\": \"buildtype\""), "{opts}");
+    let tests = p.ok(&["introspect", "build", "--tests"]);
+    assert!(tests.contains("\"name\": \"t_ok\"") && !tests.contains("\"name\": \"b_fast\""), "{tests}");
+    let benches = p.ok(&["introspect", "build", "--benchmarks"]);
+    assert!(benches.contains("\"name\": \"b_fast\"") && !benches.contains("\"name\": \"t_ok\""), "{benches}");
+    let all = p.ok(&["introspect", "build", "--all"]);
+    assert!(all.contains("\"compilers\"") && all.contains("\"buildsystem_files\""), "{all}");
+
+    let dot = p.ok(&["graph", "build", "--format", "dot"]);
+    assert!(dot.contains("digraph kaon") && dot.contains("->"), "{dot}");
+    let mmd = p.ok(&["graph", "build", "--format", "mermaid"]);
+    assert!(mmd.contains("flowchart LR") && mmd.contains("-->"), "{mmd}");
+    let gjson = p.ok(&["graph", "build", "--format", "json", "--target", "mid"]);
+    assert!(gjson.contains("\"name\": \"mid\"") && gjson.contains("\"name\": \"core\"") && !gjson.contains("\"name\": \"unused_tool\""), "{gjson}");
+
+    let report = p.ok(&["analyze", "build"]);
+    assert!(report.contains("Critical path") && report.contains("app") && report.contains("unused_tool"), "{report}");
+    let ajson = p.ok(&["analyze", "build", "--json"]);
+    assert!(ajson.contains("\"critical_path\"") && ajson.contains("\"header_bottlenecks\"") && ajson.contains("\"unity_estimate\""), "{ajson}");
+}
+
+#[test]
+fn test_runner_setups_benchmarks_and_reports() {
+    let kaon_bin = env!("CARGO_BIN_EXE_kaon").replace('\\', "/");
+    let p = Project::new(
+        "runner_nextgen",
+        &[
+            (
+                "meson.build",
+                &format!(
+                    r#"project('runnertest')
+prog = find_program('{kaon_bin}')
+add_test_setup('fast', env: {{'KAON_SETUP_CHECK': 'yes'}}, exclude_suites: ['slow'], timeout_multiplier: 2)
+test('unit_ok', prog, args: ['--version'], suite: 'unit')
+test('slow_one', prog, args: ['--version'], suite: 'slow')
+test('bad_flag', prog, args: ['--nonexistent-flag-xyz'], should_fail: true, suite: 'unit')
+benchmark('bench_ver', prog, args: ['--version'], suite: 'perf')
+"#
+                ),
+            ),
+        ],
+    );
+    p.ok(&["setup", "build"]);
+
+    let junit_path = p.dir.join("build/junit.xml");
+    let junit_str = junit_path.to_str().unwrap();
+    let json_out = p.ok(&["test", "-C", "build", "--no-rebuild", "--setup", "fast", "--repeat", "2", "--junit", junit_str, "--json"]);
+    assert!(json_out.contains("\"ok\": 4") && json_out.contains("\"failed\": 0"), "{json_out}");
+    assert!(!json_out.contains("slow_one"), "slow_one should be excluded by setup fast:\n{json_out}");
+    let xml = p.read("build/junit.xml");
+    assert!(xml.contains("<testsuite") && xml.contains("unit_ok") && xml.contains("bad_flag"), "{xml}");
+
+    let bench_out = p.ok(&["test", "-C", "build", "--no-rebuild", "--benchmark", "--json"]);
+    assert!(bench_out.contains("bench_ver") && bench_out.contains("\"ok\": 1") && !bench_out.contains("unit_ok"), "{bench_out}");
+}
+
+#[test]
+fn pkgconfig_diff_doctor_and_clean() {
+    if !has("clang") {
+        return;
+    }
+    let kaon_bin = env!("CARGO_BIN_EXE_kaon").replace('\\', "/");
+    let p = Project::new(
+        "pkg_diff_doctor_clean",
+        &[
+            (
+                "meson.build",
+                &format!(
+                    r#"project('wave4', 'c', version: '3.1.4')
+lib = static_library('w4', 'a.c', 'b.c')
+pkg = import('pkgconfig')
+pkg.generate(lib, description: 'Wave 4 lib', subdirs: ['w4'], extra_cflags: ['-DW4_API'], variables: {{'mode': 'fast'}})
+exe = executable('app', 'main.c', link_with: lib)
+prog = find_program('{kaon_bin}')
+test('dup_test', prog, args: ['--version'])
+test('dup_test', prog, args: ['--version'])
+"#
+                ),
+            ),
+            ("a.c", "int fa(void) { return 1; }\n"),
+            ("b.c", "int fb(void) { return 2; }\n"),
+            ("main.c", "int main(void) { return 0; }\n"),
+        ],
+    );
+    p.ok(&["setup", "build_dbg", "-Dbuildtype=debug", "-Dunity=on", "-Dunity_size=1"]);
+    p.ok(&["setup", "build_rel", "-Dbuildtype=release", "-Dunity=off"]);
+
+    // 1. pkgconfig .pc + uninstalled .pc
+    let pc = p.read("build_dbg/meson-private/w4.pc");
+    assert!(pc.contains("Name: w4") && pc.contains("Version: 3.1.4") && pc.contains("-lw4") && pc.contains("-DW4_API") && pc.contains("mode=fast"), "{pc}");
+    let uninst = p.read("build_dbg/kaon-uninstalled/w4-uninstalled.pc");
+    assert!(uninst.contains("srcdir=") && uninst.contains("Name: w4"), "{uninst}");
+
+    // 2. kaon diff
+    let diff_txt = p.ok(&["diff", "build_dbg", "build_rel"]);
+    assert!(diff_txt.contains("buildtype") && diff_txt.contains("unity"), "{diff_txt}");
+    let diff_json = p.ok(&["diff", "build_dbg", "build_rel", "--json"]);
+    assert!(diff_json.contains("\"identical\": false") && diff_json.contains("\"buildtype\""), "{diff_json}");
+
+    // 3. kaon doctor catches unity=on with unity_size=1 AND duplicate test name
+    let doc_json = p.ok(&["doctor", "build_dbg", "--json"]);
+    assert!(doc_json.contains("unity_size=1") && doc_json.contains("duplicate test name"), "{doc_json}");
+    let (ok_strict, strict_out) = p.kaon(&["doctor", "build_dbg", "--strict"], &[]);
+    assert!(!ok_strict && strict_out.contains("WARN"), "expected --strict to fail on warnings:\n{strict_out}");
+
+    // 4. kaon clean (--dry-run + actual clean)
+    // Simulate a built artifact + object dir
+    p.write("build_dbg/libw4.a", "fake archive");
+    let dry = p.ok(&["clean", "build_dbg", "--dry-run"]);
+    assert!(dry.contains("Would remove") && dry.contains("libw4.a"), "{dry}");
+    assert!(p.dir.join("build_dbg/libw4.a").exists());
+    let cleaned = p.ok(&["clean", "build_dbg"]);
+    assert!(cleaned.contains("Cleaned"), "{cleaned}");
+    assert!(!p.dir.join("build_dbg/libw4.a").exists());
+}
+
+#[test]
+fn compiler_introspection_and_watch() {
+    if !has("clang") {
+        return;
+    }
+    let p = Project::new(
+        "comp_introspect_watch",
+        &[
+            (
+                "meson.build",
+                r#"project('wave5', 'c')
+cc = meson.get_compiler('c')
+assert(cc.sizeof('int') == 4)
+assert(cc.sizeof('struct Big', prefix: 'struct Big { char data[300]; };') == 300)
+assert(cc.alignment('double') >= 4)
+assert(cc.compute_int('100 + 23', low: 0, high: 200, guess: 123) == 123)
+assert(cc.compute_int('7 * 9', low: 0, high: 100) == 63)
+assert(cc.has_members('struct Pair', 'x', 'y', prefix: 'struct Pair { int x; int y; };'))
+assert(not cc.has_members('struct Pair', 'x', 'z', prefix: 'struct Pair { int x; int y; };'))
+assert(cc.has_function_attribute('unused'))
+assert(cc.get_supported_function_attributes(['unused', 'kaon_no_such_attr']) == ['unused'])
+executable('app', 'main.c')
+"#,
+            ),
+            ("main.c", "int main(void) { return 0; }\n"),
+        ],
+    );
+    p.ok(&["setup", "build"]);
+    let w = p.ok(&["watch", "build", "--once", "--test", "--interval", "50"]);
+    assert!(w.contains("Watching") && w.contains("buildsystem file") && w.contains("source file"), "{w}");
+}
+
 fn copy(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for e in std::fs::read_dir(from).unwrap() {

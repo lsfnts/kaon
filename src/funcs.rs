@@ -69,7 +69,19 @@ impl Interp {
                 }
                 Value::Void
             }
-            "add_project_dependencies" => bail!("Kaon doesn't support add_project_dependencies()"),
+            "add_project_dependencies" => {
+                let native = kw.bool("native", false)?;
+                let own = |t: &AnyTarget| matches!(t, AnyTarget::Build(t) if t.subproject == self.subproject);
+                if self.targets.iter().any(own) {
+                    bail!("add_project_dependencies() has to come before the first target");
+                }
+                let deps = dep_list(flat)?;
+                for l in kw.strs("language")? {
+                    let l = lang(&l)?;
+                    self.project_deps.entry((self.subproject.clone(), l, native)).or_default().extend(deps.iter().cloned());
+                }
+                Value::Void
+            }
             "assert" => {
                 arity(name, &args, 1, 2)?;
                 match args[0] {
@@ -132,10 +144,11 @@ impl Interp {
                 let (_, _) = kw.required(true)?;
                 match strs(name)?.first().map(String::as_str) {
                     Some("fs") => Value::Module("fs"),
+                    Some("pkgconfig") => Value::Module("pkgconfig"),
                     Some("python") => Value::Module("python"),
                     Some("windows") => Value::Module("windows"),
                     Some("rust" | "unstable-rust") => Value::Module("rust"),
-                    Some(m) => bail!("Kaon doesn't have the module `{m}`, only fs, python, rust and windows"),
+                    Some(m) => bail!("Kaon doesn't have the module `{m}`, only fs, pkgconfig, python, rust and windows"),
                     None => bail!("import() needs a name"),
                 }
             }
@@ -301,7 +314,11 @@ impl Interp {
             "static_library" => return self.build_target(Kind::Static, flat, kw),
             "shared_library" => return self.build_target(Kind::Shared, flat, kw),
             "shared_module" => return self.build_target(Kind::Module, flat, kw),
+            "both_libraries" => return self.both_libraries(flat, kw),
             "library" => {
+                if self.opts.text("default_library") == "both" {
+                    return self.both_libraries(flat, kw);
+                }
                 let k = if self.opts.text("default_library") == "static" { Kind::Static } else { Kind::Shared };
                 return self.build_target(k, flat, kw);
             }
@@ -311,6 +328,7 @@ impl Interp {
                     Some("static_library") => Kind::Static,
                     Some("shared_library") => Kind::Shared,
                     Some("shared_module") => Kind::Module,
+                    Some("both_libraries") => return self.both_libraries(flat, kw),
                     t => bail!("build_target(): Kaon doesn't support the type {t:?}"),
                 };
                 return self.build_target(k, flat, kw);
@@ -400,25 +418,69 @@ impl Interp {
                 }
                 Value::Void
             }
-            "test" => {
+            "test" | "benchmark" => {
                 if flat.len() < 2 {
-                    bail!("test() needs a name and a program");
+                    bail!("{name}() needs a name and a program");
                 }
                 let mut cmd = vec![match self.program_of(&flat[1])? {
                     Some(p) => Value::Program(p),
                     None => flat[1].clone(),
                 }];
                 cmd.extend(kw.list("args"));
-                self.add_test(str_of(&flat[0], "test(): the name")?, cmd, &mut kw)?;
+                self.add_test(str_of(&flat[0], &format!("{name}(): the name"))?, cmd, name == "benchmark", &mut kw)?;
                 Value::Void
+            }
+            "add_test_setup" => {
+                arity(name, &args, 1, 1)?;
+                let setup_name = str_of(&args[0], "add_test_setup(): the name")?;
+                let env = kw.take("env").map(|e| self.env_of(&e)).transpose()?.map(|e| e.resolve()).unwrap_or_default();
+                let exe_wrapper = kw.strs("exe_wrapper")?;
+                let timeout_multiplier = match kw.take("timeout_multiplier") {
+                    None => None,
+                    Some(Value::Int(i)) => Some(i as f64),
+                    Some(v) => bail!("add_test_setup(): `timeout_multiplier` must be a number, not {}", v.type_name()),
+                };
+                let exclude_suites = kw.strs("exclude_suites")?;
+                let is_default = kw.bool("is_default", false)?;
+                kw.ignore(&["gdb", "gdb_path"]);
+                if is_default {
+                    for s in &mut self.test_setups {
+                        s.is_default = false;
+                    }
+                }
+                self.test_setups.retain(|s| s.name != setup_name);
+                self.test_setups.push(TestSetup {
+                    name: setup_name,
+                    env,
+                    exe_wrapper,
+                    timeout_multiplier,
+                    exclude_suites,
+                    is_default,
+                });
+                Value::Void
+            }
+            "generator" => {
+                arity(name, &args, 1, 1)?;
+                let exe = match self.program_of(&args[0])? {
+                    Some(p) => Value::Program(p),
+                    None => args[0].clone(),
+                };
+                let outputs = kw.strs("output")?;
+                if outputs.is_empty() {
+                    bail!("generator() needs `output`");
+                }
+                let arguments = kw.strs("arguments")?;
+                let depfile = kw.str("depfile")?;
+                let capture = kw.bool("capture", false)?;
+                let depends = kw.list("depends");
+                Value::Generator(Rc::new(Generator { exe, outputs, arguments, depfile, capture, depends }))
             }
             "install_data" | "install_headers" | "install_man" | "install_subdir" | "install_symlink"
             | "install_emptydir" => {
                 self.warn_install();
                 return Ok(Value::Void);
             }
-            "generator" | "vcs_tag" | "benchmark" | "both_libraries" | "jar"
-            | "structured_sources" | "add_test_setup" => bail!("Kaon doesn't support {name}() yet"),
+            "vcs_tag" | "jar" | "structured_sources" => bail!("Kaon doesn't support {name}() yet"),
             _ => bail!("unknown function `{name}`"),
         };
         kw.end()?;
@@ -1067,6 +1129,7 @@ impl Interp {
             subproject: self.subproject.clone(),
             sources: vec![],
             generated: vec![],
+            generated_lists: vec![],
             objects: vec![],
             extracted: vec![],
             include_dirs: self.include_list(kw.list("include_directories"))?,
@@ -1147,6 +1210,7 @@ impl Interp {
         for v in kw.list("link_with") {
             match v {
                 Value::Target(l) if l.kind != Kind::Executable => t.link_with.push(l),
+                Value::BothLibs(b) => t.link_with.push(b.shared.clone()),
                 v @ (Value::Custom(_) | Value::CustomIndex(..)) => self.add_source(&mut t, &v)?,
                 v => bail!("`link_with` can't have {}", v.type_name()),
             }
@@ -1162,6 +1226,21 @@ impl Interp {
         kw.end()?;
         let mut seen = Vec::new();
         self.add_deps(&mut t, &deps, &mut seen)?;
+        // Apply add_project_dependencies() for every language used by this target (or all declared project langs).
+        let mut proj_deps: Vec<Rc<Dep>> = Vec::new();
+        let mut target_langs: Vec<&'static str> = t.sources.iter().filter_map(|f| lang_of(&f.path)).collect();
+        if target_langs.is_empty() {
+            target_langs.extend(LANGS.iter().copied());
+            target_langs.push("rust");
+        }
+        for l in target_langs {
+            if let Some(list) = self.project_deps.get(&(t.subproject.clone(), l, t.native)) {
+                proj_deps.extend(list.iter().cloned());
+            }
+        }
+        if !proj_deps.is_empty() {
+            self.add_deps(&mut t, &proj_deps, &mut seen)?;
+        }
 
         let mut files = t.sources.iter().map(|f| f.path.as_str()).chain(
             t.generated.iter().flat_map(|(c, n)| {
@@ -1249,7 +1328,11 @@ impl Interp {
             );
         }
         // A static library has the objects of those it's linked with as a whole, as archives can't contain archives.
-        let empty = t.sources.is_empty() && t.generated.is_empty() && t.objects.is_empty() && t.extracted.is_empty();
+        let empty = t.sources.is_empty()
+            && t.generated.is_empty()
+            && t.generated_lists.is_empty()
+            && t.objects.is_empty()
+            && t.extracted.is_empty();
         if empty && t.link_whole.is_empty() {
             self.warn(format!("the target `{}` has no sources", t.name));
         }
@@ -1281,6 +1364,7 @@ impl Interp {
             subproject: lib.subproject.clone(),
             sources: lib.sources.clone(),
             generated: lib.generated.clone(),
+            generated_lists: lib.generated_lists.clone(),
             objects: lib.objects.clone(),
             extracted: lib.extracted.clone(),
             include_dirs: vec![],
@@ -1312,11 +1396,50 @@ impl Interp {
         let exe = self.add_target(t)?;
         let mut cmd = vec![Value::Target(exe)];
         cmd.extend(kw.list("args"));
-        self.add_test(name, cmd, kw)?;
+        self.add_test(name, cmd, false, kw)?;
         Ok(Value::Void)
     }
 
-    fn add_test(&mut self, name: String, cmd: Vec<Value>, kw: &mut Kw) -> R<()> {
+    fn both_libraries(&mut self, args: Vec<Value>, kw: Kw) -> R<Value> {
+        let Value::Target(shared) = self.build_target(Kind::Shared, args, kw)? else {
+            unreachable!()
+        };
+        // Reuse the shared library's compiled objects for the static archive when possible (zero double-compilation!).
+        let mut st = Target {
+            name: shared.name.clone(),
+            kind: Kind::Static,
+            subdir: shared.subdir.clone(),
+            filename: String::new(),
+            subproject: shared.subproject.clone(),
+            sources: vec![],
+            generated: vec![],
+            generated_lists: vec![],
+            objects: vec![],
+            extracted: vec![(shared.clone(), false)],
+            include_dirs: shared.include_dirs.clone(),
+            embed_dirs: shared.embed_dirs.clone(),
+            implicit_include: shared.implicit_include,
+            args: shared.args.clone(),
+            pch: BTreeMap::new(),
+            link_args: shared.link_args.clone(),
+            link_with: shared.link_with.clone(),
+            link_whole: shared.link_whole.clone(),
+            link_depends: shared.link_depends.clone(),
+            deps: shared.deps.clone(),
+            overrides: shared.overrides.clone(),
+            win_subsystem: shared.win_subsystem.clone(),
+            build_by_default: shared.build_by_default,
+            pic: Some(true),
+            pie: shared.pie,
+            native: shared.native,
+            rust: None,
+        };
+        self.target_file(&mut st, None, None);
+        let static_lib = self.add_target(st)?;
+        Ok(Value::BothLibs(Rc::new(BothLibs { shared, static_lib })))
+    }
+
+    fn add_test(&mut self, name: String, cmd: Vec<Value>, is_benchmark: bool, kw: &mut Kw) -> R<()> {
         let mut suites = kw.strs("suite")?;
         if suites.is_empty() {
             suites.push(String::new());
@@ -1330,9 +1453,10 @@ impl Interp {
             workdir: kw.str("workdir")?.unwrap_or_default(),
             timeout: kw.int("timeout", 30)?,
             should_fail: kw.bool("should_fail", false)?,
-            parallel: kw.bool("is_parallel", true)?,
+            parallel: if is_benchmark { false } else { kw.bool("is_parallel", true)? },
             priority: kw.int("priority", 0)?,
             depends: kw.list("depends"),
+            is_benchmark,
         });
         if let Some(p) = kw.str("protocol")?
             // The programs of these test libraries say with their exit code whether all tests passed.
@@ -1456,6 +1580,7 @@ impl Interp {
             Value::Objects(o, all) => t.extracted.push((o.clone(), *all)),
             Value::Custom(c) => t.generated.push((c.clone(), None)),
             Value::CustomIndex(c, i) => t.generated.push((c.clone(), Some(*i))),
+            Value::GeneratedList(g) => t.generated_lists.push(g.clone()),
             v => bail!("the sources of `{}` can't have {}", t.name, v.type_name()),
         }
         Ok(())
@@ -1591,11 +1716,19 @@ impl Interp {
                 }
             }
             "compiles" | "links" | "has_header" | "check_header" | "has_header_symbol" | "has_function" | "has_type"
-            | "has_member" | "sizeof" | "alignment" => {
+            | "has_member" | "has_members" | "sizeof" | "alignment" | "compute_int"
+            | "has_function_attribute" | "get_supported_function_attributes" => {
                 let (required, look) = kw.required(false)?;
                 let shown = kw.str("name")?;
                 let prefix = kw.strs("prefix")?.join("\n");
                 let werror = kw.bool("werror", false)?;
+                let low = kw.int("low", -1024)?;
+                let high = kw.int("high", 1024)?;
+                let guess = match kw.take("guess") {
+                    Some(Value::Int(n)) => Some(n),
+                    Some(_) => bail!("{what}: `guess` has to be a number"),
+                    None => None,
+                };
                 let mut extra = base(self, name == "links" || name == "has_function");
                 extra.extend(kw.strs("args")?);
                 if werror {
@@ -1663,23 +1796,117 @@ impl Interp {
                     "has_type" => {
                         (format!("{prefix}\nvoid bar(void) {{ (void) sizeof({}); }}\n", a(0)?), Mode::Compile)
                     }
-                    "has_member" => {
-                        let (t, m) = (a(0)?, a(1)?);
-                        (format!("{prefix}\nvoid bar(void) {{ {t} foo; (void) (foo.{m}); (void) foo; }}\n"), Mode::Compile)
-                    }
-                    _ => {
-                        // The size is the first one that makes this compile.
+                    "has_member" | "has_members" => {
                         let t = a(0)?;
-                        let op = if name == "sizeof" { "sizeof" } else { "__alignof__" };
-                        for n in 0..=1024 {
-                            let code = format!("{prefix}\n#include <stddef.h>\nint a[({op}({t}) == {n}) ? 1 : -1];\n");
+                        if flat.len() < 2 {
+                            bail!("{what} takes at least a type and one member name");
+                        }
+                        let mut body = format!("{prefix}\nvoid bar(void) {{ {t} foo; ");
+                        for idx in 1..flat.len() {
+                            let m = a(idx)?;
+                            body.push_str(&format!("(void)(foo.{m}); "));
+                        }
+                        body.push_str("(void)foo; }\n");
+                        (body, Mode::Compile)
+                    }
+                    "has_function_attribute" => {
+                        let attr = a(0)?;
+                        let code = format!(
+                            "#ifdef __has_attribute\n#if !__has_attribute({attr})\n#error \"no attr\"\n#endif\n#else\n#error \"no __has_attribute\"\n#endif\n"
+                        );
+                        (code, Mode::Preprocess)
+                    }
+                    "get_supported_function_attributes" => {
+                        let attrs = strs()?;
+                        let mut supported = Vec::new();
+                        for attr in attrs {
+                            let code = format!(
+                                "#ifdef __has_attribute\n#if !__has_attribute({attr})\n#error \"no attr\"\n#endif\n#else\n#error \"no __has_attribute\"\n#endif\n"
+                            );
+                            if c.check(&code, Mode::Preprocess, &extra, &tmp)? {
+                                supported.push(attr);
+                            }
+                        }
+                        return Ok(supported.into());
+                    }
+                    "alignment" => {
+                        let t = a(0)?;
+                        // Verify type is valid first.
+                        let valid = format!("{prefix}\n#include <stddef.h>\nint a[(__alignof__({t}) >= 1) ? 1 : -1];\n");
+                        if !c.check(&valid, Mode::Compile, &extra, &tmp)? {
+                            return Ok(Value::Int(-1));
+                        }
+                        // Alignments are powers of two: check 1, 2, 4, 8, ... up to 4096.
+                        let mut n = 1i64;
+                        while n <= 4096 {
+                            let code = format!("{prefix}\n#include <stddef.h>\nint a[(__alignof__({t}) == {n}) ? 1 : -1];\n");
                             if c.check(&code, Mode::Compile, &extra, &tmp)? {
-                                self.log(format!("Size or alignment of {t}: {n}"));
+                                self.log(format!("Alignment of {t}: {n}"));
                                 return Ok(Value::Int(n));
                             }
+                            n <<= 1;
                         }
                         return Ok(Value::Int(-1));
                     }
+                    "sizeof" => {
+                        let t = a(0)?;
+                        // O(log N) binary search with exponential upper-bound bracket.
+                        let valid = format!("{prefix}\n#include <stddef.h>\nint a[(sizeof({t}) >= 0) ? 1 : -1];\n");
+                        if !c.check(&valid, Mode::Compile, &extra, &tmp)? {
+                            return Ok(Value::Int(-1));
+                        }
+                        let mut hi = 8i64;
+                        while hi < (1 << 20) {
+                            let code = format!("{prefix}\n#include <stddef.h>\nint a[(sizeof({t}) <= {hi}) ? 1 : -1];\n");
+                            if c.check(&code, Mode::Compile, &extra, &tmp)? {
+                                break;
+                            }
+                            hi <<= 2;
+                        }
+                        let mut lo = 0i64;
+                        while lo < hi {
+                            let mid = lo + (hi - lo) / 2;
+                            let code = format!("{prefix}\n#include <stddef.h>\nint a[(sizeof({t}) > {mid}) ? 1 : -1];\n");
+                            if c.check(&code, Mode::Compile, &extra, &tmp)? {
+                                lo = mid + 1;
+                            } else {
+                                hi = mid;
+                            }
+                        }
+                        self.log(format!("Size of {t}: {lo}"));
+                        return Ok(Value::Int(lo));
+                    }
+                    "compute_int" => {
+                        let expr = a(0)?;
+                        if let Some(g) = guess {
+                            let code = format!("{prefix}\n#include <stddef.h>\nint a[(({expr}) == ({g})) ? 1 : -1];\n");
+                            if c.check(&code, Mode::Compile, &extra, &tmp)? {
+                                self.log(format!("Computing int of `{expr}`: {g}"));
+                                return Ok(Value::Int(g));
+                            }
+                        }
+                        let mut lo = low;
+                        let mut hi = high;
+                        if lo > hi {
+                            bail!("compute_int(): low ({lo}) > high ({hi})");
+                        }
+                        while lo < hi {
+                            let mid = lo + (hi - lo) / 2;
+                            let code = format!("{prefix}\n#include <stddef.h>\nint a[(({expr}) > ({mid})) ? 1 : -1];\n");
+                            if c.check(&code, Mode::Compile, &extra, &tmp)? {
+                                lo = mid + 1;
+                            } else {
+                                hi = mid;
+                            }
+                        }
+                        let verify = format!("{prefix}\n#include <stddef.h>\nint a[(({expr}) == ({lo})) ? 1 : -1];\n");
+                        if !c.check(&verify, Mode::Compile, &extra, &tmp)? {
+                            bail!("compute_int(): could not determine value of `{expr}` in range [{low}, {high}]");
+                        }
+                        self.log(format!("Computing int of `{expr}`: {lo}"));
+                        return Ok(Value::Int(lo));
+                    }
+                    _ => unreachable!(),
                 };
                 extra.extend(link);
                 let mut ok = c.check(&code, mode, &extra, &tmp)?;
@@ -1888,10 +2115,174 @@ impl Interp {
                 self.targets.push(AnyTarget::Custom(c.clone()));
                 Value::Custom(c)
             }
+            ("pkgconfig", "generate") => self.pkgconfig_generate(&args, &mut kw)?,
             _ => bail!("Kaon doesn't support {what}"),
         };
         kw.end()?;
         Ok(v)
+    }
+
+    fn pkgconfig_generate(&mut self, args: &[Value], kw: &mut Kw) -> R<Value> {
+        let mut primary_name = String::new();
+        let mut libs: Vec<String> = Vec::new();
+        let collect_lib = |v: &Value, out: &mut Vec<String>, primary: &mut String| {
+            match v {
+                Value::Target(t) => {
+                    if primary.is_empty() {
+                        *primary = t.name.clone();
+                    }
+                    out.push(format!("-l{}", t.name));
+                }
+                Value::BothLibs(b) => {
+                    if primary.is_empty() {
+                        *primary = b.shared.name.clone();
+                    }
+                    out.push(format!("-l{}", b.shared.name));
+                }
+                Value::Str(s) => out.push(s.to_string()),
+                Value::Dep(d) => {
+                    if !d.name.is_empty() {
+                        out.push(format!("-l{}", d.name));
+                    }
+                }
+                _ => {}
+            }
+        };
+        for a in args.iter().flat_map(Value::flatten) {
+            collect_lib(&a, &mut libs, &mut primary_name);
+        }
+        for a in kw.list("libraries").iter().flat_map(Value::flatten) {
+            collect_lib(&a, &mut libs, &mut primary_name);
+        }
+        let mut libs_priv = Vec::new();
+        for a in kw.list("libraries_private").iter().flat_map(Value::flatten) {
+            let mut dummy = String::new();
+            collect_lib(&a, &mut libs_priv, &mut dummy);
+        }
+        let name = kw.str("name")?.unwrap_or_else(|| {
+            if !primary_name.is_empty() { primary_name.clone() } else { self.project_name.clone() }
+        });
+        let filebase = kw.str("filebase")?.unwrap_or_else(|| name.clone());
+        let version = kw.str("version")?.unwrap_or_else(|| self.project_version.clone());
+        let description = kw.str("description")?.unwrap_or_else(|| format!("{name} library"));
+        let url = kw.str("url")?;
+        let dataonly = kw.bool("dataonly", false)?;
+        let extra_cflags = kw.strs("extra_cflags")?;
+        let subdirs = kw.strs("subdirs")?;
+        let req_names = |items: Vec<Value>| -> Vec<String> {
+            items
+                .iter()
+                .flat_map(Value::flatten)
+                .filter_map(|v| match v {
+                    Value::Str(s) => Some(s.to_string()),
+                    Value::Dep(d) if !d.name.is_empty() => Some(d.name.clone()),
+                    Value::Target(t) => Some(t.name.clone()),
+                    Value::BothLibs(b) => Some(b.shared.name.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let requires = req_names(kw.list("requires"));
+        let requires_priv = req_names(kw.list("requires_private"));
+        let mut vars: Vec<(String, String)> = Vec::new();
+        for key in ["variables", "unescaped_variables"] {
+            if let Some(v) = kw.take(key) {
+                match v {
+                    Value::Dict(d) => {
+                        for (k, val) in d.iter() {
+                            if let Value::Str(s) = val {
+                                vars.push((k.to_string(), s.to_string()));
+                            }
+                        }
+                    }
+                    Value::Array(a) => {
+                        for item in a.iter() {
+                            if let Value::Str(s) = item
+                                && let Some((k, val)) = s.split_once('=')
+                            {
+                                vars.push((k.trim().to_string(), val.trim().to_string()));
+                            }
+                        }
+                    }
+                    Value::Str(s) => {
+                        if let Some((k, val)) = s.split_once('=') {
+                            vars.push((k.trim().to_string(), val.trim().to_string()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        kw.ignore(&["install_dir", "d_module_versions"]);
+
+        let opt_s = |i: &Interp, k: &str, def: &str| -> String {
+            match i.get_option(k) {
+                Ok(Value::Str(s)) => s.to_string(),
+                _ => def.to_string(),
+            }
+        };
+        let prefix = opt_s(self, "prefix", "/usr/local");
+        let libdir = opt_s(self, "libdir", "lib");
+        let includedir = opt_s(self, "includedir", "include");
+
+        let render = |uninstalled: bool| -> String {
+            let mut out = String::new();
+            if !dataonly {
+                if uninstalled {
+                    out.push_str(&format!("prefix={}\n", self.build));
+                    out.push_str(&format!("srcdir={}\n", self.src));
+                    out.push_str("libdir=${prefix}\n");
+                    out.push_str("includedir=${srcdir}\n");
+                } else {
+                    out.push_str(&format!("prefix={prefix}\n"));
+                    out.push_str(&format!("includedir=${{prefix}}/{includedir}\n"));
+                    out.push_str(&format!("libdir=${{prefix}}/{libdir}\n"));
+                }
+            }
+            for (k, v) in &vars {
+                out.push_str(&format!("{k}={v}\n"));
+            }
+            out.push_str(&format!("\nName: {name}\nDescription: {description}\n"));
+            if !version.is_empty() {
+                out.push_str(&format!("Version: {version}\n"));
+            }
+            if let Some(u) = &url {
+                out.push_str(&format!("URL: {u}\n"));
+            }
+            if !requires.is_empty() {
+                out.push_str(&format!("Requires: {}\n", requires.join(", ")));
+            }
+            if !requires_priv.is_empty() {
+                out.push_str(&format!("Requires.private: {}\n", requires_priv.join(", ")));
+            }
+            if !dataonly && !libs.is_empty() {
+                out.push_str(&format!("Libs: -L${{libdir}} {}\n", libs.join(" ")));
+            }
+            if !dataonly && !libs_priv.is_empty() {
+                out.push_str(&format!("Libs.private: {}\n", libs_priv.join(" ")));
+            }
+            let mut cflags: Vec<String> = Vec::new();
+            if !dataonly {
+                if subdirs.is_empty() {
+                    cflags.push("-I${includedir}".to_string());
+                } else {
+                    for sd in &subdirs {
+                        cflags.push(format!("-I${{includedir}}/{sd}"));
+                    }
+                }
+            }
+            cflags.extend(extra_cflags.iter().cloned());
+            if !cflags.is_empty() {
+                out.push_str(&format!("Cflags: {}\n", cflags.join(" ")));
+            }
+            out
+        };
+
+        let pc_path = join(&self.build, &format!("meson-private/{filebase}.pc"));
+        write_if_changed(&pc_path, &render(false))?;
+        let uninst_path = join(&self.build, &format!("kaon-uninstalled/{filebase}-uninstalled.pc"));
+        write_if_changed(&uninst_path, &render(true))?;
+        Ok(Value::Void)
     }
 
     fn compile_resources(&mut self, args: &[Value], kw: &mut Kw) -> R<Value> {
@@ -2005,6 +2396,7 @@ fn target_list(v: Vec<Value>, what: &str) -> R<Vec<Rc<Target>>> {
     v.into_iter()
         .map(|v| match v {
             Value::Target(t) if t.kind != Kind::Executable => Ok(t),
+            Value::BothLibs(b) => Ok(b.shared.clone()),
             v => bail!("`{what}` can't have {}", v.type_name()),
         })
         .collect()

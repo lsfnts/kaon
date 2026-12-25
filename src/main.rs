@@ -3,6 +3,8 @@
 mod backend;
 mod funcs;
 mod interp;
+mod introspect;
+mod json;
 mod machine_file;
 mod options;
 mod parse;
@@ -14,7 +16,7 @@ mod util;
 mod value;
 
 use interp::Interp;
-use serde_json::{Value as Json, json};
+use json::Value as Json;
 use std::collections::{BTreeMap, HashMap};
 use std::io::IsTerminal;
 use std::process::ExitCode;
@@ -27,6 +29,13 @@ usage: kaon setup [options] BUILD_FOLDER [SOURCE_FOLDER]
        kaon compile [-C BUILD_FOLDER] [-j N] [-v] [TARGET...]
        kaon test [-C BUILD_FOLDER] [options] [TEST...]
        kaon configure [BUILD_FOLDER] [-Doption=value...]
+       kaon introspect [-C BUILD_FOLDER] [--targets|--buildoptions|--tests|--benchmarks|--projectinfo|--dependencies|--compilers|--buildsystem-files|--all]
+       kaon graph [-C BUILD_FOLDER] [--format dot|mermaid|json] [--target NAME]
+       kaon analyze [-C BUILD_FOLDER] [--json]
+       kaon diff BUILD_A BUILD_B [--json]
+       kaon doctor [-C BUILD_FOLDER] [--strict] [--json]
+       kaon clean [-C BUILD_FOLDER] [--dry-run]
+       kaon watch [-C BUILD_FOLDER] [--test] [--interval MS] [--once]
 
 setup options:
   -Doption=value         set an option of the project, or a built-in one
@@ -39,8 +48,14 @@ setup options:
 test options:
   --suite NAME           only tests of this suite (repeatable)
   --no-suite NAME        no tests of this suite (repeatable)
+  --setup NAME           apply a test setup registered with add_test_setup()
+  --benchmark            run benchmarks instead of unit tests
   --list                 list the tests instead of running them
   --no-rebuild           don't build first
+  --failfast, -x         stop on first failure
+  --repeat N             run each test N times
+  --junit FILE           write a JUnit XML test report
+  --json                 print machine-readable JSON results
   -j N                   how many tests run at the same time
   -t FACTOR              multiply the time limits, 0 for no limit
   -v                     show what the tests print
@@ -72,6 +87,13 @@ fn dispatch(args: &[String]) -> Result<u8, String> {
         Some("compile") => compile(&args[1..]),
         Some("test") => runner::test(&args[1..]),
         Some("configure") => configure(&args[1..]),
+        Some("introspect") => introspect::introspect(&args[1..]),
+        Some("graph") => introspect::graph(&args[1..]),
+        Some("analyze") => introspect::analyze(&args[1..]),
+        Some("diff") => introspect::diff(&args[1..]),
+        Some("doctor") => introspect::doctor(&args[1..]),
+        Some("clean") => introspect::clean(&args[1..]),
+        Some("watch") => runner::watch(&args[1..]),
         Some("regenerate") if args.len() == 2 => {
             let build = absolute(&args[1]);
             generate(&State::load(&build)?, &build, false, false)?;
@@ -111,7 +133,7 @@ impl State {
 
     pub fn load(build: &str) -> Result<State, String> {
         let text = read(&Self::path(build)).map_err(|_| format!("{build} isn't a build folder of Kaon"))?;
-        let j: Json = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", Self::path(build)))?;
+        let j: Json = json::from_str(&text).map_err(|e| format!("{}: {e}", Self::path(build)))?;
         let list = |k: &str| -> Vec<String> {
             j[k].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default()
         };
@@ -236,7 +258,7 @@ fn configure(args: &[String]) -> Result<u8, String> {
     let mut state = State::load(&build)?;
     if changes.options.is_empty() {
         let text = read(&format!("{build}/kaon-private/options.json"))?;
-        let j: Json = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        let j: Json = json::from_str(&text)?;
         for (title, project) in [("Project options", true), ("Built-in options", false)] {
             println!("{}", paint(title, 1));
             for o in j.as_array().into_iter().flatten().filter(|o| o["project"] == project) {
@@ -304,10 +326,12 @@ fn generate(state: &State, build: &str, clear: bool, by_hand: bool) -> Result<()
         project_license: vec![],
         project_args: HashMap::new(),
         project_link_args: HashMap::new(),
+        project_deps: HashMap::new(),
         global_args: HashMap::new(),
         global_link_args: HashMap::new(),
         targets: vec![],
         tests: vec![],
+        test_setups: vec![],
         post: vec![],
         regen: vec![],
         summary: vec![],

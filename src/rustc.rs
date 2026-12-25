@@ -27,7 +27,7 @@ impl Rustc {
             return Err(format!("no Rust compiler found: {} isn't in PATH", cmd[0]));
         }
         // Not from the cache: rustup's `rustc` stays the same file when it leads to another version.
-        let o = run(&[cmd[0].clone(), "-vV".into()], "", &[], None)?;
+        let o = run_readonly(&[cmd[0].clone(), "-vV".into()], "", &[], None)?;
         if o.code != 0 {
             return Err(format!("{} doesn't work:\n{}", cmd[0], o.err));
         }
@@ -49,7 +49,7 @@ impl Rustc {
             if !names.contains(&host) {
                 let found = names.iter().find(|t| {
                     let ask = [cmd[0].clone(), "--target".into(), t.to_string(), "--print".into(), "target-libdir".into()];
-                    run(&ask, "", &[], None).is_ok_and(|o| o.code == 0 && is_dir(&slashes(o.out.trim())))
+                    run_readonly(&ask, "", &[], None).is_ok_and(|o| o.code == 0 && is_dir(&slashes(o.out.trim())))
                 });
                 target = found.cloned().ok_or_else(|| {
                     format!(
@@ -87,7 +87,7 @@ impl Rustc {
             return Ok(o);
         }
         let cmd: Vec<String> = self.cmd.iter().cloned().chain(args.iter().map(|a| a.to_string())).collect();
-        let o = run(&cmd, "", &[], Some(input))?;
+        let o = run_readonly(&cmd, "", &[], Some(input))?;
         self.cache.put(&key, &o);
         Ok(o)
     }

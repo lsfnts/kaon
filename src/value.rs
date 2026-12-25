@@ -21,11 +21,14 @@ pub enum Value {
     Compiler(Rc<Compiler>),
     Rustc(Rc<Rustc>),
     Target(Rc<Target>),
+    BothLibs(Rc<BothLibs>),
     /// `extract_all_objects()`, and whether with the objects that the target got from others.
     Objects(Rc<Target>, bool),
     Custom(Rc<Custom>),
     /// One of the outputs of a custom target.
     CustomIndex(Rc<Custom>, usize),
+    Generator(Rc<Generator>),
+    GeneratedList(Rc<GeneratedList>),
     Include(Rc<IncludeDirs>),
     Dep(Rc<Dep>),
     Program(Rc<Program>),
@@ -157,6 +160,7 @@ pub struct Target {
     pub subproject: String,
     pub sources: Vec<File>,
     pub generated: Vec<(Rc<Custom>, Option<usize>)>,
+    pub generated_lists: Vec<Rc<GeneratedList>>,
     /// Object files that aren't compiled here.
     pub objects: Vec<File>,
     /// Targets whose objects are used here, and whether also those that they got from others.
@@ -232,6 +236,38 @@ impl Custom {
     }
 }
 
+pub struct BothLibs {
+    pub shared: Rc<Target>,
+    pub static_lib: Rc<Target>,
+}
+
+pub struct Generator {
+    pub exe: Value,
+    pub outputs: Vec<String>,
+    pub arguments: Vec<String>,
+    pub depfile: Option<String>,
+    pub capture: bool,
+    pub depends: Vec<Value>,
+}
+
+pub struct GeneratedList {
+    pub generator: Rc<Generator>,
+    pub subdir: String,
+    pub inputs: Vec<Value>,
+    pub extra_args: Vec<String>,
+    pub preserve_path_from: Option<String>,
+    pub env: Vec<(String, String)>,
+}
+
+pub struct TestSetup {
+    pub name: String,
+    pub env: Vec<(String, String)>,
+    pub exe_wrapper: Vec<String>,
+    pub timeout_multiplier: Option<f64>,
+    pub exclude_suites: Vec<String>,
+    pub is_default: bool,
+}
+
 pub struct Test {
     pub name: String,
     pub suites: Vec<String>,
@@ -243,6 +279,7 @@ pub struct Test {
     pub parallel: bool,
     pub priority: i64,
     pub depends: Vec<Value>,
+    pub is_benchmark: bool,
 }
 
 pub enum AnyTarget {
@@ -267,8 +304,11 @@ impl Value {
                 Kind::Executable => "an executable",
                 _ => "a library",
             },
+            Value::BothLibs(_) => "a library",
             Value::Objects(..) => "objects",
             Value::Custom(_) | Value::CustomIndex(..) => "a custom target",
+            Value::Generator(_) => "a generator",
+            Value::GeneratedList(_) => "generated files",
             Value::Include(_) => "include directories",
             Value::Dep(_) => "a dependency",
             Value::Program(_) => "a program",
@@ -334,8 +374,11 @@ impl Value {
             }
             (Value::File(a), Value::File(b)) => a == b,
             (Value::Target(a), Value::Target(b)) => Rc::ptr_eq(a, b),
+            (Value::BothLibs(a), Value::BothLibs(b)) => Rc::ptr_eq(a, b),
             (Value::Custom(a), Value::Custom(b)) => Rc::ptr_eq(a, b),
             (Value::CustomIndex(a, i), Value::CustomIndex(b, j)) => Rc::ptr_eq(a, b) && i == j,
+            (Value::Generator(a), Value::Generator(b)) => Rc::ptr_eq(a, b),
+            (Value::GeneratedList(a), Value::GeneratedList(b)) => Rc::ptr_eq(a, b),
             (Value::Dep(a), Value::Dep(b)) => Rc::ptr_eq(a, b),
             (Value::Include(a), Value::Include(b)) => Rc::ptr_eq(a, b),
             (Value::Program(a), Value::Program(b)) => a.cmd == b.cmd,

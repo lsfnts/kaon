@@ -208,6 +208,10 @@ fn lex(src: &str) -> R<Vec<(Tok, u32)>> {
 
 /// Escape sequences as in Python; unknown ones stay as they are.
 fn unescape(s: &str) -> String {
+    static BACKSLASH: ByteSet = ByteSet::new(b"\\");
+    if !BACKSLASH.has_any(s.as_bytes()) {
+        return s.to_string();
+    }
     let mut out = String::with_capacity(s.len());
     let mut it = s.char_indices();
     while let Some((at, c)) = it.next() {

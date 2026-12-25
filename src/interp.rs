@@ -152,10 +152,12 @@ pub struct Interp {
     /// and whether they are for `native: true`.
     pub project_args: HashMap<(String, &'static str, bool), Vec<String>>,
     pub project_link_args: HashMap<(String, &'static str, bool), Vec<String>>,
+    pub project_deps: HashMap<(String, &'static str, bool), Vec<Rc<Dep>>>,
     pub global_args: HashMap<(&'static str, bool), Vec<String>>,
     pub global_link_args: HashMap<(&'static str, bool), Vec<String>>,
     pub targets: Vec<AnyTarget>,
     pub tests: Vec<Test>,
+    pub test_setups: Vec<TestSetup>,
     pub post: Vec<PostScript>,
     /// Files that configure again when they change.
     pub regen: Vec<String>,
@@ -639,17 +641,53 @@ impl Interp {
                 _ => bail!("a program has no method `{name}`"),
             },
             Value::Target(t) => match name {
-                "full_path" => join(&self.build, &t.output()).into(),
-                "path" => join(&self.build, &t.output()).into(),
+                "full_path" | "path" => join(&self.build, &t.output()).into(),
                 "name" => t.name.as_str().into(),
                 "found" => Value::Bool(true),
                 "extract_all_objects" => Value::Objects(t.clone(), kw.bool("recursive", true)?),
-                "private_dir_include" =>Value::Include(Rc::new(IncludeDirs {
+                "private_dir_include" => Value::Include(Rc::new(IncludeDirs {
                     curdir: String::new(),
                     dirs: vec![join(&self.build, &t.private_dir())],
                     system: false,
                 })),
                 _ => bail!("Kaon doesn't support the method `{name}` of a target"),
+            },
+            Value::BothLibs(b) => match name {
+                "get_shared_lib" => Value::Target(b.shared.clone()),
+                "get_static_lib" => Value::Target(b.static_lib.clone()),
+                "full_path" | "path" => join(&self.build, &b.shared.output()).into(),
+                "name" => b.shared.name.as_str().into(),
+                "found" => Value::Bool(true),
+                "extract_all_objects" => Value::Objects(b.shared.clone(), kw.bool("recursive", true)?),
+                "private_dir_include" => Value::Include(Rc::new(IncludeDirs {
+                    curdir: String::new(),
+                    dirs: vec![join(&self.build, &b.shared.private_dir())],
+                    system: false,
+                })),
+                _ => bail!("Kaon doesn't support the method `{name}` of a library"),
+            },
+            Value::Generator(g) => match name {
+                "process" => {
+                    let extra_args = kw.strs("extra_args")?;
+                    let preserve_path_from = kw.str("preserve_path_from")?;
+                    let env = kw.take("env").map(|e| self.env_of(&e)).transpose()?.map(|e| e.resolve()).unwrap_or_default();
+                    let mut inputs = Vec::new();
+                    for v in args.iter().flat_map(Value::flatten) {
+                        inputs.push(match v {
+                            Value::Str(_) => Value::File(Rc::new(self.source_file(&v)?)),
+                            v => v,
+                        });
+                    }
+                    Value::GeneratedList(Rc::new(GeneratedList {
+                        generator: g.clone(),
+                        subdir: self.subdir.clone(),
+                        inputs,
+                        extra_args,
+                        preserve_path_from,
+                        env,
+                    }))
+                }
+                _ => bail!("a generator has no method `{name}`"),
             },
             Value::Custom(c) => match name {
                 "full_path" => join(&self.build, &c.output(0)).into(),

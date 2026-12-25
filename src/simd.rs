@@ -58,6 +58,12 @@ impl ByteSet {
             None => 8 + (kernels().1)(&text[8..], self),
         }
     }
+
+    /// Whether any character in `text` belongs to this set.
+    #[inline]
+    pub fn has_any(&self, text: &[u8]) -> bool {
+        self.find(text) < text.len()
+    }
 }
 
 /// Searches for a character that is in the set, or with the second function for one that isn't.

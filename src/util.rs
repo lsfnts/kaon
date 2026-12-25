@@ -94,9 +94,19 @@ type Listing = Option<HashMap<String, Option<bool>>>;
 /// Folders that have been listed. Asking the system for each file took most of the time of configuring.
 static LISTINGS: LazyLock<Mutex<HashMap<String, Listing>>> = LazyLock::new(Default::default);
 
-/// Has to be called after anything that may have created or deleted files.
+/// Has to be called after anything that may have created or deleted files in unknown folders.
 pub fn forget_listings() {
     LISTINGS.lock().unwrap().clear();
+}
+
+/// Invalidates only one folder's cached listing (and its parent if it may have been created).
+pub fn forget_dir(dir: &str) {
+    let mut known = LISTINGS.lock().unwrap();
+    known.remove(dir);
+    let parent = dirname(dir);
+    if !parent.is_empty() {
+        known.remove(parent);
+    }
 }
 
 fn list(dir: &str) -> Listing {
@@ -111,40 +121,53 @@ fn list(dir: &str) -> Listing {
         let e = e.ok()?;
         let kind = e.file_type().ok()?;
         let name = e.file_name().to_string_lossy().into_owned();
-        Some((if WINDOWS { name.to_ascii_lowercase() } else { name }, (!kind.is_symlink()).then_some(kind.is_file())))
+        let entry_kind = if kind.is_symlink() { None } else { Some(kind.is_file()) };
+        Some((if WINDOWS { name.to_ascii_lowercase() } else { name }, entry_kind))
     };
     entries.map(entry).collect()
 }
 
-/// Whether there is a file, or a link to one.
-pub fn is_file(p: &str) -> bool {
-    let ask = || Path::new(p).is_file();
+/// Looks up `p` in the folder cache: `Some(Some(true))` = regular file, `Some(Some(false))` = directory,
+/// `Some(None)` = definitely absent, `None` = fall back to the OS (symlink, root, or special name).
+fn lookup_cached(p: &str) -> Option<Option<bool>> {
+    let p = p.trim_end_matches('/');
     let (dir, name) = match p.rsplit_once('/') {
-        Some((d, n)) if !matches!(n, "" | "." | "..") => (d, n),
-        _ => return ask(),
+        Some((d, n)) if !d.is_empty() && !matches!(n, "" | "." | "..") => (d, n),
+        _ => return None,
     };
     // Names that Windows and macOS may know by another spelling than the one in the listing.
     if cfg!(target_os = "macos") || WINDOWS && (!name.is_ascii() || name.contains('~') || name.ends_with([' ', '.'])) {
-        return ask();
+        return None;
     }
     // Held while listing, so that `forget_listings()` can't come before an old listing is stored.
     let mut known = LISTINGS.lock().unwrap();
     if !known.contains_key(dir) {
         known.insert(dir.to_string(), list(dir));
     }
-    let found = known[dir].as_ref().map(|l| match WINDOWS {
-        true => l.get(&name.to_ascii_lowercase()),
-        false => l.get(name),
-    });
-    match found {
-        Some(None) => false,
-        Some(Some(Some(file))) => *file,
-        _ => ask(),
+    let listing = known[dir].as_ref()?;
+    match if WINDOWS { listing.get(&name.to_ascii_lowercase()) } else { listing.get(name) } {
+        None => Some(None),
+        Some(Some(is_file)) => Some(Some(*is_file)),
+        Some(None) => None, // symlink: ask the OS
     }
 }
 
+/// Whether there is a file, or a link to one.
+pub fn is_file(p: &str) -> bool {
+    match lookup_cached(p) {
+        Some(Some(file)) => file,
+        Some(None) => false,
+        None => Path::new(p).is_file(),
+    }
+}
+
+/// Whether there is a directory, or a link to one.
 pub fn is_dir(p: &str) -> bool {
-    Path::new(p).is_dir()
+    match lookup_cached(p) {
+        Some(Some(file)) => !file,
+        Some(None) => false,
+        None => Path::new(p).is_dir(),
+    }
 }
 
 pub fn absolute(p: &str) -> String {
@@ -161,7 +184,9 @@ pub fn read(p: &str) -> Result<String, String> {
 }
 
 pub fn mkdir(p: &str) -> Result<(), String> {
-    std::fs::create_dir_all(p).map_err(|e| format!("can't create the folder {p}: {e}"))
+    std::fs::create_dir_all(p).map_err(|e| format!("can't create the folder {p}: {e}"))?;
+    forget_dir(p);
+    Ok(())
 }
 
 /// Writes a file unless it already has this content, so that its time stamp only changes with it.
@@ -169,16 +194,60 @@ pub fn write_if_changed(p: &str, content: &str) -> Result<bool, String> {
     if std::fs::read(p).is_ok_and(|old| old == content.as_bytes()) {
         return Ok(false);
     }
-    mkdir(dirname(p))?;
+    let parent = dirname(p);
+    if !parent.is_empty() {
+        mkdir(parent)?;
+    }
     let tmp = format!("{p}~");
     std::fs::write(&tmp, content).map_err(|e| format!("can't write {tmp}: {e}"))?;
     std::fs::rename(&tmp, p).map_err(|e| format!("can't write {p}: {e}"))?;
-    forget_listings();
+    forget_dir(parent);
     Ok(true)
 }
 
+/// FIPS 180-4 SHA-1 hex digest, zero external dependencies.
 pub fn sha1(s: &str) -> String {
-    sha1_smol::Sha1::from(s).digest().to_string()
+    let msg = s.as_bytes();
+    let bit_len = (msg.len() as u64) * 8;
+    let mut padded = Vec::with_capacity((msg.len() + 9 + 63) & !63);
+    padded.extend_from_slice(msg);
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    let mut w = [0u32; 80];
+    for chunk in padded.chunks_exact(64) {
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([chunk[4 * i], chunk[4 * i + 1], chunk[4 * i + 2], chunk[4 * i + 3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32),
+                _ => (b ^ c ^ d, 0xCA62C1D6u32),
+            };
+            let temp = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    format!("{:08x}{:08x}{:08x}{:08x}{:08x}", h[0], h[1], h[2], h[3], h[4])
 }
 
 /// Finds a program in `PATH`, or checks one that has a folder in its name.
@@ -234,6 +303,14 @@ pub fn run(cmd: &[String], cwd: &str, env: &[(String, String)], input: Option<&s
     let start = std::time::Instant::now();
     let r = run_inner(cmd, cwd, env, input);
     forget_listings();
+    WAITED.fetch_add(start.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+    r
+}
+
+/// Runs a read-only probe command (compiler/tool query) without invalidating directory listings.
+pub fn run_readonly(cmd: &[String], cwd: &str, env: &[(String, String)], input: Option<&str>) -> Result<Output, String> {
+    let start = std::time::Instant::now();
+    let r = run_inner(cmd, cwd, env, input);
     WAITED.fetch_add(start.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
     r
 }
@@ -346,5 +423,19 @@ mod tests {
         assert!(version_ok("1.9", "<1.13"));
         assert!(version_ok("1.0", "==1.0"));
         assert!(!version_ok("23.1.7", "< 23"));
+    }
+
+    #[test]
+    fn sha1_vectors() {
+        assert_eq!(sha1(""), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+        assert_eq!(sha1("abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
+        assert_eq!(
+            sha1("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+        );
+        assert_eq!(
+            sha1("abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"),
+            "a49b2446a02c645bf419f995b67091253a04a259"
+        );
     }
 }

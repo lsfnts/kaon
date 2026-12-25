@@ -125,7 +125,7 @@ impl Options {
             "Compiler warnings, 0 for the compiler's own",
         );
         add("werror", flag(false), "Treat warnings as errors");
-        add("default_library", (combo(&["shared", "static"]), text("shared")), "What library() builds");
+        add("default_library", (combo(&["shared", "static", "both"]), text("shared")), "What library() builds");
         add("auto_features", (OptKind::Feature, OptValue::Feature("auto".into())), "Value of `auto` features");
         add("prefix", (OptKind::Str, text(if cfg!(windows) { "C:/" } else { "/usr/local" })), "Installation prefix");
         add(
@@ -174,6 +174,8 @@ impl Options {
         }
         add("cpp_eh", (combo(&["none", "default"]), text("default")), "C++ exceptions");
         add("cpp_rtti", flag(true), "C++ run-time type information");
+        add("unity", (combo(&["on", "off", "subprojects"]), text("off")), "Unity build");
+        add("unity_size", (OptKind::Int(Some(1), None), OptValue::Int(4)), "Unity block size");
         o
     }
 

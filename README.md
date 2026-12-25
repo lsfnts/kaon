@@ -8,16 +8,29 @@ Python.
 ```
 kaon setup build            # reads meson.build, writes build/build.shuriken
 kaon compile -C build       # or: shuriken -C build
-kaon test -C build
+kaon test -C build          # --setup, --benchmark, --failfast, --repeat, --junit, --json
 kaon configure build -Doption=value
+kaon introspect build --targets
+kaon graph build --format mermaid
+kaon analyze build          # critical path, header fan-out bottlenecks, unity savings
+kaon diff build_a build_b   # structural build configuration diff
+kaon doctor build --strict  # static build hygiene and toolchain auditor
+kaon clean build            # remove built artifacts and object folders
+kaon watch build --test     # auto-reconfigure, rebuild, and re-test on file edits
 ```
 
 `kaon --help` lists the options. `shuriken` has to be in `PATH`, or its path in the variable `SHURIKEN`.
 
 ## Differences from Meson
 
-- **Faster.** Checks run in parallel, and their results are shared by all build folders. Godot Substrate, with 2,400
-  steps, takes 1.4 s to configure the first time and 0.5 s after that, instead of 16 s.
+- **Zero external dependencies.** Built purely on the Rust standard library — custom RFC 8259 SIMD JSON parser/writer,
+  pure-Rust FIPS 180-4 SHA-1, and cascading AVX-512/AVX2/SSE4.2/NEON string kernels.
+- **Faster.** Compiler probes run in parallel, results are shared across build folders, argument deduplication is O(1),
+  and `compile_commands.json` streams directly without building a DOM.
+- **Built-in build intelligence.** `kaon introspect`, `kaon graph` (DOT, Mermaid, JSON), `kaon analyze` (longest-chain
+  critical path, generated-header fan-out bottlenecks, unity build savings estimate, and unreferenced targets),
+  `kaon diff` (instant structural diff of two build directories), `kaon doctor` (static build hygiene auditor), and
+  `kaon clean`.
 - **`depend_env`** in `custom_target()`: names of environment variables that the command uses. It runs again when one of
   them changes. Meson doesn't know this argument.
 - **Stale libraries:** on Windows, a library loses the objects of sources that were removed from it.
@@ -33,14 +46,16 @@ kaon configure build -Doption=value
   with the target that fits the C compiler: with MinGW, that is `*-pc-windows-gnullvm` or `-gnu`, which has to be installed.
 - Rust: programs, all kinds of libraries, procedural macros, unit tests, linking with C and C++ in both directions, and
   `rust-project.json` for rust-analyzer. Crates from Cargo and `bindgen` aren't supported.
-- Programs, static and shared libraries, precompiled headers, custom targets, tests, subprojects that are already there,
-  and dependencies from pkg-config, `find_library()`, `threads` and the Vulkan SDK.
-- Modules: `fs`, `python` (only to find Python), `rust` (only `test()` and `proc_macro()`) and `windows` (only
-  `compile_resources()`).
+- Programs, static, shared, and `both_libraries()` (with zero double-compilation object reuse), unity builds
+  (`-Dunity=on|off|subprojects`, `-Dunity_size=N`), precompiled headers, `generator()`, `custom_target()`,
+  `add_project_dependencies()`, `test()`, `benchmark()`, `add_test_setup()`, subprojects that are already there, and
+  dependencies from pkg-config, `find_library()`, `threads` and the Vulkan SDK.
+- Modules: `fs`, `pkgconfig` (`generate()`), `python` (only to find Python), `rust` (only `test()` and
+  `proc_macro()`) and `windows` (only `compile_resources()`).
 
 What it doesn't have: installing, MSVC, Fortran, D, Java, C#, Vala, Swift and Cython, downloading subprojects, CMake
-dependencies and subprojects, `generator()`, unity builds, coverage, and the other modules and backends. Apart from
-installing, these stop with an error that says so.
+dependencies and subprojects, coverage, and the other modules and backends. Apart from installing, these stop with an
+error that says so.
 
 ## Working on it
 
@@ -60,10 +75,12 @@ set the project up with both, with the same options, and run `tools/compare.py M
 | `src/funcs.rs` | functions such as `executable()`, methods of compilers, modules |
 | `src/toolchain.rs` | finds compilers, runs checks and keeps their results |
 | `src/rustc.rs` | the same for Rust |
-| `src/backend.rs` | writes `build.shuriken` and `compile_commands.json` |
+| `src/backend.rs` | writes `build.shuriken`, `compile_commands.json`, and unity sources |
 | `src/backend/rust.rs` | the Rust part of that |
+| `src/introspect.rs` | `introspect`, `graph`, `analyze`, `diff`, `doctor`, and `clean` |
+| `src/json.rs` | zero-dependency RFC 8259 SIMD JSON parser and writer |
 | `src/simd.rs` | searches text with AVX-512, AVX2, SSE4.2 or NEON |
-| `src/runner.rs` | runs Shuriken and tests |
+| `src/runner.rs` | runs Shuriken, tests, benchmarks, setups, JUnit/JSON reports, `watch` |
 
 `KAON_DEBUG=1 kaon setup build` shows where the time goes. Asking the system about files was most of it, so `is_file()` lists
 each folder once.

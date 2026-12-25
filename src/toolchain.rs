@@ -1,7 +1,8 @@
 //! Compilers (Clang and GCC), and the checks that run them.
 
 use crate::util::*;
-use serde_json::{Map, Value as Json, json};
+use crate::json;
+use crate::json::{Map, Value as Json};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -60,7 +61,7 @@ impl Cache {
         let shared_path = base.map(|b| format!("{}/kaon/checks.json", slashes(&b)));
         let get = |p: &str| {
             let text = read(p).ok()?;
-            serde_json::from_str::<Map<String, Json>>(&text).ok()
+            json::from_str::<Map<String, Json>>(&text).ok()
         };
         let local_path = format!("{private_dir}/checks.json");
         Cache {
@@ -85,7 +86,7 @@ impl Cache {
         if let Some(o) = self.get(&key) {
             return Ok(o);
         }
-        let o = run(cmd, "", &[], None)?;
+        let o = run_readonly(cmd, "", &[], None)?;
         self.put(&key, &o);
         Ok(o)
     }
@@ -306,18 +307,30 @@ impl Compiler {
             _ => "objective-c++",
         };
         let macros = args(&["-x", x, "-E", "-dM", "-"]);
-        for l in c.cached(&macros, Some(""))?.out.lines() {
+        let dirs_args = args(&["--print-search-dirs"]);
+        let linker_args = args(&["-Wl,--version"]);
+        let is_cpp = lang == "cpp" || lang == "objcpp";
+        // Run all uncached independent compiler probes in parallel.
+        let mut probe_specs: Vec<(&[String], Option<&str>)> = vec![
+            (&macros, Some("")),
+            (&dirs_args, None),
+            (&linker_args, None),
+        ];
+        if is_cpp {
+            probe_specs.push((&macros, Some("#include <version>\n")));
+        }
+        let probed = c.cached_batch(&probe_specs)?;
+        for l in probed[0].out.lines() {
             if let Some(d) = l.strip_prefix("#define ") {
                 let (k, v) = d.split_once(' ').unwrap_or((d, ""));
                 c.defines.insert(k.to_string(), v.to_string());
             }
         }
-        if lang == "cpp" || lang == "objcpp" {
+        if is_cpp {
             // The headers of the C++ library say which one it is.
-            c.libstdcxx = c.cached(&macros, Some("#include <version>\n"))?.out.contains("#define __GLIBCXX__ ");
+            c.libstdcxx = probed[3].out.contains("#define __GLIBCXX__ ");
         }
-        let dirs = c.cached(&args(&["--print-search-dirs"]), None)?;
-        if let Some(l) = dirs.out.lines().find_map(|l| l.strip_prefix("libraries:")) {
+        if let Some(l) = probed[1].out.lines().find_map(|l| l.strip_prefix("libraries:")) {
             let l = l.trim_start_matches([' ', '=']);
             for d in std::env::split_paths(l) {
                 let d = normalize(&slashes(&d.to_string_lossy()));
@@ -326,8 +339,7 @@ impl Compiler {
                 }
             }
         }
-        let linker = c.cached(&args(&["-Wl,--version"]), None)?;
-        let text = linker.out + &linker.err;
+        let text = format!("{}{}", probed[2].out, probed[2].err);
         c.linker_id = if text.contains("LLD") {
             "ld.lld"
         } else if text.contains("mold") {
@@ -347,6 +359,41 @@ impl Compiler {
         sha1(&format!("{} {args:?} {input:?}", self.stamp))
     }
 
+    /// Runs several read-only compiler queries in parallel, reusing cached results.
+    fn cached_batch(&self, specs: &[(&[String], Option<&str>)]) -> Result<Vec<Output>, String> {
+        let mut results: Vec<Option<Output>> = vec![None; specs.len()];
+        let mut todo: Vec<(usize, String)> = Vec::new();
+        for (idx, (args, input)) in specs.iter().enumerate() {
+            let key = self.key(args, *input);
+            match self.cache.get(&key) {
+                Some(o) => results[idx] = Some(o),
+                None => todo.push((idx, key)),
+            }
+        }
+        if !todo.is_empty() {
+            let link_cmd = &self.link_cmd;
+            let outputs: Vec<Result<Output, String>> = std::thread::scope(|s| {
+                let handles: Vec<_> = todo
+                    .iter()
+                    .map(|&(idx, _)| {
+                        let (args, input) = specs[idx];
+                        s.spawn(move || {
+                            let cmd: Vec<String> = link_cmd.iter().chain(args).cloned().collect();
+                            run_readonly(&cmd, "", &[("LC_ALL".into(), "C".into())], input)
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            for ((idx, key), res) in todo.into_iter().zip(outputs) {
+                let o = res?;
+                self.cache.put(&key, &o);
+                results[idx] = Some(o);
+            }
+        }
+        Ok(results.into_iter().map(|o| o.unwrap()).collect())
+    }
+
     /// Runs the compiler, or takes the result from the cache.
     fn cached(&self, args: &[String], input: Option<&str>) -> Result<Output, String> {
         let key = self.key(args, input);
@@ -354,7 +401,7 @@ impl Compiler {
             return Ok(o);
         }
         let cmd: Vec<String> = self.link_cmd.iter().chain(args).cloned().collect();
-        let o = run(&cmd, "", &[("LC_ALL".into(), "C".into())], input)?;
+        let o = run_readonly(&cmd, "", &[("LC_ALL".into(), "C".into())], input)?;
         self.cache.put(&key, &o);
         Ok(o)
     }
@@ -418,7 +465,7 @@ impl Compiler {
                 }
                 cmd.extend(["-o".to_string(), out.clone()]);
                 cmd.extend(sets[i].iter().cloned());
-                let r = run(&cmd, tmp, &[("LC_ALL".into(), "C".into())], None);
+                let r = run_readonly(&cmd, tmp, &[("LC_ALL".into(), "C".into())], None);
                 let _ = std::fs::remove_file(&out);
                 r
             };

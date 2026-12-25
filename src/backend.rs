@@ -7,7 +7,8 @@ use crate::simd::{ByteSet, replace_into};
 use crate::toolchain::*;
 use crate::util::*;
 use crate::value::*;
-use serde_json::{Value as Json, json};
+use crate::json;
+use crate::json::Value as Json;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
@@ -19,6 +20,7 @@ use std::rc::Rc;
 struct ArgList {
     pre: Vec<String>,
     main: Vec<String>,
+    seen_unique: HashSet<String>,
 }
 
 #[derive(PartialEq)]
@@ -48,16 +50,16 @@ fn dedup(a: &str) -> Dedup {
 }
 
 impl ArgList {
-    fn has(&self, a: &str) -> bool {
-        self.pre.iter().chain(&self.main).any(|x| x == a)
-    }
-
     fn add<S: AsRef<str>>(&mut self, args: impl IntoIterator<Item = S>) {
         let mut front = Vec::new();
         for a in args {
             let a = a.as_ref();
             match dedup(a) {
-                Dedup::Unique if self.has(a) || front.iter().any(|x| x == a) => continue,
+                Dedup::Unique => {
+                    if !self.seen_unique.insert(a.to_string()) {
+                        continue;
+                    }
+                }
                 Dedup::Override if a.starts_with("-I") || a.starts_with("-L") => {
                     front.push(a.to_string());
                     continue;
@@ -171,8 +173,9 @@ fn command(args: &[String]) -> String {
 
 /// In a response file, `\` and quotes are escaped, as GCC, Clang and LLVM's tools read them.
 fn rsp(args: &[String]) -> String {
+    static RSP_SPECIAL: ByteSet = ByteSet::new(b" \t\"'\\\n");
     let one = |a: &String| {
-        if !a.is_empty() && !a.contains([' ', '\t', '"', '\'', '\\', '\n']) {
+        if !a.is_empty() && !RSP_SPECIAL.has_any(a.as_bytes()) {
             return a.clone();
         }
         format!("\"{}\"", a.replace('\\', "\\\\").replace('"', "\\\""))
@@ -188,11 +191,15 @@ struct Archiver {
 pub struct Backend<'a> {
     i: &'a Interp,
     out: String,
-    compile_db: Vec<Json>,
+    /// Streamed JSON array for `compile_commands.json` (zero intermediate DOM allocations).
+    compile_db: String,
+    compile_db_count: usize,
     /// How many variables for arguments there are, as each has another name.
     variables: usize,
     /// Whether these folders are in the build folder.
     dirs: RefCell<HashMap<String, bool>>,
+    /// Cached `library_files(name, dirs)` lookups across targets.
+    lib_cache: RefCell<HashMap<(String, Vec<String>), Vec<String>>>,
     /// Rust crates, for `rust-project.json`.
     crates: Vec<Json>,
     ar: Option<Archiver>,
@@ -210,9 +217,11 @@ pub fn write(i: &Interp, kaon: &str) -> R<()> {
     let mut b = Backend {
         i,
         out: String::with_capacity(1 << 22),
-        compile_db: vec![],
+        compile_db: String::with_capacity(1 << 18),
+        compile_db_count: 0,
         variables: 0,
         dirs: RefCell::default(),
+        lib_cache: RefCell::default(),
         crates: vec![],
         ar: None,
         archives: vec![],
@@ -220,11 +229,12 @@ pub fn write(i: &Interp, kaon: &str) -> R<()> {
         objects: HashMap::new(),
         outputs: HashSet::new(),
     };
+    b.compile_db.push('[');
     b.rules(kaon)?;
     b.rust_rules();
     for t in &i.targets {
         match t {
-            AnyTarget::Build(t) => b.build_target(t)?,
+            AnyTarget::Build(t) => b.build_target(t, kaon)?,
             AnyTarget::Custom(c) => b.custom_target(c, kaon)?,
         }
     }
@@ -512,19 +522,216 @@ impl Backend<'_> {
         format!("{}.{suffix}", name.replace(['/', '\\', ':'], "_"))
     }
 
-    fn build_target(&mut self, t: &Rc<Target>) -> R<()> {
-        mkdir(&join(&self.i.build, &t.private_dir()))?;
-        let headers = self.header_deps(t);
-        // What all sources of the target need is written once, as this is most of the file for large projects.
-        let order = if headers.len() > 1 {
-            let all = path(&format!("{}/headers", t.private_dir()));
-            write!(self.out, "build {all}: phony{}\n\n", paths(headers.iter())).unwrap();
-            format!(" || {all}")
-        } else if let Some(h) = headers.first() {
-            format!(" || {}", path(h))
+    fn push_compile_db(&mut self, full: &str, src: &str, obj: &str) {
+        if self.compile_db_count > 0 {
+            self.compile_db.push_str(",\n");
         } else {
-            String::new()
-        };
+            self.compile_db.push('\n');
+        }
+        self.compile_db_count += 1;
+        self.compile_db.push_str("  {\n    \"directory\": ");
+        json::write_escaped_str(&self.i.build, &mut self.compile_db);
+        self.compile_db.push_str(",\n    \"command\": ");
+        json::write_escaped_str(full, &mut self.compile_db);
+        self.compile_db.push_str(",\n    \"file\": ");
+        json::write_escaped_str(src, &mut self.compile_db);
+        self.compile_db.push_str(",\n    \"output\": ");
+        json::write_escaped_str(obj, &mut self.compile_db);
+        self.compile_db.push_str("\n  }");
+    }
+
+    /// Materializes `generator().process(...)` outputs into `<target>.p/`.
+    fn materialize_generators(
+        &mut self,
+        t: &Target,
+        kaon: &str,
+        headers: &mut Vec<String>,
+        files: &mut Vec<File>,
+        objects: &mut Vec<String>,
+        libraries: &mut Vec<String>,
+    ) -> R<()> {
+        let i = self.i;
+        for gl in &t.generated_lists {
+            let g = &gl.generator;
+            let mut extra_deps = Vec::new();
+            for d in &g.depends {
+                extra_deps.extend(self.outputs_of(d)?);
+            }
+            let mut base_cmd: Vec<String> = Vec::new();
+            match &g.exe {
+                Value::Program(p) => {
+                    base_cmd.extend(p.cmd.iter().cloned());
+                    if let Some(first) = base_cmd.first_mut()
+                        && basename(first).eq_ignore_ascii_case("cmd.exe")
+                    {
+                        *first = program_path(first);
+                    }
+                    extra_deps.extend(self.outputs_of(&g.exe)?);
+                }
+                v => {
+                    let outs = self.outputs_of(v)?;
+                    extra_deps.extend(outs.iter().cloned());
+                    if let Some(f) = outs.first() {
+                        base_cmd.push(join(&i.build, f));
+                    }
+                }
+            }
+            for input_v in &gl.inputs {
+                for input in self.outputs_of(input_v)? {
+                    let plain = basename(&input);
+                    let base = stem(&input);
+                    let mut out_dir = t.private_dir();
+                    if let Some(from) = &gl.preserve_path_from {
+                        let abs_in = normalize(&join(&i.build, &input));
+                        let abs_from = normalize(&slashes(from));
+                        if let Some(rel) = relative(&abs_in, &abs_from) {
+                            let rel_dir = dirname(&rel);
+                            if !rel_dir.is_empty() && !rel_dir.starts_with("..") {
+                                out_dir = join(&out_dir, rel_dir);
+                                mkdir(&join(&i.build, &out_dir))?;
+                            }
+                        }
+                    }
+                    let outputs: Vec<String> = g
+                        .outputs
+                        .iter()
+                        .map(|o| join(&out_dir, &o.replace("@BASENAME@", base).replace("@PLAINNAME@", plain)))
+                        .collect();
+                    let depfile = g.depfile.as_ref().map(|d| {
+                        join(&out_dir, &d.replace("@BASENAME@", base).replace("@PLAINNAME@", plain))
+                    });
+                    let mut cmd = base_cmd.clone();
+                    let src_dir = normalize(&join(&i.to_src, &gl.subdir));
+                    for arg in &g.arguments {
+                        if arg == "@EXTRA_ARGS@" {
+                            cmd.extend(gl.extra_args.iter().cloned());
+                            continue;
+                        }
+                        if arg == "@OUTPUT@" {
+                            cmd.extend(outputs.iter().cloned());
+                            continue;
+                        }
+                        let mut s = arg
+                            .replace("@INPUT@", &input)
+                            .replace("@PLAINNAME@", plain)
+                            .replace("@BASENAME@", base)
+                            .replace("@BUILD_DIR@", &out_dir)
+                            .replace("@CURRENT_SOURCE_DIR@", &src_dir)
+                            .replace("@SOURCE_DIR@", &i.to_src);
+                        if outputs.len() == 1 {
+                            s = s.replace("@OUTPUT@", &outputs[0]);
+                        }
+                        for (idx, o) in outputs.iter().enumerate() {
+                            s = s.replace(&format!("@OUTPUT{idx}@"), o);
+                        }
+                        if let Some(d) = &depfile {
+                            s = s.replace("@DEPFILE@", d);
+                        }
+                        cmd.push(s);
+                    }
+                    if g.capture || !gl.env.is_empty() {
+                        let capture = g.capture.then(|| outputs[0].clone());
+                        cmd = wrap(kaon, &gl.env, capture, None, cmd);
+                    }
+                    let mut deps = extra_deps.clone();
+                    let mut seen = HashSet::new();
+                    seen.insert(input.clone());
+                    deps.retain(|d| seen.insert(d.clone()));
+                    let deps_str = if deps.is_empty() { String::new() } else { format!(" |{}", paths(&deps)) };
+                    let rule = if depfile.is_some() { "CUSTOM_COMMAND_DEP" } else { "CUSTOM_COMMAND" };
+                    let desc = format!("Generating {} for {}", outputs[0], t.name);
+                    write!(
+                        self.out,
+                        "build{}: {rule} {}{deps_str}\n  COMMAND = {}\n  DESC = {}\n",
+                        paths(&outputs),
+                        path(&input),
+                        escape(&command(&cmd)),
+                        escape(&desc)
+                    )
+                    .unwrap();
+                    if let Some(d) = &depfile {
+                        writeln!(self.out, "  DEPFILE = {}", escape(d)).unwrap();
+                    }
+                    self.out.push('\n');
+                    for o in outputs {
+                        if lang_of(&o).is_some() {
+                            files.push(File { built: true, path: o });
+                        } else if is_object(&o) {
+                            objects.push(o);
+                        } else if is_library(&o) {
+                            libraries.push(o);
+                        } else if !headers.contains(&o) {
+                            headers.push(o);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Groups C/C++/ObjC sources into unity translation units when `unity` is active for this target.
+    fn apply_unity(&self, t: &Target, files: Vec<File>) -> R<Vec<File>> {
+        if t.rust.is_some() {
+            return Ok(files);
+        }
+        let mode = self.opt(t, "unity");
+        let enabled = mode == "on" || (mode == "subprojects" && !t.subproject.is_empty());
+        if !enabled {
+            return Ok(files);
+        }
+        let chunk_size: usize = self.opt(t, "unity_size").parse().unwrap_or(4).max(1);
+        let mut by_lang: Vec<(&'static str, Vec<File>)> = Vec::new();
+        let mut passthrough: Vec<File> = Vec::new();
+        for f in files {
+            match lang_of(&f.path) {
+                Some(l @ ("c" | "cpp" | "objc" | "objcpp")) => {
+                    if let Some((_, list)) = by_lang.iter_mut().find(|(k, _)| *k == l) {
+                        list.push(f);
+                    } else {
+                        by_lang.push((l, vec![f]));
+                    }
+                }
+                _ => passthrough.push(f),
+            }
+        }
+        let unity_dir = format!("{}/unity", t.private_dir());
+        let mut out = passthrough;
+        let mut idx = 0usize;
+        for (lang, list) in by_lang {
+            if list.len() <= 1 {
+                out.extend(list);
+                continue;
+            }
+            let ext = match lang {
+                "c" => "c",
+                "cpp" => "cpp",
+                "objc" => "m",
+                _ => "mm",
+            };
+            mkdir(&join(&self.i.build, &unity_dir))?;
+            for chunk in list.chunks(chunk_size) {
+                if chunk.len() == 1 {
+                    out.push(chunk[0].clone());
+                    continue;
+                }
+                let rel = format!("{unity_dir}/{}-unity{idx}.{ext}", t.name);
+                idx += 1;
+                let mut body = String::from("/* Generated by Kaon unity build. */\n");
+                for src in chunk {
+                    let full = self.i.full_path(src);
+                    writeln!(body, "#include \"{}\"", full.replace('\\', "/")).unwrap();
+                }
+                write_if_changed(&join(&self.i.build, &rel), &body)?;
+                out.push(File { built: true, path: rel });
+            }
+        }
+        Ok(out)
+    }
+
+    fn build_target(&mut self, t: &Rc<Target>, kaon: &str) -> R<()> {
+        mkdir(&join(&self.i.build, &t.private_dir()))?;
+        let mut headers = self.header_deps(t);
         let compilers = if self.for_build(t) { &self.i.native_compilers } else { &self.i.compilers };
         let suffix = compilers.values().next().map_or("o", |c| c.object_suffix());
         let mut objects = Vec::new();
@@ -535,6 +742,17 @@ impl Backend<'_> {
 
         let mut files: Vec<File> = Vec::new();
         let mut libraries = Vec::new();
+        self.materialize_generators(t, kaon, &mut headers, &mut files, &mut objects, &mut libraries)?;
+        // What all sources of the target need is written once, as this is most of the file for large projects.
+        let order = if headers.len() > 1 {
+            let all = path(&format!("{}/headers", t.private_dir()));
+            write!(self.out, "build {all}: phony{}\n\n", paths(headers.iter())).unwrap();
+            format!(" || {all}")
+        } else if let Some(h) = headers.first() {
+            format!(" || {}", path(h))
+        } else {
+            String::new()
+        };
         for (c, only) in &t.generated {
             for i in (0..c.outputs.len()).filter(|i| only.is_none_or(|o| o == *i)) {
                 let o = c.output(i);
@@ -563,6 +781,7 @@ impl Backend<'_> {
             }
         }
         files.extend(t.sources.iter().cloned());
+        files = self.apply_unity(t, files)?;
         let mut pch_done = HashSet::new();
         for f in &files {
             let Some(lang) = lang_of(&f.path).filter(|l| *l != "rust") else { continue };
@@ -609,7 +828,7 @@ impl Backend<'_> {
             .unwrap();
             let (o, dep) = (quote(&obj), quote(&format!("{obj}.d")));
             let full = format!("{start} -MD -MQ {o} -MF {dep} -o {o} -c {}", quote(&src));
-            self.compile_db.push(json!({"directory": self.i.build, "command": full, "file": src, "output": obj}));
+            self.push_compile_db(&full, &src, &obj);
             objects.push(obj);
         }
         // The same object may come from several others.
@@ -780,7 +999,14 @@ impl Backend<'_> {
         dirs.extend(c.lib_dirs.iter().cloned());
         for a in &args {
             if let Some(l) = a.strip_prefix("-l") {
-                dep_files.extend(c.library_files(l, &dirs));
+                let key = (l.to_string(), dirs.clone());
+                let found = self
+                    .lib_cache
+                    .borrow_mut()
+                    .entry(key)
+                    .or_insert_with(|| c.library_files(l, &dirs))
+                    .clone();
+                dep_files.extend(found);
             } else if is_abs(a) && is_library(a) && is_file(a) {
                 dep_files.push(a.clone());
             }
@@ -816,6 +1042,7 @@ impl Backend<'_> {
         Ok(match v {
             Value::File(f) => vec![self.i.from_build(f)],
             Value::Target(t) => vec![t.output()],
+            Value::BothLibs(b) => vec![b.shared.output()],
             Value::Custom(c) if c.run_only => vec![c.name.clone()],
             Value::Custom(c) => (0..c.outputs.len()).map(|i| c.output(i)).collect(),
             Value::CustomIndex(c, i) => vec![c.output(*i)],
@@ -1033,12 +1260,26 @@ impl Backend<'_> {
             }
             tests.push(json!({
                 "name": t.name, "suites": t.suites, "cmd": cmd, "timeout": t.timeout, "should_fail": t.should_fail,
-                "parallel": t.parallel, "priority": t.priority,
+                "parallel": t.parallel, "priority": t.priority, "is_benchmark": t.is_benchmark,
                 "env": env.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(),
                 "workdir": if t.workdir.is_empty() { i.build.clone() } else { t.workdir.clone() },
             }));
         }
-        let info = json!({"project": i.project_name, "env": i.script_env(), "tests": tests});
+        let setups: Vec<Json> = i
+            .test_setups
+            .iter()
+            .map(|s| {
+                json!({
+                    "name": s.name,
+                    "env": s.env.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(),
+                    "exe_wrapper": s.exe_wrapper,
+                    "timeout_multiplier": s.timeout_multiplier,
+                    "exclude_suites": s.exclude_suites,
+                    "is_default": s.is_default,
+                })
+            })
+            .collect();
+        let info = json!({"project": i.project_name, "env": i.script_env(), "tests": tests, "setups": setups});
         write_if_changed(&join(&i.private, "tests.json"), &format!("{info:#}"))?;
 
         let mut seen = HashSet::new();
@@ -1079,7 +1320,13 @@ impl Backend<'_> {
 
         self.remove_stale_archives()?;
         self.write_rust_project()?;
-        write_if_changed(&join(&i.build, "compile_commands.json"), &format!("{:#}\n", Json::Array(self.compile_db)))?;
+        crate::introspect::write_metadata(self.i, &self.objects)?;
+        if self.compile_db_count > 0 {
+            self.compile_db.push_str("\n]\n");
+        } else {
+            self.compile_db.push_str("]\n");
+        }
+        write_if_changed(&join(&i.build, "compile_commands.json"), &self.compile_db)?;
         // Always written, as its time stamp says when this was done.
         let p = join(&i.build, "build.shuriken");
         std::fs::write(&p, &self.out).map_err(|e| format!("can't write {p}: {e}"))?;
@@ -1090,7 +1337,7 @@ impl Backend<'_> {
     fn remove_stale_archives(&self) -> R<()> {
         let file = join(&self.i.private, "archives.json");
         let old: HashMap<String, Vec<String>> =
-            read(&file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+            read(&file).ok().and_then(|t| json::from_str(&t).ok()).unwrap_or_default();
         for (lib, objects) in &self.archives {
             let now: HashSet<&String> = objects.iter().collect();
             if WINDOWS && old.get(lib).is_some_and(|o| o.iter().any(|x| !now.contains(x))) {
@@ -1101,7 +1348,7 @@ impl Backend<'_> {
                 }
             }
         }
-        let new: serde_json::Map<String, Json> =
+        let new: json::Map<String, Json> =
             self.archives.iter().map(|(l, o)| (l.clone(), json!(o))).collect();
         write_if_changed(&file, &Json::Object(new).to_string())?;
         Ok(())
