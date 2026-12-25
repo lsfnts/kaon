@@ -168,8 +168,8 @@ pub fn lang_of(file: &str) -> Option<&'static str> {
         "cpp" | "cc" | "cxx" | "c++" | "C" | "cppm" | "ixx" => "cpp",
         "m" => "objc",
         "mm" => "objcpp",
-        // Assembly is compiled by the C compiler, or else the C++ one.
-        "s" | "S" | "sx" => "asm",
+        // Assembly and LLVM's IR are compiled by the C compiler, or else the C++ one.
+        "s" | "S" | "sx" | "ll" => "asm",
         _ => return None,
     })
 }
@@ -330,6 +330,30 @@ impl Compiler {
         let o = run(&cmd, "", &[("LC_ALL".into(), "C".into())], input)?;
         self.cache.put(&key, &o);
         Ok(o)
+    }
+
+    /// What a macro stands for after `prefix`, with the macros in it replaced too. `None` if it isn't defined.
+    pub fn macro_value(&self, name: &str, prefix: &str, args: &[String]) -> Result<Option<String>, String> {
+        let x = match self.lang {
+            "c" => "c",
+            "cpp" => "c++",
+            "objc" => "objective-c",
+            _ => "objective-c++",
+        };
+        let mut all: Vec<String> = ["-x", x, "-E", "-P", "-"].iter().map(|s| s.to_string()).collect();
+        all.extend(args.iter().cloned());
+        let code = format!("{prefix}\n#ifdef {name}\n\"kaon value\"\n{name}\n#endif\n");
+        let o = self.cached(&all, Some(&code))?;
+        if o.code != 0 {
+            return Err(format!("this doesn't compile: {prefix}\n{}", o.err));
+        }
+        let Some((_, value)) = o.out.split_once("\"kaon value\"") else { return Ok(None) };
+        let mut value: String = value.split_whitespace().collect::<Vec<_>>().join(" ");
+        // Strings next to each other are one string.
+        while let Some(at) = value.find("\" \"") {
+            value.replace_range(at..at + 3, "");
+        }
+        Ok(Some(value))
     }
 
     /// Runs several checks at the same time. Returns whether each succeeded.

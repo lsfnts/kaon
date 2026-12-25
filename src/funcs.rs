@@ -98,6 +98,9 @@ impl Interp {
             }
             "get_variable" => {
                 arity(name, &args, 1, 2)?;
+                if let Value::Disabler = args[0] {
+                    return Ok(Value::Disabler);
+                }
                 let n = str_of(&args[0], "get_variable(): the name")?;
                 match (self.lookup(&n), args.get(1)) {
                     (Err(_), Some(d)) => d.clone(),
@@ -146,7 +149,7 @@ impl Interp {
                 }
                 Value::Include(Rc::new(IncludeDirs { curdir: self.subdir.clone(), dirs, system }))
             }
-            "join_paths" => strs(name)?.iter().fold(String::new(), |a, b| join(&a, b)).into(),
+            "join_paths" => strs(name)?.iter().fold(String::new(), |a, b| join_text(&a, b)).into(),
             "range" => {
                 let n = |i: usize| match args.get(i) {
                     Some(Value::Int(n)) => Some(*n),
@@ -202,7 +205,8 @@ impl Interp {
                 let dirs = kw.strs("dirs")?;
                 let versions = kw.strs("version")?;
                 let disabler = kw.bool("disabler", false)?;
-                kw.ignore(&["native", "default_options", "version_argument"]);
+                let version_arg = kw.str("version_argument")?.unwrap_or_else(|| "--version".into());
+                kw.ignore(&["native", "default_options"]);
                 let names = flat.clone();
                 let mut found = None;
                 let mut shown = Vec::new();
@@ -227,7 +231,7 @@ impl Interp {
                         continue;
                     }
                     if !versions.is_empty() {
-                        let have = self.program_version(&p)?;
+                        let have = self.program_version(&p, &version_arg)?;
                         if !versions.iter().all(|c| version_ok(&have, c)) {
                             continue;
                         }
@@ -255,7 +259,13 @@ impl Interp {
                 d.include_dirs = self.include_list(kw.list("include_directories"))?;
                 d.compile_args = kw.strs("compile_args")?;
                 d.link_args = kw.strs("link_args")?;
-                d.link_with = target_list(kw.list("link_with"), "link_with")?;
+                // A library that a custom target makes is linked like one among the sources.
+                let (custom, libs): (Vec<_>, Vec<_>) = kw
+                    .list("link_with")
+                    .into_iter()
+                    .partition(|v| matches!(v, Value::Custom(_) | Value::CustomIndex(..)));
+                d.sources = custom;
+                d.link_with = target_list(libs, "link_with")?;
                 d.link_whole = target_list(kw.list("link_whole"), "link_whole")?;
                 for v in kw.list("sources") {
                     d.sources.push(match v {
@@ -265,8 +275,18 @@ impl Interp {
                 }
                 d.deps = dep_list(kw.list("dependencies"))?;
                 d.version = kw.str("version")?.unwrap_or_else(|| self.project_version.clone());
-                if let Some(Value::Dict(v)) = kw.take("variables") {
-                    d.variables = v.iter().map(|(k, v)| (k.to_string(), v.display(false))).collect();
+                match kw.take("variables") {
+                    Some(Value::Dict(v)) => {
+                        d.variables = v.iter().map(|(k, v)| (k.to_string(), v.display(false))).collect();
+                    }
+                    Some(v) => {
+                        for v in v.flatten() {
+                            let s = str_of(&v, "declare_dependency(): `variables`")?;
+                            let Some((k, v)) = s.split_once('=') else { bail!("`{s}` is not name=value") };
+                            d.variables.push((k.trim().into(), v.trim().into()));
+                        }
+                    }
+                    None => {}
                 }
                 kw.ignore(&["extra_files"]);
                 Value::Dep(Rc::new(d))
@@ -298,7 +318,10 @@ impl Interp {
                 if names.is_empty() {
                     bail!("{name}() needs a name");
                 }
-                let target = str_of(&names.remove(0), name)?;
+                let mut target = str_of(&names.remove(0), name)?;
+                if !self.subproject.is_empty() {
+                    target = format!("{}@@{target}", self.subproject);
+                }
                 let command = kw.take("command").map(|c| self.target_command(&c)).transpose()?.unwrap_or_default();
                 let mut depends = kw.list("depends");
                 depends.extend(names);
@@ -328,9 +351,7 @@ impl Interp {
             "subdir" => {
                 arity(name, &args, 1, 1)?;
                 let d = slashes(&strs(name)?[0]);
-                if let Some(Value::Dep(_) | Value::Array(_)) = kw.take("if_found")
-                    && args.iter().any(|a| matches!(a, Value::Dep(d) if !d.found))
-                {
+                if kw.list("if_found").iter().any(|a| matches!(a, Value::Dep(d) if !d.found)) {
                     return Ok(Value::Void);
                 }
                 if is_abs(&d) || d.is_empty() {
@@ -542,21 +563,17 @@ impl Interp {
             },
         };
         let license = kw.strs("license")?;
-        kw.ignore(&["license_files", "subproject_dir"]);
-        let defaults = match kw.take("default_options") {
-            Some(Value::Dict(d)) => d.iter().map(|(k, v)| (k.to_string(), option_text(v))).collect(),
-            Some(v) => {
-                let mut out = Vec::new();
-                for v in v.flatten() {
-                    let s = str_of(&v, "project(): `default_options`")?;
-                    let Some((k, v)) = s.split_once('=') else { bail!("`{s}` is not option=value") };
-                    out.push((k.to_string(), v.to_string()));
-                }
-                out
-            }
-            None => vec![],
-        };
+        kw.ignore(&["license_files"]);
+        if let Some(d) = kw.str("subproject_dir")?
+            && self.subproject.is_empty()
+        {
+            self.subproject_dir = d;
+        }
+        let defaults = default_options(kw.take("default_options"))?;
         kw.end()?;
+        self.project_name = name.clone();
+        self.project_version = version.clone();
+        self.project_license = license;
 
         let dir = join(&self.src, &self.project_dir);
         for f in ["meson.options", "meson_options.txt"] {
@@ -568,9 +585,10 @@ impl Interp {
             }
         }
         if self.subproject.is_empty() {
-            self.project_name = name.clone();
-            self.project_version = version.clone();
-            self.project_license = license;
+            // Those for subprojects apply when they are read.
+            for (k, v) in defaults.iter().filter(|(k, _)| k.contains(':')) {
+                self.opts.given.entry(k.clone()).or_insert_with(|| v.clone());
+            }
             self.opts.defaults.extend(defaults);
             let (defaults, given) = (self.opts.defaults.clone(), self.opts.given.clone());
             self.opts.set_all(&defaults, |n| !n.contains(':'))?;
@@ -582,16 +600,24 @@ impl Interp {
             self.opts.set_all(&given, |n| known.contains_key(n))?;
         } else {
             let sub = self.subproject.clone();
-            for (k, v) in defaults {
-                // Built-in options apply to the whole build.
+            let given = self.opts.given.clone();
+            let given = given.iter().filter_map(|(k, v)| Some((k.strip_prefix(&format!("{sub}:"))?.to_string(), v.clone())));
+            for (k, v) in defaults.into_iter().chain(given) {
+                // A built-in option gets its own value for the subproject. A build type is only one for all of it.
                 let own = format!("{sub}:{k}");
+                if !self.opts.all.contains_key(&own) && k != "buildtype" {
+                    match self.opts.all.get(&k).filter(|o| !o.project) {
+                        Some(o) => {
+                            let o = o.clone();
+                            self.opts.all.insert(own.clone(), o);
+                        }
+                        None => bail!("the subproject `{sub}` has no option `{k}`"),
+                    }
+                }
                 if self.opts.all.contains_key(&own) {
                     self.opts.set(&own, &v)?;
                 }
             }
-            let given = self.opts.given.clone();
-            let known = self.opts.all.clone();
-            self.opts.set_all(&given, |n| n.starts_with(&format!("{sub}:")) && known.contains_key(n))?;
         }
         self.log(format!("Project: {} {version}", crate::paint(&name, 1)));
         for l in names {
@@ -655,6 +681,7 @@ impl Interp {
                     value: OptValue::Str(String::new()),
                     description: get.get("description").map(|d| d.display(false)).unwrap_or_default(),
                     project: true,
+                    yields: matches!(get.get("yield"), Some(Value::Bool(true))),
                 };
                 opt.value = opt.parse(&name, &get.get("value").map_or(default, option_text))?;
                 let own = if self.subproject.is_empty() { name } else { format!("{}:{name}", self.subproject) };
@@ -668,32 +695,48 @@ impl Interp {
 
     fn subproject(&mut self, args: &[String], kw: &mut Kw) -> R<Value> {
         let (required, look) = kw.required(true)?;
-        kw.ignore(&["version", "default_options"]);
+        kw.ignore(&["version"]);
+        let defaults = default_options(kw.take("default_options"))?;
         let Some(name) = args.first() else { bail!("subproject() needs a name") };
-        if let Some(s) = self.subprojects.get(name) {
-            return Ok(s.clone().map_or(Value::Disabler, Value::Subproject));
-        }
-        let dir = format!("subprojects/{name}");
-        if !look || !is_file(&format!("{}/{dir}/meson.build", self.src)) {
-            if required {
-                bail!("the subproject `{name}` isn't in {dir}. Kaon doesn't download subprojects");
+        let found = if look { self.enter_subproject(name, &defaults)? } else { None };
+        match found {
+            Some(s) => Ok(Value::Subproject(s)),
+            None if required => {
+                bail!("the subproject `{name}` isn't in {}. Kaon doesn't download subprojects", self.subproject_dir)
             }
-            return Ok(Value::Subproject(Rc::new(Subproject { vars: Default::default() })));
+            None => Ok(Value::Subproject(Rc::new(Subproject { found: false, vars: Default::default() }))),
+        }
+    }
+
+    /// Reads a subproject, or takes it from an earlier call. `None` if its folder isn't there.
+    fn enter_subproject(&mut self, name: &str, defaults: &[(String, String)]) -> R<Option<Rc<Subproject>>> {
+        if let Some(s) = self.subprojects.get(name) {
+            return Ok(s.clone());
+        }
+        let dir = format!("{}/{name}", self.subproject_dir);
+        if !is_file(&format!("{}/{dir}/meson.build", self.src)) {
+            return Ok(None);
         }
         self.log(format!("\nSubproject {}", crate::paint(name, 1)));
+        // What the command line says about it counts more.
+        for (k, v) in defaults {
+            self.opts.given.entry(format!("{name}:{k}")).or_insert_with(|| v.clone());
+        }
+        let project = (self.project_name.clone(), self.project_version.clone(), self.project_license.clone());
         let vars = std::mem::take(&mut self.vars);
         let subdir = std::mem::replace(&mut self.subdir, dir.clone());
         let project_dir = std::mem::replace(&mut self.project_dir, dir.clone());
-        let old_name = std::mem::replace(&mut self.subproject, name.clone());
+        let old_name = std::mem::replace(&mut self.subproject, name.to_string());
         mkdir(&join(&self.build, &dir))?;
         self.run_file()?;
-        let sub = Rc::new(Subproject { vars: std::mem::replace(&mut self.vars, vars) });
+        let sub = Rc::new(Subproject { found: true, vars: std::mem::replace(&mut self.vars, vars) });
         self.subdir = subdir;
         self.project_dir = project_dir;
         self.subproject = old_name;
+        (self.project_name, self.project_version, self.project_license) = project;
         self.log(format!("Subproject {name} finished\n"));
-        self.subprojects.insert(name.clone(), Some(sub.clone()));
-        Ok(Value::Subproject(sub))
+        self.subprojects.insert(name.to_string(), Some(sub.clone()));
+        Ok(Some(sub))
     }
 
     fn configure_file(&mut self, kw: &mut Kw) -> R<Value> {
@@ -778,7 +821,8 @@ impl Interp {
         let static_only = kw.bool("static", false)?;
         let disabler = kw.bool("disabler", false)?;
         let not_found = kw.str("not_found_message")?;
-        kw.ignore(&["native", "fallback", "allow_fallback", "default_options", "method", "modules", "language", "include_type"]);
+        let fallback = kw.strs("fallback")?;
+        kw.ignore(&["native", "allow_fallback", "default_options", "method", "modules", "language", "include_type"]);
         for name in names.iter().filter(|_| look) {
             if let Some(v) = self.dep_overrides.get(name) {
                 return Ok(v.clone());
@@ -801,6 +845,18 @@ impl Interp {
             return Ok(Value::Dep(d));
         }
         let shown = names.join(", ");
+        if let Some(sub) = fallback.first().filter(|_| look)
+            && let Some(s) = self.enter_subproject(sub, &[])?
+        {
+            // The subproject says which of its dependencies this is, by a variable or with override_dependency().
+            let dep = fallback.get(1).and_then(|v| s.vars.get(v));
+            let dep = dep.or_else(|| names.iter().find_map(|n| self.dep_overrides.get(n)));
+            if let Some(Value::Dep(d)) = dep.filter(|d| matches!(d, Value::Dep(d) if d.found)) {
+                if versions.iter().all(|c| version_ok(&d.version, c)) {
+                    return Ok(Value::Dep(d.clone()));
+                }
+            }
+        }
         if required {
             bail!("the dependency `{shown}` wasn't found. {}", not_found.unwrap_or_default());
         }
@@ -1161,6 +1217,19 @@ impl Interp {
         Ok(())
     }
 
+    /// Include folders for a check, which runs in another folder than the build.
+    fn check_includes(&self, v: Vec<Value>) -> R<Vec<String>> {
+        let mut out = Vec::new();
+        for i in self.include_list(v)? {
+            for d in &i.dirs {
+                let rel = join(&i.curdir, d);
+                out.push(format!("-I{}", normalize(&join(&self.build, &rel))));
+                out.push(format!("-I{}", normalize(&join(&self.src, &rel))));
+            }
+        }
+        Ok(out)
+    }
+
     pub fn compiler_method(&mut self, c: &Rc<Compiler>, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
         let what = kw.what.clone();
         let flat: Vec<Value> = args.iter().flat_map(Value::flatten).collect();
@@ -1181,13 +1250,17 @@ impl Interp {
             "version" => c.version.as_str().into(),
             "cmd_array" => c.cmd.clone().into(),
             "get_argument_syntax" => "gcc".into(),
-            "get_define" => {
-                kw.ignore(&["prefix", "args", "dependencies", "include_directories"]);
-                c.defines.get(&strs()?[0]).cloned().unwrap_or_default().into()
-            }
-            "has_define" => {
-                kw.ignore(&["prefix", "args", "dependencies", "include_directories"]);
-                Value::Bool(c.defines.contains_key(&strs()?[0]))
+            "get_define" | "has_define" => {
+                let prefix = kw.strs("prefix")?.join("\n");
+                let mut extra = base(self, false);
+                extra.extend(kw.strs("args")?);
+                for d in dep_list(kw.list("dependencies"))? {
+                    extra.extend(d.compile_args.iter().cloned());
+                }
+                extra.extend(self.check_includes(kw.list("include_directories"))?);
+                let Some(key) = strs()?.first().cloned() else { bail!("{what} needs a name") };
+                let value = c.macro_value(&key, &prefix, &extra)?;
+                if name == "has_define" { Value::Bool(value.is_some()) } else { value.unwrap_or_default().into() }
             }
             "symbols_have_underscore_prefix" => Value::Bool(self.machine.darwin()),
             "get_supported_arguments"
@@ -1245,13 +1318,11 @@ impl Interp {
                 if werror {
                     extra.push("-Werror".into());
                 }
-                for i in self.include_list(kw.list("include_directories"))? {
-                    for d in &i.dirs {
-                        extra.push(format!("-I{}", join(&self.src, &join(&i.curdir, d))));
-                    }
-                }
+                extra.extend(self.check_includes(kw.list("include_directories"))?);
                 let mut link = Vec::new();
                 for d in dep_list(kw.list("dependencies"))? {
+                    let dirs = d.include_dirs.iter().cloned().map(Value::Include).collect();
+                    extra.extend(self.check_includes(dirs)?);
                     extra.extend(d.compile_args.iter().cloned());
                     link.extend(d.link_args.iter().cloned());
                 }
@@ -1281,14 +1352,27 @@ impl Interp {
                     "check_header" => (format!("{prefix}\n#include <{}>\n", a(0)?), Mode::Compile),
                     "has_header_symbol" => {
                         let (h, s) = (a(0)?, a(1)?);
-                        let code = format!(
-                            "{prefix}\n#include <{h}>\nint main(void) {{\n#ifndef {s}\n  (void) {s};\n#endif\n  return 0;\n}}\n"
-                        );
-                        (code, Mode::Compile)
+                        let test = |s: &str| {
+                            format!("{prefix}\n#include <{h}>\nint main(void) {{\n#ifndef {s}\n  {s};\n#endif\n  return 0;\n}}\n")
+                        };
+                        // C++ has names that aren't expressions, such as those of templates.
+                        let using = format!("{prefix}\n#include <{h}>\nusing {s};\nint main(void) {{ return 0; }}\n");
+                        if c.lang.ends_with("pp") && c.check(&using, Mode::Compile, &extra, &tmp)? {
+                            (using, Mode::Compile)
+                        } else {
+                            (test(&s), Mode::Compile)
+                        }
                     }
                     "has_function" => {
                         let f = a(0)?;
                         let extern_c = if c.lang.ends_with("pp") { "extern \"C\"\n" } else { "" };
+                        let builtin = format!(
+                            "#if !defined __has_builtin || !__has_builtin({f})\n#error \"no builtin\"\n#endif\n"
+                        );
+                        if f.starts_with("__builtin_") && c.check(&builtin, Mode::Compile, &extra, &tmp)? {
+                            self.log(format!("Checking {name} \"{f}\": {}", yes(true)));
+                            return Ok(Value::Bool(true));
+                        }
                         // Declared as something else, so that a missing prefix doesn't matter.
                         let code = if prefix.contains("#include") {
                             format!("{prefix}\nint main(void) {{\n  void *a = (void*) &{f};\n  long long b = (long long) a;\n  return (int) b;\n}}\n")
@@ -1562,6 +1646,23 @@ fn option_text(v: &Value) -> String {
     }
 }
 
+/// `default_options`, as a dictionary or as strings with `option=value`.
+fn default_options(v: Option<Value>) -> R<Vec<(String, String)>> {
+    match v {
+        Some(Value::Dict(d)) => Ok(d.iter().map(|(k, v)| (k.to_string(), option_text(v))).collect()),
+        Some(v) => v
+            .flatten()
+            .iter()
+            .map(|v| {
+                let s = str_of(v, "`default_options`")?;
+                let Some((k, v)) = s.split_once('=') else { bail!("`{s}` is not option=value") };
+                Ok((k.to_string(), v.to_string()))
+            })
+            .collect(),
+        None => Ok(vec![]),
+    }
+}
+
 fn target_list(v: Vec<Value>, what: &str) -> R<Vec<Rc<Target>>> {
     v.into_iter()
         .map(|v| match v {
@@ -1573,6 +1674,7 @@ fn target_list(v: Vec<Value>, what: &str) -> R<Vec<Rc<Target>>> {
 
 fn dep_list(v: Vec<Value>) -> R<Vec<Rc<Dep>>> {
     v.into_iter()
+        .filter(|v| !matches!(v, Value::Str(s) if s.is_empty()))
         .map(|v| match v {
             Value::Dep(d) => Ok(d),
             v => bail!("`dependencies` can't have {}", v.type_name()),

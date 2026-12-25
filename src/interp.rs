@@ -148,6 +148,8 @@ pub struct Interp {
     /// Files that configure again when they change.
     pub regen: Vec<String>,
     pub summary: Vec<(String, Vec<(String, String)>)>,
+    /// Where subprojects are, relative to the source root.
+    pub subproject_dir: String,
     pub subprojects: HashMap<String, Option<Rc<Subproject>>>,
     pub dep_overrides: HashMap<String, Value>,
     pub dep_cache: HashMap<String, Rc<Dep>>,
@@ -434,9 +436,16 @@ impl Interp {
 
     pub fn get_option(&self, name: &str) -> R<Value> {
         let own = if self.subproject.is_empty() { name.to_string() } else { format!("{}:{name}", self.subproject) };
-        let Some(o) = self.opts.all.get(&own).or_else(|| self.opts.all.get(name).filter(|o| !o.project)) else {
+        let main = self.opts.all.get(name);
+        let Some(mut o) = self.opts.all.get(&own).or_else(|| main.filter(|o| !o.project)) else {
             bail!("unknown option `{name}`");
         };
+        // An option of a subproject may take the value of the main project's.
+        if let Some(m) = main.filter(|m| {
+            o.yields && m.project && std::mem::discriminant(&m.kind) == std::mem::discriminant(&o.kind)
+        }) {
+            o = m;
+        }
         Ok(match (&o.value, &o.kind) {
             (OptValue::Feature(s), OptKind::Feature) if s == "auto" && name != "auto_features" => {
                 feature(name, &self.opts.text("auto_features"))
@@ -466,7 +475,7 @@ impl Interp {
                 "is_even" => Value::Bool(i % 2 == 0),
                 "is_odd" => Value::Bool(i % 2 != 0),
                 "to_string" => {
-                    let fill = kw.int("fill", 0)? as usize;
+                    let fill = kw.int("fill", 0)?.clamp(0, 1000) as usize;
                     format!("{i:0fill$}").into()
                 }
                 _ => bail!("a number has no method `{name}`"),
@@ -502,14 +511,23 @@ impl Interp {
                         _ => None,
                     };
                     let len = a.len() as i64;
-                    let clamp = |n: i64| if n < 0 { (n + len).max(0) } else { n.min(len) } as usize;
                     let step = kw.int("step", 1)?;
-                    if step < 1 {
-                        bail!("slice(): `step` must be positive");
+                    if step == 0 {
+                        bail!("slice(): `step` can't be 0");
                     }
-                    let (from, to) = (clamp(get(0).unwrap_or(0)), clamp(get(1).unwrap_or(len)));
-                    let items = a.get(from..to.max(from)).unwrap_or(&[]).iter().step_by(step as usize);
-                    Value::Array(Rc::new(items.cloned().collect()))
+                    // As in Python: backwards goes from the last item to before the first one.
+                    let (low, high) = if step > 0 { (0, len) } else { (-1, len - 1) };
+                    let at = |n: i64| (if n < 0 { n + len } else { n }).clamp(low, high);
+                    let (mut i, to) = match step > 0 {
+                        true => (get(0).map_or(low, at), get(1).map_or(high, at)),
+                        false => (get(0).map_or(high, at), get(1).map_or(low, at)),
+                    };
+                    let mut items = Vec::new();
+                    while if step > 0 { i < to } else { i > to } {
+                        items.push(a[i as usize].clone());
+                        i += step;
+                    }
+                    Value::Array(Rc::new(items))
                 }
                 _ => bail!("an array has no method `{name}`"),
             },
@@ -592,7 +610,7 @@ impl Interp {
                 "found" => Value::Bool(!p.cmd.is_empty()),
                 "full_path" | "path" => p.cmd.last().cloned().unwrap_or_default().into(),
                 "cmd_array" => p.cmd.clone().into(),
-                "version" => self.program_version(p)?.into(),
+                "version" => self.program_version(p, "--version")?.into(),
                 // Python installations have a few more.
                 "language_version" => {
                     let code = "import sys; print('%d.%d' % sys.version_info[:2])";
@@ -626,16 +644,15 @@ impl Interp {
                 "found" => Value::Bool(d.found),
                 "name" => d.name.as_str().into(),
                 "version" => if d.version.is_empty() { "unknown" } else { d.version.as_str() }.into(),
-                "type_name" => if d.internal { "internal" } else { "library" }.into(),
+                "type_name" => match (d.found, d.internal) {
+                    (false, _) => "not-found",
+                    (_, true) => "internal",
+                    _ => "library",
+                }
+                .into(),
                 "get_variable" => {
-                    let key = match args.first() {
-                        Some(v) => str_of(v, &what)?,
-                        None => match (kw.str("internal")?, kw.str("pkgconfig")?) {
-                            (Some(i), _) if d.internal => i,
-                            (_, Some(p)) => p,
-                            _ => bail!("get_variable() needs a name"),
-                        },
-                    };
+                    let own = kw.str(if d.internal { "internal" } else { "pkgconfig" })?;
+                    let key = own.or(args.first().map(|v| str_of(v, &what)).transpose()?).unwrap_or_default();
                     kw.ignore(&["pkgconfig", "internal", "cmake", "configtool", "system"]);
                     match (d.variables.iter().find(|(k, _)| *k == key), kw.str("default_value")?) {
                         (Some((_, v)), _) => v.as_str().into(),
@@ -647,25 +664,32 @@ impl Interp {
                     let (c, l) = (kw.bool("compile_args", false)?, kw.bool("link_args", false)?);
                     let (w, i) = (kw.bool("link_whole", false)?, kw.bool("includes", false)?);
                     let (lib, s) = (kw.bool("links", false)?, kw.bool("sources", false)?);
-                    Value::Dep(Rc::new(Dep {
-                        name: d.name.clone(),
-                        found: d.found,
-                        version: d.version.clone(),
-                        internal: d.internal,
-                        include_dirs: if i { d.include_dirs.clone() } else { vec![] },
-                        compile_args: if c { d.compile_args.clone() } else { vec![] },
-                        link_args: if l { d.link_args.clone() } else { vec![] },
-                        link_with: if lib { d.link_with.clone() } else { vec![] },
-                        link_whole: if w { d.link_whole.clone() } else { vec![] },
-                        sources: if s { d.sources.clone() } else { vec![] },
-                        deps: vec![],
-                        variables: d.variables.clone(),
-                    }))
+                    fn part(d: &Dep, keep: &[bool; 6]) -> Dep {
+                        let [c, l, lib, w, i, s] = *keep;
+                        // The arguments of libraries outside of the build count as one thing: the include folders and
+                        // libraries among them can't be told apart from the rest.
+                        let (c, l) = if d.internal { (c, l) } else { (c || i, l || lib) };
+                        Dep {
+                            name: d.name.clone(),
+                            found: d.found,
+                            version: d.version.clone(),
+                            internal: d.internal,
+                            include_dirs: if i { d.include_dirs.clone() } else { vec![] },
+                            compile_args: if c { d.compile_args.clone() } else { vec![] },
+                            link_args: if l { d.link_args.clone() } else { vec![] },
+                            link_with: if lib { d.link_with.clone() } else { vec![] },
+                            link_whole: if w { d.link_whole.clone() } else { vec![] },
+                            sources: if s { d.sources.clone() } else { vec![] },
+                            deps: d.deps.iter().map(|d| Rc::new(part(d, keep))).collect(),
+                            variables: d.variables.clone(),
+                        }
+                    }
+                    Value::Dep(Rc::new(part(d, &[c, l, lib, w, i, s])))
                 }
                 _ => bail!("Kaon doesn't support the method `{name}` of a dependency"),
             },
             Value::Subproject(s) => match name {
-                "found" => Value::Bool(true),
+                "found" => Value::Bool(s.found),
                 "get_variable" => {
                     let k = str_arg(0)?;
                     match (s.vars.get(&k), args.get(1)) {
@@ -846,8 +870,8 @@ impl Interp {
         Ok(out)
     }
 
-    pub fn program_version(&mut self, p: &Program) -> R<String> {
-        let cmd: Vec<String> = p.cmd.iter().cloned().chain(["--version".to_string()]).collect();
+    pub fn program_version(&mut self, p: &Program, arg: &str) -> R<String> {
+        let cmd: Vec<String> = p.cmd.iter().cloned().chain([arg.to_string()]).collect();
         let o = run(&cmd, "", &[], None)?;
         let text = if o.out.trim().is_empty() { o.err } else { o.out };
         let version = text
@@ -958,7 +982,7 @@ fn binary(op: BinOp, l: Value, r: Value) -> R<Value> {
         return Ok(Value::Disabler);
     }
     Ok(match (op, &l, &r) {
-        (Div, Value::Str(a), Value::Str(b)) => join(a, b).into(),
+        (Div, Value::Str(a), Value::Str(b)) => join_text(a, b).into(),
         (Sub | Mul | Div | Mod, Value::Int(a), Value::Int(b)) => {
             if *b == 0 && matches!(op, Div | Mod) {
                 bail!("division by zero");
@@ -1000,6 +1024,12 @@ fn binary(op: BinOp, l: Value, r: Value) -> R<Value> {
         }
         _ => bail!("this operator doesn't work with {} and {}", l.type_name(), r.type_name()),
     })
+}
+
+/// `a / b` in the language: an empty `b` ends the path with a slash.
+pub fn join_text(a: &str, b: &str) -> String {
+    let (a, b) = (slashes(a), slashes(b));
+    if b.is_empty() && !a.is_empty() && !a.ends_with('/') { a + "/" } else { join(&a, &b) }
 }
 
 fn string_method(s: &str, name: &str, args: &[Value]) -> R<Value> {
@@ -1063,7 +1093,10 @@ fn string_method(s: &str, name: &str, args: &[Value]) -> R<Value> {
             None => s.split_whitespace().map(Value::from).collect::<Vec<_>>().into(),
             Some(_) => s.split(&arg(0)?).map(Value::from).collect::<Vec<_>>().into(),
         },
-        "splitlines" => s.lines().map(Value::from).collect::<Vec<_>>().into(),
+        "splitlines" => {
+            let text = s.replace("\r\n", "\n").replace('\r', "\n");
+            text.lines().map(Value::from).collect::<Vec<_>>().into()
+        }
         "join" => {
             let items: Vec<Value> = args.iter().flat_map(Value::flatten).collect();
             let items = items.iter().map(|v| str_of(v, "join(): each item")).collect::<R<Vec<_>>>()?;

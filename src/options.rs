@@ -28,6 +28,8 @@ pub struct Opt {
     pub value: OptValue,
     pub description: String,
     pub project: bool,
+    /// In a subproject: takes the value of the main project's option of this name.
+    pub yields: bool,
 }
 
 impl OptValue {
@@ -106,7 +108,7 @@ impl Options {
         let text = |s: &str| OptValue::Str(s.to_string());
         let list = || (OptKind::Array(None), OptValue::Array(vec![]));
         let mut add = |name: &str, (kind, value): (OptKind, OptValue), description: &str| {
-            let opt = Opt { kind, value, description: description.to_string(), project: false };
+            let opt = Opt { kind, value, description: description.to_string(), project: false, yields: false };
             o.all.insert(name.to_string(), opt);
         };
         let flag = |b: bool| (OptKind::Bool, OptValue::Bool(b));
@@ -145,6 +147,23 @@ impl Options {
             add(&format!("{l}_args"), list(), "Extra compiler arguments");
             add(&format!("{l}_link_args"), list(), "Extra linker arguments");
             add(&format!("{l}_std"), (OptKind::Str, text("none")), "Language standard");
+        }
+        // Kaon doesn't install, but projects ask for these folders, for example to put them in a header.
+        for (name, dir) in [
+            ("bindir", "bin"),
+            ("datadir", "share"),
+            ("includedir", "include"),
+            ("infodir", "share/info"),
+            ("libdir", "lib"),
+            ("libexecdir", "libexec"),
+            ("localedir", "share/locale"),
+            ("localstatedir", "var"),
+            ("mandir", "share/man"),
+            ("sbindir", "sbin"),
+            ("sharedstatedir", "com"),
+            ("sysconfdir", "etc"),
+        ] {
+            add(name, (OptKind::Str, text(dir)), "Installation folder");
         }
         add("cpp_eh", (combo(&["none", "default"]), text("default")), "C++ exceptions");
         add("cpp_rtti", flag(true), "C++ run-time type information");

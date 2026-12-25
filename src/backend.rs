@@ -203,10 +203,11 @@ pub fn write(i: &Interp, kaon: &str) -> R<()> {
 
 impl Backend<'_> {
     fn opt(&self, t: &Target, name: &str) -> String {
-        match t.overrides.iter().rev().find(|(k, _)| k == name) {
-            Some((_, v)) => v.clone(),
-            None => self.i.opts.text(name),
+        if let Some((_, v)) = t.overrides.iter().rev().find(|(k, _)| k == name) {
+            return v.clone();
         }
+        let own = format!("{}:{name}", t.subproject);
+        self.i.opts.text(if !t.subproject.is_empty() && self.i.opts.all.contains_key(&own) { &own } else { name })
     }
 
     fn compiler(&self, lang: &str, file: &str) -> R<Rc<Compiler>> {
@@ -432,7 +433,9 @@ impl Backend<'_> {
                 a.add([format!("--embed-dir={}", normalize(&join(&i.to_src, &join(&inc.curdir, d))))]);
             }
         }
-        a.add(t.args.get(c.lang).unwrap_or(&empty));
+        // A backslash in a define is meant for the program, not for the C string that it's in.
+        let own = t.args.get(c.lang).unwrap_or(&empty);
+        a.add(own.iter().map(|a| if a.starts_with("-D") { a.replace('\\', "\\\\") } else { a.clone() }));
         if t.implicit_include {
             let dir = |p: String| if p.is_empty() { "-I.".to_string() } else { format!("-I{p}") };
             a.add([dir(normalize(&join(&i.to_src, &t.subdir)))]);
@@ -569,22 +572,8 @@ impl Backend<'_> {
 
     fn link(&mut self, t: &Rc<Target>, out: &str, objects: &[String], libs: &[String], langs: &[&str]) -> R<()> {
         let i = self.i;
-        // Libraries to link with, each followed by those that it needs.
-        fn collect(t: &Rc<Target>, out: &mut Vec<Rc<Target>>) {
-            for l in &t.link_with {
-                if !out.iter().any(|o| Rc::ptr_eq(o, l)) {
-                    out.push(l.clone());
-                    if l.kind == Kind::Static {
-                        collect(l, out);
-                    }
-                }
-            }
-            for l in &t.link_whole {
-                collect(l, out);
-            }
-        }
         let mut targets = Vec::new();
-        collect(t, &mut targets);
+        collect_libraries(t, &mut targets);
         // C++ anywhere needs its compiler for linking.
         fn has_cpp(i: &Interp, t: &Target) -> bool {
             let cpp = |f: &str| matches!(lang_of(f), Some("cpp" | "objcpp"));
@@ -821,7 +810,11 @@ impl Backend<'_> {
                     cmd.push(s);
                 }
                 Value::Program(p) => {
+                    let first = cmd.len();
                     cmd.extend(p.cmd.iter().cloned());
+                    if basename(&cmd[first]).eq_ignore_ascii_case("cmd.exe") {
+                        cmd[first] = program_path(&cmd[first]);
+                    }
                     deps.extend(self.outputs_of(v)?);
                 }
                 v => {
@@ -930,6 +923,26 @@ impl Backend<'_> {
                     }
                 }
             }
+            let mut env = t.env.clone();
+            if WINDOWS && let Value::Target(exe) = &t.cmd[0] {
+                // Windows finds libraries by PATH.
+                fn shared(t: &Target, build: &str, out: &mut Vec<String>) {
+                    for l in t.link_with.iter().chain(&t.link_whole) {
+                        let dir = join(build, &l.subdir).replace('/', "\\");
+                        if matches!(l.kind, Kind::Shared | Kind::Module) && !out.contains(&dir) {
+                            out.push(dir);
+                        }
+                        shared(l, build, out);
+                    }
+                }
+                let mut dirs = Vec::new();
+                shared(exe, &i.build, &mut dirs);
+                if !dirs.is_empty() {
+                    let own = env.iter().position(|(k, _)| k.eq_ignore_ascii_case("PATH")).map(|n| env.remove(n).1);
+                    dirs.push(own.or(std::env::var("PATH").ok()).unwrap_or_default());
+                    env.push(("PATH".into(), dirs.join(";")));
+                }
+            }
             if let Some(w) = i.binaries.get("exe_wrapper")
                 && matches!(t.cmd[0], Value::Target(_))
             {
@@ -941,7 +954,7 @@ impl Backend<'_> {
             tests.push(json!({
                 "name": t.name, "suites": t.suites, "cmd": cmd, "timeout": t.timeout, "should_fail": t.should_fail,
                 "parallel": t.parallel, "priority": t.priority,
-                "env": t.env.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(),
+                "env": env.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(),
                 "workdir": if t.workdir.is_empty() { i.build.clone() } else { t.workdir.clone() },
             }));
         }
@@ -1011,6 +1024,21 @@ impl Backend<'_> {
             self.archives.iter().map(|(l, o)| (l.clone(), json!(o))).collect();
         write_if_changed(&file, &Json::Object(new).to_string())?;
         Ok(())
+    }
+}
+
+/// Libraries of this build to link a target with, each followed by those that it needs.
+fn collect_libraries(t: &Rc<Target>, out: &mut Vec<Rc<Target>>) {
+    for l in &t.link_with {
+        if !out.iter().any(|o| Rc::ptr_eq(o, l)) {
+            out.push(l.clone());
+            if l.kind == Kind::Static {
+                collect_libraries(l, out);
+            }
+        }
+    }
+    for l in &t.link_whole {
+        collect_libraries(l, out);
     }
 }
 

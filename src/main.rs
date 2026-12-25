@@ -301,6 +301,7 @@ fn generate(state: &State, build: &str, clear: bool, by_hand: bool) -> Result<()
         post: vec![],
         regen: vec![],
         summary: vec![],
+        subproject_dir: "subprojects".into(),
         subprojects: HashMap::new(),
         dep_overrides: HashMap::new(),
         dep_cache: HashMap::new(),

@@ -57,7 +57,7 @@ pub fn exec(args: &[String]) -> Result<u8, String> {
         i += 1;
     }
     let Some(program) = c_args.first() else { return Err("exec needs a command".into()) };
-    let mut c = Command::new(which(program).unwrap_or_else(|| program.clone()));
+    let mut c = Command::new(program_path(program));
     c.args(&c_args[1..]).envs(env.iter().filter_map(|e| e.split_once('=')));
     if let Some(f) = &feed {
         c.stdin(std::fs::File::open(f).map_err(|e| format!("can't read {f}: {e}"))?);
@@ -108,7 +108,7 @@ fn pairs(j: &Json) -> Vec<(String, String)> {
 
 fn run_test(t: &TestCase, env: &[(String, String)], factor: f64) -> (Outcome, i32, String, Duration) {
     let start = Instant::now();
-    let mut c = Command::new(&t.cmd[0]);
+    let mut c = Command::new(program_path(&t.cmd[0]));
     c.args(&t.cmd[1..]).current_dir(&t.workdir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     c.envs(env.iter().chain(&t.env).map(|(k, v)| (k, v)));
     let mut child = match c.spawn() {

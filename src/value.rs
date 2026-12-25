@@ -84,6 +84,7 @@ pub struct Program {
 }
 
 pub struct Subproject {
+    pub found: bool,
     pub vars: std::collections::HashMap<String, Value>,
 }
 

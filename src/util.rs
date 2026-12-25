@@ -168,11 +168,16 @@ pub struct Output {
     pub err: String,
 }
 
+/// The path to start a program with. On Windows it has backslashes: `cmd` takes `C:/Windows/...` for options.
+pub fn program_path(name: &str) -> String {
+    let p = which(name).unwrap_or_else(|| name.to_string());
+    if WINDOWS { p.replace('/', "\\") } else { p }
+}
+
 /// Runs a command and collects what it prints, with `\n` line ends.
 pub fn run(cmd: &[String], cwd: &str, env: &[(String, String)], input: Option<&str>) -> Result<Output, String> {
     use std::io::Write;
-    let program = which(&cmd[0]).unwrap_or_else(|| cmd[0].clone());
-    let mut c = Command::new(&program);
+    let mut c = Command::new(program_path(&cmd[0]));
     c.args(&cmd[1..]).stdout(Stdio::piped()).stderr(Stdio::piped());
     c.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() });
     c.envs(env.iter().map(|(k, v)| (k, v)));
