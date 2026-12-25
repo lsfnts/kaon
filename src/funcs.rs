@@ -1,0 +1,1681 @@
+//! The functions of the language, the methods of compilers, and the modules `fs`, `python` and `windows`.
+
+use crate::interp::*;
+use crate::options::*;
+use crate::toolchain::*;
+use crate::util::*;
+use crate::value::*;
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+fn lang(name: &str) -> R<&'static str> {
+    match LANGS.iter().find(|l| **l == name) {
+        Some(l) => Ok(l),
+        None => bail!("Kaon doesn't support the language `{name}`, only {}", LANGS.join(", ")),
+    }
+}
+
+fn paths_inside(p: &str) -> bool {
+    p.contains('/') || p.contains('\\')
+}
+
+impl Interp {
+    pub fn call(&mut self, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
+        let flat: Vec<Value> = args.iter().flat_map(Value::flatten).collect();
+        let strs = |what: &str| flat.iter().map(|v| str_of(v, what)).collect::<R<Vec<String>>>();
+        let text = |vals: &[Value]| vals.iter().map(|v| v.display(false)).collect::<Vec<_>>().join(" ");
+        let v = match name {
+            "project" => return self.project(flat, kw),
+            "add_languages" => {
+                let native = kw.take("native");
+                let (required, look) = kw.required(true)?;
+                // Kaon has no compilers for the build machine.
+                let only_native = matches!(native, Some(Value::Bool(true)));
+                let mut ok = look;
+                if look && !only_native {
+                    for l in strs("add_languages()")? {
+                        match self.add_language(&l) {
+                            Ok(()) => {}
+                            Err(e) if required => return Err(e),
+                            Err(_) => ok = false,
+                        }
+                    }
+                }
+                Value::Bool(ok)
+            }
+            "add_project_arguments"
+            | "add_project_link_arguments"
+            | "add_global_arguments"
+            | "add_global_link_arguments" => {
+                let list = strs(name)?;
+                if matches!(kw.take("native"), Some(Value::Bool(true))) {
+                    return Ok(Value::Void);
+                }
+                for l in kw.strs("language")? {
+                    let l = lang(&l)?;
+                    let project = (self.subproject.clone(), l);
+                    let to = match name {
+                        "add_project_arguments" => self.project_args.entry(project).or_default(),
+                        "add_project_link_arguments" => self.project_link_args.entry(project).or_default(),
+                        "add_global_arguments" => self.global_args.entry(l).or_default(),
+                        _ => self.global_link_args.entry(l).or_default(),
+                    };
+                    to.extend(list.iter().cloned());
+                }
+                Value::Void
+            }
+            "add_project_dependencies" => bail!("Kaon doesn't support add_project_dependencies()"),
+            "assert" => {
+                arity(name, &args, 1, 2)?;
+                match args[0] {
+                    Value::Bool(true) => Value::Void,
+                    Value::Bool(false) => bail!("assert failed: {}", text(&args[1..])),
+                    _ => bail!("assert() needs a boolean"),
+                }
+            }
+            "error" => bail!("{}", text(&args)),
+            "warning" => {
+                self.warn(text(&args));
+                Value::Void
+            }
+            "message" => {
+                self.log(format!("Message: {}", text(&args)));
+                Value::Void
+            }
+            "debug" => {
+                if self.verbose {
+                    self.log(text(&args));
+                }
+                Value::Void
+            }
+            "disabler" => Value::Disabler,
+            "is_disabler" => Value::Bool(matches!(args.first(), Some(Value::Disabler))),
+            "is_variable" => {
+                let n = strs(name)?;
+                arity(name, &args, 1, 1)?;
+                Value::Bool(self.lookup(&n[0]).is_ok())
+            }
+            "get_variable" => {
+                arity(name, &args, 1, 2)?;
+                let n = str_of(&args[0], "get_variable(): the name")?;
+                match (self.lookup(&n), args.get(1)) {
+                    (Err(_), Some(d)) => d.clone(),
+                    (r, _) => r?,
+                }
+            }
+            "set_variable" => {
+                arity(name, &args, 2, 2)?;
+                self.vars.insert(str_of(&args[0], "set_variable(): the name")?, args[1].clone());
+                Value::Void
+            }
+            "unset_variable" => {
+                for n in strs(name)? {
+                    if self.vars.remove(&n).is_none() {
+                        bail!("unknown variable `{n}`");
+                    }
+                }
+                Value::Void
+            }
+            "get_option" => {
+                arity(name, &args, 1, 1)?;
+                self.get_option(&strs(name)?[0])?
+            }
+            "import" => {
+                let (_, _) = kw.required(true)?;
+                match strs(name)?.first().map(String::as_str) {
+                    Some("fs") => Value::Module("fs"),
+                    Some("python") => Value::Module("python"),
+                    Some("windows") => Value::Module("windows"),
+                    Some(m) => bail!("Kaon doesn't have the module `{m}`, only fs, python and windows"),
+                    None => bail!("import() needs a name"),
+                }
+            }
+            "files" => {
+                let list = flat.iter().map(|v| self.source_file(v)).collect::<R<Vec<_>>>()?;
+                Value::Array(Rc::new(list.into_iter().map(|f| Value::File(Rc::new(f))).collect()))
+            }
+            "include_directories" => {
+                let system = kw.bool("is_system", false)?;
+                let dirs = strs(name)?.iter().map(|d| slashes(d)).collect::<Vec<_>>();
+                for d in &dirs {
+                    let rel = join(&self.subdir, d);
+                    if !is_dir(&join(&self.src, &rel)) && !is_dir(&join(&self.build, &rel)) {
+                        bail!("include_directories(): there is no folder `{d}`");
+                    }
+                }
+                Value::Include(Rc::new(IncludeDirs { curdir: self.subdir.clone(), dirs, system }))
+            }
+            "join_paths" => strs(name)?.iter().fold(String::new(), |a, b| join(&a, b)).into(),
+            "range" => {
+                let n = |i: usize| match args.get(i) {
+                    Some(Value::Int(n)) => Some(*n),
+                    _ => None,
+                };
+                let (from, to, step) = match (n(0), n(1)) {
+                    (Some(a), Some(b)) => (a, b, n(2).unwrap_or(1)),
+                    (Some(a), None) => (0, a, 1),
+                    _ => bail!("range() needs numbers"),
+                };
+                if step < 1 {
+                    bail!("range() needs a positive step");
+                }
+                Value::Array(Rc::new((from..to).step_by(step as usize).map(Value::Int).collect()))
+            }
+            "environment" => {
+                let mut e = EnvVars::default();
+                if let Some(v) = args.first() {
+                    e = self.env_of(v)?;
+                }
+                Value::Env(Rc::new(RefCell::new(e)))
+            }
+            "configuration_data" => {
+                let mut c = ConfData::default();
+                if let Some(Value::Dict(d)) = args.first() {
+                    for (k, v) in d.iter() {
+                        c.values.insert(k.to_string(), (v.clone(), String::new()));
+                    }
+                }
+                Value::Conf(Rc::new(RefCell::new(c)))
+            }
+            "configure_file" => self.configure_file(&mut kw)?,
+            "run_command" => {
+                let check = kw.bool("check", false)?;
+                kw.ignore(&["capture"]);
+                let mut env = match kw.take("env") {
+                    Some(v) => self.env_of(&v)?.resolve(),
+                    None => vec![],
+                };
+                env.extend(self.script_env());
+                let cmd = self.command_line(&args)?;
+                let cwd = join(&self.src, &self.subdir);
+                let o = run(&cmd, &cwd, &env, None)?;
+                if check && o.code != 0 {
+                    let shown = cmd.join(" ");
+                    let shown: String = shown.chars().take(200).collect();
+                    bail!("run_command() failed with exit code {}: {shown}\n{}{}", o.code, o.out, o.err);
+                }
+                Value::RunResult(Rc::new(o))
+            }
+            "find_program" => {
+                let (required, look) = kw.required(true)?;
+                let dirs = kw.strs("dirs")?;
+                let versions = kw.strs("version")?;
+                let disabler = kw.bool("disabler", false)?;
+                kw.ignore(&["native", "default_options", "version_argument"]);
+                let names = flat.clone();
+                let mut found = None;
+                let mut shown = Vec::new();
+                for n in names.iter().filter(|_| look) {
+                    let p = match n {
+                        Value::Str(s) => {
+                            shown.push(s.to_string());
+                            if let Some(v) = self.program_overrides.get(&**s) {
+                                kw.end()?;
+                                return Ok(v.clone());
+                            }
+                            self.find_program(s, &dirs)?
+                        }
+                        Value::File(f) => {
+                            let path = self.full_path(f);
+                            shown.push(path.clone());
+                            self.find_program(&path, &[])?
+                        }
+                        v => bail!("find_program() can't look for {}", v.type_name()),
+                    };
+                    if p.cmd.is_empty() {
+                        continue;
+                    }
+                    if !versions.is_empty() {
+                        let have = self.program_version(&p)?;
+                        if !versions.iter().all(|c| version_ok(&have, c)) {
+                            continue;
+                        }
+                    }
+                    found = Some(p);
+                    break;
+                }
+                let shown = shown.join(" ");
+                match found {
+                    Some(p) => {
+                        self.log(format!("Program {shown} found: {} ({})", crate::paint("YES", 32), p.cmd.join(" ")));
+                        Value::Program(p)
+                    }
+                    None if required => bail!("the program `{shown}` wasn't found"),
+                    None if disabler => Value::Disabler,
+                    None => {
+                        self.log(format!("Program {shown} found: {}", crate::paint("NO", 31)));
+                        Value::Program(Rc::new(Program { name: shown, cmd: vec![] }))
+                    }
+                }
+            }
+            "dependency" => self.dependency(strs(name)?, &mut kw)?,
+            "declare_dependency" => {
+                let mut d = Dep { name: "internal".into(), found: true, internal: true, ..Dep::default() };
+                d.include_dirs = self.include_list(kw.list("include_directories"))?;
+                d.compile_args = kw.strs("compile_args")?;
+                d.link_args = kw.strs("link_args")?;
+                d.link_with = target_list(kw.list("link_with"), "link_with")?;
+                d.link_whole = target_list(kw.list("link_whole"), "link_whole")?;
+                for v in kw.list("sources") {
+                    d.sources.push(match v {
+                        Value::Str(_) => Value::File(Rc::new(self.source_file(&v)?)),
+                        v => v,
+                    });
+                }
+                d.deps = dep_list(kw.list("dependencies"))?;
+                d.version = kw.str("version")?.unwrap_or_else(|| self.project_version.clone());
+                if let Some(Value::Dict(v)) = kw.take("variables") {
+                    d.variables = v.iter().map(|(k, v)| (k.to_string(), v.display(false))).collect();
+                }
+                kw.ignore(&["extra_files"]);
+                Value::Dep(Rc::new(d))
+            }
+            "executable" => return self.build_target(Kind::Executable, flat, kw),
+            "static_library" => return self.build_target(Kind::Static, flat, kw),
+            "shared_library" => return self.build_target(Kind::Shared, flat, kw),
+            "shared_module" => return self.build_target(Kind::Module, flat, kw),
+            "library" => {
+                let k = if self.opts.text("default_library") == "static" { Kind::Static } else { Kind::Shared };
+                return self.build_target(k, flat, kw);
+            }
+            "build_target" => {
+                let k = match kw.str("target_type")?.as_deref() {
+                    Some("executable") => Kind::Executable,
+                    Some("static_library") => Kind::Static,
+                    Some("shared_library") => Kind::Shared,
+                    Some("shared_module") => Kind::Module,
+                    t => bail!("build_target(): Kaon doesn't support the type {t:?}"),
+                };
+                return self.build_target(k, flat, kw);
+            }
+            "custom_target" => {
+                let c = self.custom_target(flat, &mut kw)?;
+                Value::Custom(c)
+            }
+            "run_target" | "alias_target" => {
+                let mut names = flat.clone();
+                if names.is_empty() {
+                    bail!("{name}() needs a name");
+                }
+                let target = str_of(&names.remove(0), name)?;
+                let command = kw.take("command").map(|c| self.target_command(&c)).transpose()?.unwrap_or_default();
+                let mut depends = kw.list("depends");
+                depends.extend(names);
+                let env = kw.take("env").map(|e| self.env_of(&e)).transpose()?.map(|e| e.resolve());
+                let c = Rc::new(Custom {
+                    name: target.clone(),
+                    subdir: self.subdir.clone(),
+                    inputs: vec![],
+                    outputs: vec![target],
+                    command,
+                    depfile: None,
+                    depend_files: vec![],
+                    depends,
+                    depend_env: vec![],
+                    always_stale: true,
+                    build_by_default: false,
+                    capture: false,
+                    feed: false,
+                    console: true,
+                    env: env.unwrap_or_default(),
+                    description: String::new(),
+                    run_only: true,
+                });
+                self.targets.push(AnyTarget::Custom(c.clone()));
+                Value::Custom(c)
+            }
+            "subdir" => {
+                arity(name, &args, 1, 1)?;
+                let d = slashes(&strs(name)?[0]);
+                if let Some(Value::Dep(_) | Value::Array(_)) = kw.take("if_found")
+                    && args.iter().any(|a| matches!(a, Value::Dep(d) if !d.found))
+                {
+                    return Ok(Value::Void);
+                }
+                if is_abs(&d) || d.is_empty() {
+                    bail!("subdir() needs a folder in the project");
+                }
+                let old = std::mem::replace(&mut self.subdir, String::new());
+                self.subdir = join(&old, &d);
+                if !is_file(&join(&self.src, &join(&self.subdir, "meson.build"))) {
+                    bail!("the folder `{}` has no meson.build", self.subdir);
+                }
+                mkdir(&join(&self.build, &self.subdir))?;
+                self.run_file()?;
+                self.subdir = old;
+                Value::Void
+            }
+            "subproject" => self.subproject(&strs(name)?, &mut kw)?,
+            "summary" => {
+                let section = kw.str("section")?.unwrap_or_default();
+                let bool_yn = kw.bool("bool_yn", false)?;
+                let sep = kw.str("list_sep")?;
+                let show = |v: &Value| match v {
+                    Value::Bool(b) if bool_yn => if *b { "YES" } else { "NO" }.to_string(),
+                    v => v.display(false),
+                };
+                let line = |v: &Value| match v {
+                    Value::Array(a) => {
+                        let items: Vec<String> = a.iter().map(show).collect();
+                        items.join(sep.as_deref().unwrap_or("\n"))
+                    }
+                    v => show(v),
+                };
+                let rows: Vec<(String, String)> = match args.as_slice() {
+                    [Value::Dict(d)] => d.iter().map(|(k, v)| (k.to_string(), line(v))).collect(),
+                    [Value::Str(k), v] => vec![(k.to_string(), line(v))],
+                    _ => bail!("summary() needs a dictionary, or a name and a value"),
+                };
+                match self.summary.iter_mut().find(|(s, _)| *s == section) {
+                    Some((_, r)) => r.extend(rows),
+                    None => self.summary.push((section, rows)),
+                }
+                Value::Void
+            }
+            "test" => {
+                if flat.len() < 2 {
+                    bail!("test() needs a name and a program");
+                }
+                let mut cmd = vec![match &flat[1] {
+                    Value::Str(s) => Value::Program(self.find_program(s, &[])?),
+                    v => v.clone(),
+                }];
+                cmd.extend(kw.list("args"));
+                let mut suites = kw.strs("suite")?;
+                if suites.is_empty() {
+                    suites.push(String::new());
+                }
+                let env = kw.take("env").map(|e| self.env_of(&e)).transpose()?.map(|e| e.resolve());
+                self.tests.push(Test {
+                    name: str_of(&flat[0], "test(): the name")?,
+                    suites,
+                    cmd,
+                    env: env.unwrap_or_default(),
+                    workdir: kw.str("workdir")?.unwrap_or_default(),
+                    timeout: kw.int("timeout", 30)?,
+                    should_fail: kw.bool("should_fail", false)?,
+                    parallel: kw.bool("is_parallel", true)?,
+                    priority: kw.int("priority", 0)?,
+                    depends: kw.list("depends"),
+                });
+                if let Some(p) = kw.str("protocol")?
+                    && p != "exitcode"
+                {
+                    bail!("test(): Kaon only supports the protocol `exitcode`, not `{p}`");
+                }
+                kw.ignore(&["verbose"]);
+                Value::Void
+            }
+            "install_data" | "install_headers" | "install_man" | "install_subdir" | "install_symlink"
+            | "install_emptydir" | "generator" | "vcs_tag" | "benchmark" | "both_libraries" | "jar"
+            | "structured_sources" | "add_test_setup" => bail!("Kaon doesn't support {name}() yet"),
+            _ => bail!("unknown function `{name}`"),
+        };
+        kw.end()?;
+        Ok(v)
+    }
+
+    /// Variables for scripts that run while configuring or testing. They have Meson's names, as scripts expect these.
+    pub fn script_env(&self) -> Vec<(String, String)> {
+        vec![
+            ("MESON_SOURCE_ROOT".into(), self.src.clone()),
+            ("MESON_BUILD_ROOT".into(), self.build.clone()),
+            ("MESON_PROJECT_SOURCE_ROOT".into(), join(&self.src, &self.project_dir)),
+            ("MESON_PROJECT_BUILD_ROOT".into(), join(&self.build, &self.project_dir)),
+            ("MESON_SUBDIR".into(), self.subdir.clone()),
+        ]
+    }
+
+    pub fn env_of(&self, v: &Value) -> R<EnvVars> {
+        let mut e = EnvVars::default();
+        let mut set = |k: String, v: String| e.ops.push((k, "set", vec![v], String::new()));
+        match v {
+            Value::Env(e) => return Ok(e.borrow().clone()),
+            Value::Dict(d) => {
+                for (k, v) in d.iter() {
+                    set(k.to_string(), v.flatten().iter().map(|v| v.display(false)).collect::<Vec<_>>().join(";"));
+                }
+            }
+            v => {
+                for s in v.flatten() {
+                    let s = str_of(&s, "an environment variable")?;
+                    let Some((k, v)) = s.split_once('=') else { bail!("`{s}` is not NAME=value") };
+                    set(k.to_string(), v.to_string());
+                }
+            }
+        }
+        Ok(e)
+    }
+
+    /// The file that a string or file value stands for, which has to exist.
+    pub fn source_file(&mut self, v: &Value) -> R<File> {
+        let f = match v {
+            Value::File(f) => return Ok((**f).clone()),
+            Value::Str(s) => {
+                let s = slashes(s);
+                // Absolute names in the project become relative ones.
+                match relative(&s, &self.src).filter(|r| is_abs(&s) && !r.starts_with("..")) {
+                    Some(r) => File { built: false, path: r },
+                    None => File { built: false, path: join(&self.subdir, &s) },
+                }
+            }
+            v => bail!("expected a file, not {}", v.type_name()),
+        };
+        let path = self.full_path(&f);
+        if !is_file(&path) {
+            bail!("the file `{}` doesn't exist", f.path);
+        }
+        Ok(f)
+    }
+
+    fn include_list(&self, v: Vec<Value>) -> R<Vec<Rc<IncludeDirs>>> {
+        v.into_iter()
+            .map(|v| match v {
+                Value::Include(i) => Ok(i),
+                Value::Str(s) => {
+                    Ok(Rc::new(IncludeDirs { curdir: self.subdir.clone(), dirs: vec![s.to_string()], system: false }))
+                }
+                v => bail!("expected include directories, not {}", v.type_name()),
+            })
+            .collect()
+    }
+
+    pub fn add_language(&mut self, name: &str) -> R<()> {
+        let l = lang(name)?;
+        if self.compilers.contains_key(l) {
+            return Ok(());
+        }
+        let given = self.binaries.get(l).cloned();
+        let c = Compiler::detect(l, given, &self.machine, self.cross, &self.cache)?;
+        self.log(format!(
+            "{} compiler: {} ({} {}, linker {})",
+            lang_name(l),
+            crate::paint(&c.cmd.join(" "), 1),
+            c.id,
+            c.version,
+            c.linker_id
+        ));
+        if self.compilers.is_empty() && !self.cross {
+            // What the compiler builds for matters, not the machine it runs on: it may be a 32-bit one.
+            let mut m = (*self.machine).clone();
+            let family = [
+                ("__x86_64__", "x86_64"),
+                ("__i386__", "x86"),
+                ("__aarch64__", "aarch64"),
+                ("__arm__", "arm"),
+                ("__riscv", if c.defines.get("__riscv_xlen").is_some_and(|x| x == "32") { "riscv32" } else { "riscv64" }),
+            ];
+            if let Some((_, f)) = family.iter().find(|(d, _)| c.defines.contains_key(*d)) {
+                m.cpu_family = f.to_string();
+                if self.machine.cpu_family != *f {
+                    m.cpu = f.to_string();
+                }
+            }
+            self.machine = Rc::new(m);
+        }
+        self.compilers.insert(l, Rc::new(c));
+        Ok(())
+    }
+
+    fn project(&mut self, args: Vec<Value>, mut kw: Kw) -> R<Value> {
+        let mut names = args.iter().map(|v| str_of(v, "project()")).collect::<R<Vec<_>>>()?;
+        if names.is_empty() {
+            bail!("project() needs a name");
+        }
+        let name = names.remove(0);
+        if let Some(need) = kw.str("meson_version")?
+            && !need.split(',').all(|c| version_ok(MESON_VERSION, c))
+        {
+            bail!("the project needs Meson {need}, and Kaon has the language of Meson {MESON_VERSION}");
+        }
+        let version = match kw.take("version") {
+            None => "undefined".to_string(),
+            Some(Value::Str(s)) => s.to_string(),
+            Some(v) => match v.flatten().first() {
+                Some(Value::File(f)) => {
+                    let path = self.full_path(f);
+                    self.regen.push(path.clone());
+                    read(&path)?.trim().to_string()
+                }
+                _ => bail!("project(): `version` must be a string or a file"),
+            },
+        };
+        let license = kw.strs("license")?;
+        kw.ignore(&["license_files", "subproject_dir"]);
+        let defaults = match kw.take("default_options") {
+            Some(Value::Dict(d)) => d.iter().map(|(k, v)| (k.to_string(), option_text(v))).collect(),
+            Some(v) => {
+                let mut out = Vec::new();
+                for v in v.flatten() {
+                    let s = str_of(&v, "project(): `default_options`")?;
+                    let Some((k, v)) = s.split_once('=') else { bail!("`{s}` is not option=value") };
+                    out.push((k.to_string(), v.to_string()));
+                }
+                out
+            }
+            None => vec![],
+        };
+        kw.end()?;
+
+        let dir = join(&self.src, &self.project_dir);
+        for f in ["meson.options", "meson_options.txt"] {
+            let path = join(&dir, f);
+            if is_file(&path) {
+                self.regen.push(path.clone());
+                self.read_options(&path)?;
+                break;
+            }
+        }
+        if self.subproject.is_empty() {
+            self.project_name = name.clone();
+            self.project_version = version.clone();
+            self.project_license = license;
+            self.opts.defaults.extend(defaults);
+            let (defaults, given) = (self.opts.defaults.clone(), self.opts.given.clone());
+            self.opts.set_all(&defaults, |n| !n.contains(':'))?;
+            let known = self.opts.all.clone();
+            // Options of languages and subprojects may only become known later.
+            for n in given.keys().filter(|n| !known.contains_key(*n) && !n.contains(':')) {
+                bail!("unknown option `{n}`");
+            }
+            self.opts.set_all(&given, |n| known.contains_key(n))?;
+        } else {
+            let sub = self.subproject.clone();
+            for (k, v) in defaults {
+                // Built-in options apply to the whole build.
+                let own = format!("{sub}:{k}");
+                if self.opts.all.contains_key(&own) {
+                    self.opts.set(&own, &v)?;
+                }
+            }
+            let given = self.opts.given.clone();
+            let known = self.opts.all.clone();
+            self.opts.set_all(&given, |n| n.starts_with(&format!("{sub}:")) && known.contains_key(n))?;
+        }
+        self.log(format!("Project: {} {version}", crate::paint(&name, 1)));
+        for l in names {
+            self.add_language(&l)?;
+        }
+        if self.subproject.is_empty() {
+            let m = &self.machine;
+            self.log(format!("Host machine: {} {}", m.system, m.cpu_family));
+        }
+        Ok(Value::Void)
+    }
+
+    /// Reads `meson.options`, which only has calls of `option()`.
+    fn read_options(&mut self, path: &str) -> R<()> {
+        use crate::parse::{ExprKind, Stmt, parse};
+        let shown = join(&self.project_dir, basename(path));
+        let at = |msg: String, line: u32| Error { msg, at: Some((shown.clone(), line)) };
+        for s in parse(&read(path)?).map_err(|e| at(e.msg, e.line))? {
+            let Stmt::Expr(e) = &s else {
+                return Err(at("an options file can only have calls of option()".into(), 0));
+            };
+            let ExprKind::Call(f, args) = &e.kind else {
+                return Err(at("an options file can only have calls of option()".into(), e.line));
+            };
+            if f != "option" || args.pos.len() != 1 {
+                return Err(at("an options file can only have calls of option(), with a name".into(), e.line));
+            }
+            let mut r = || -> R<()> {
+                let name = str_of(&self.eval(&args.pos[0])?, "option(): the name")?;
+                let mut get = BTreeMap::new();
+                for (k, v) in &args.kw {
+                    get.insert(k.as_str(), self.eval(v)?);
+                }
+                let choices: Option<Vec<String>> = get
+                    .get("choices")
+                    .map(|c| c.flatten().iter().map(|v| str_of(v, "option(): a choice")).collect())
+                    .transpose()?;
+                let int = |k: &str| match get.get(k) {
+                    Some(Value::Int(i)) => Some(*i),
+                    _ => None,
+                };
+                let ty = get.get("type").map(|t| str_of(t, "option(): `type`")).transpose()?.unwrap_or_default();
+                let (kind, default) = match ty.as_str() {
+                    "string" => (OptKind::Str, String::new()),
+                    "boolean" => (OptKind::Bool, "true".into()),
+                    "combo" => {
+                        let c = choices.unwrap_or_default();
+                        let first = c.first().cloned().unwrap_or_default();
+                        (OptKind::Combo(c), first)
+                    }
+                    "integer" => (OptKind::Int(int("min"), int("max")), String::new()),
+                    "array" => {
+                        let d = choices.clone().unwrap_or_default().join(",");
+                        (OptKind::Array(choices), d)
+                    }
+                    "feature" => (OptKind::Feature, "auto".into()),
+                    t => bail!("option(): unknown type `{t}`"),
+                };
+                let mut opt = Opt {
+                    kind,
+                    value: OptValue::Str(String::new()),
+                    description: get.get("description").map(|d| d.display(false)).unwrap_or_default(),
+                    project: true,
+                };
+                opt.value = opt.parse(&name, &get.get("value").map_or(default, option_text))?;
+                let own = if self.subproject.is_empty() { name } else { format!("{}:{name}", self.subproject) };
+                self.opts.all.insert(own, opt);
+                Ok(())
+            };
+            r().map_err(|err| if err.at.is_none() { at(err.msg, e.line) } else { err })?;
+        }
+        Ok(())
+    }
+
+    fn subproject(&mut self, args: &[String], kw: &mut Kw) -> R<Value> {
+        let (required, look) = kw.required(true)?;
+        kw.ignore(&["version", "default_options"]);
+        let Some(name) = args.first() else { bail!("subproject() needs a name") };
+        if let Some(s) = self.subprojects.get(name) {
+            return Ok(s.clone().map_or(Value::Disabler, Value::Subproject));
+        }
+        let dir = format!("subprojects/{name}");
+        if !look || !is_file(&format!("{}/{dir}/meson.build", self.src)) {
+            if required {
+                bail!("the subproject `{name}` isn't in {dir}. Kaon doesn't download subprojects");
+            }
+            return Ok(Value::Subproject(Rc::new(Subproject { vars: Default::default() })));
+        }
+        self.log(format!("\nSubproject {}", crate::paint(name, 1)));
+        let vars = std::mem::take(&mut self.vars);
+        let subdir = std::mem::replace(&mut self.subdir, dir.clone());
+        let project_dir = std::mem::replace(&mut self.project_dir, dir.clone());
+        let old_name = std::mem::replace(&mut self.subproject, name.clone());
+        mkdir(&join(&self.build, &dir))?;
+        self.run_file()?;
+        let sub = Rc::new(Subproject { vars: std::mem::replace(&mut self.vars, vars) });
+        self.subdir = subdir;
+        self.project_dir = project_dir;
+        self.subproject = old_name;
+        self.log(format!("Subproject {name} finished\n"));
+        self.subprojects.insert(name.clone(), Some(sub.clone()));
+        Ok(Value::Subproject(sub))
+    }
+
+    fn configure_file(&mut self, kw: &mut Kw) -> R<Value> {
+        let Some(mut output) = kw.str("output")? else { bail!("configure_file() needs an `output`") };
+        let input = kw.list("input").iter().map(|v| self.source_file(v)).collect::<R<Vec<_>>>()?;
+        if let Some(i) = input.first() {
+            output = output.replace("@BASENAME@", stem(&i.path)).replace("@PLAINNAME@", basename(&i.path));
+        }
+        if paths_inside(&output) {
+            bail!("configure_file(): `output` can't have a folder");
+        }
+        let c_format = kw.str("output_format")?.is_none_or(|f| f == "c");
+        let macro_name = kw.str("macro_name")?;
+        let format = kw.str("format")?.unwrap_or_else(|| "meson".into());
+        let copy = kw.bool("copy", false)?;
+        let command = kw.take("command");
+        let capture = kw.bool("capture", false)?;
+        kw.ignore(&["encoding"]);
+        let conf = match kw.take("configuration") {
+            Some(Value::Conf(c)) => Some(c.borrow().clone()),
+            Some(Value::Dict(d)) => Some(ConfData {
+                values: d.iter().map(|(k, v)| (k.to_string(), (v.clone(), String::new()))).collect(),
+            }),
+            Some(v) => bail!("configure_file(): `configuration` can't be {}", v.type_name()),
+            None => None,
+        };
+        let file = File { built: true, path: join(&self.subdir, &output) };
+        let out = self.full_path(&file);
+        for i in &input {
+            let p = self.full_path(i);
+            self.regen.push(p);
+        }
+        match (conf, command, input.first()) {
+            (Some(conf), None, None) => {
+                write_if_changed(&out, &config_header(&conf, c_format, macro_name.as_deref())?)?;
+            }
+            (Some(conf), None, Some(i)) => {
+                if format != "meson" {
+                    bail!("configure_file(): Kaon only supports the format `meson`, not `{format}`");
+                }
+                let text = read(&self.full_path(i))?;
+                let (text, missing) = substitute(&text, &conf)?;
+                if !missing.is_empty() {
+                    self.warn(format!("{} uses variables that aren't set: {}", i.path, missing.join(", ")));
+                }
+                write_if_changed(&out, &text)?;
+            }
+            (None, None, Some(i)) if copy => {
+                let from = self.full_path(i);
+                let new = std::fs::read(&from).map_err(|e| format!("can't read {from}: {e}"))?;
+                if !std::fs::read(&out).is_ok_and(|old| old == new) {
+                    std::fs::write(&out, new).map_err(|e| format!("can't write {out}: {e}"))?;
+                }
+            }
+            (None, Some(command), _) => {
+                let cmd = self.command_line(&[command])?;
+                let ins: Vec<String> = input.iter().map(|i| self.full_path(i)).collect();
+                let cmd: Vec<String> = cmd
+                    .into_iter()
+                    .map(|a| {
+                        a.replace("@INPUT@", &ins.join(" "))
+                            .replace("@OUTPUT@", &out)
+                            .replace("@OUTDIR@", &join(&self.build, &self.subdir))
+                    })
+                    .collect();
+                let o = run(&cmd, &join(&self.src, &self.subdir), &self.script_env(), None)?;
+                if o.code != 0 {
+                    bail!("configure_file(): the command failed with exit code {}\n{}{}", o.code, o.out, o.err);
+                }
+                if capture {
+                    write_if_changed(&out, &o.out)?;
+                }
+            }
+            _ => bail!("configure_file() needs exactly one of `configuration`, `command` and `copy`"),
+        }
+        Ok(Value::File(Rc::new(file)))
+    }
+
+    fn dependency(&mut self, names: Vec<String>, kw: &mut Kw) -> R<Value> {
+        let (required, look) = kw.required(true)?;
+        let versions = kw.strs("version")?;
+        let static_only = kw.bool("static", false)?;
+        let disabler = kw.bool("disabler", false)?;
+        let not_found = kw.str("not_found_message")?;
+        kw.ignore(&["native", "fallback", "allow_fallback", "default_options", "method", "modules", "language", "include_type"]);
+        for name in names.iter().filter(|_| look) {
+            if let Some(v) = self.dep_overrides.get(name) {
+                return Ok(v.clone());
+            }
+            // The same dependency has to be the same value, as a target only gets each one once.
+            let key = format!("{name} {static_only}");
+            if let Some(d) = self.dep_cache.get(&key).filter(|d| versions.iter().all(|c| version_ok(&d.version, c))) {
+                return Ok(Value::Dep(d.clone()));
+            }
+            let Some(mut d) = self.find_dependency(name, static_only)? else { continue };
+            if !versions.iter().all(|c| version_ok(&d.version, c)) {
+                self.log(format!("Dependency {name} found: {} (version {})", crate::paint("NO", 31), d.version));
+                continue;
+            }
+            d.name = name.clone();
+            d.found = true;
+            self.log(format!("Dependency {name} found: {} {}", crate::paint("YES", 32), d.version));
+            let d = Rc::new(d);
+            self.dep_cache.insert(key, d.clone());
+            return Ok(Value::Dep(d));
+        }
+        let shown = names.join(", ");
+        if required {
+            bail!("the dependency `{shown}` wasn't found. {}", not_found.unwrap_or_default());
+        }
+        self.log(format!("Dependency {shown} found: {}", crate::paint("NO", 31)));
+        if disabler {
+            return Ok(Value::Disabler);
+        }
+        Ok(Value::Dep(Rc::new(Dep { name: shown, ..Dep::default() })))
+    }
+
+    fn find_dependency(&mut self, name: &str, static_only: bool) -> R<Option<Dep>> {
+        if name == "threads" {
+            let args = if self.machine.darwin() { vec![] } else { vec!["-pthread".to_string()] };
+            let link = args.clone();
+            return Ok(Some(Dep { compile_args: args, link_args: link, version: "unknown".into(), ..Dep::default() }));
+        }
+        let pkg = self.binaries.get("pkg-config").cloned().or_else(|| {
+            let p = std::env::var("PKG_CONFIG").ok().unwrap_or_else(|| "pkg-config".into());
+            // The build machine's packages are of no use for another one.
+            let usable = !self.cross || std::env::var("PKG_CONFIG_LIBDIR").is_ok();
+            which(&p).filter(|_| usable).map(|p| vec![p])
+        });
+        if let Some(pkg) = pkg {
+            let ask = |args: &[&str]| -> R<Option<String>> {
+                let cmd: Vec<String> = pkg.iter().cloned().chain(args.iter().map(|a| a.to_string())).collect();
+                let o = run(&cmd, "", &[], None)?;
+                Ok((o.code == 0).then(|| o.out.trim().to_string()))
+            };
+            if let Some(version) = ask(&["--modversion", name])? {
+                let split = |s: Option<String>| -> Vec<String> {
+                    s.unwrap_or_default().split_whitespace().map(str::to_string).collect()
+                };
+                let mut libs = vec!["--libs", name];
+                if static_only {
+                    libs.insert(0, "--static");
+                }
+                return Ok(Some(Dep {
+                    version,
+                    compile_args: split(ask(&["--cflags", name])?),
+                    link_args: split(ask(&libs)?),
+                    ..Dep::default()
+                }));
+            }
+        }
+        if name == "vulkan"
+            && let Ok(sdk) = std::env::var("VULKAN_SDK")
+        {
+            let sdk = normalize(&slashes(&sdk));
+            let (lib, inc, lib_dir) =
+                if self.machine.windows() { ("vulkan-1", "Include", "Lib") } else { ("vulkan", "include", "lib") };
+            let (inc, lib_dir) = (join(&sdk, inc), join(&sdk, lib_dir));
+            if is_file(&join(&inc, "vulkan/vulkan.h")) && is_dir(&lib_dir) {
+                // The version is in the header.
+                let core = read(&join(&inc, "vulkan/vulkan_core.h")).unwrap_or_default();
+                let num = |key: &str| {
+                    let l = core.lines().find(|l| l.starts_with(key))?;
+                    let digits = l[key.len()..].chars().skip_while(|c| !c.is_ascii_digit());
+                    Some(digits.take_while(char::is_ascii_digit).collect::<String>())
+                };
+                let full = core.lines().find(|l| l.starts_with("#define VK_HEADER_VERSION_COMPLETE"));
+                let minor = full.and_then(|l| l.split(',').nth(2)).map(|s| s.trim().to_string()).unwrap_or_default();
+                let patch = num("#define VK_HEADER_VERSION ").unwrap_or_default();
+                return Ok(Some(Dep {
+                    version: format!("1.{minor}.{patch}"),
+                    compile_args: vec![format!("-I{inc}")],
+                    link_args: vec![format!("-L{lib_dir}"), format!("-l{lib}")],
+                    ..Dep::default()
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn target_command(&mut self, v: &Value) -> R<Vec<Value>> {
+        let mut cmd = v.flatten();
+        if let Some(Value::Str(s)) = cmd.first().cloned() {
+            let p = self.find_program(&s, &[])?;
+            if p.cmd.is_empty() {
+                bail!("the program `{s}` wasn't found");
+            }
+            cmd[0] = Value::Program(p);
+        }
+        if let Some(Value::Program(p)) = cmd.iter().find(|v| matches!(v, Value::Program(p) if p.cmd.is_empty())) {
+            bail!("the program `{}` wasn't found", p.name);
+        }
+        Ok(cmd)
+    }
+
+    fn custom_target(&mut self, args: Vec<Value>, kw: &mut Kw) -> R<Rc<Custom>> {
+        let what = "custom_target()";
+        let name = args.first().map(|v| str_of(v, what)).transpose()?;
+        let mut inputs = Vec::new();
+        for v in kw.list("input") {
+            inputs.push(match v {
+                Value::Str(_) => Value::File(Rc::new(self.source_file(&v)?)),
+                v => v,
+            });
+        }
+        let command = kw.take("command").map(|c| self.target_command(&c)).transpose()?.unwrap_or_default();
+        if command.is_empty() {
+            bail!("{what} needs a `command`");
+        }
+        let first = match inputs.first() {
+            Some(Value::File(f)) => f.path.clone(),
+            Some(Value::Custom(c)) => c.outputs[0].clone(),
+            Some(Value::CustomIndex(c, i)) => c.outputs[*i].clone(),
+            _ => String::new(),
+        };
+        let names = |s: String| {
+            if first.is_empty() {
+                return s;
+            }
+            s.replace("@BASENAME@", stem(&first)).replace("@PLAINNAME@", basename(&first))
+        };
+        let outputs: Vec<String> = kw.strs("output")?.into_iter().map(names).collect();
+        if outputs.is_empty() {
+            bail!("{what} needs an `output`");
+        }
+        if let Some(o) = outputs.iter().find(|o| paths_inside(o) || o.contains('@')) {
+            bail!("{what}: `{o}` can't be the name of an output");
+        }
+        let depfile = kw.str("depfile")?.map(names).map(|d| d.replace("@OUTPUT@", &outputs[0]));
+        let mut depend_files = Vec::new();
+        for f in kw.list("depend_files") {
+            depend_files.push(self.source_file(&f)?);
+        }
+        let depend_env = kw.strs("depend_env")?;
+        if let Some(n) = depend_env.iter().find(|n| n.is_empty() || n.contains([' ', '=', '$', ';'])) {
+            bail!("{what}: `{n}` isn't the name of an environment variable");
+        }
+        let env = kw.take("env").map(|e| self.env_of(&e)).transpose()?.map(|e| e.resolve());
+        self.no_install(kw)?;
+        let c = Rc::new(Custom {
+            name: name.unwrap_or_else(|| outputs[0].clone()),
+            subdir: self.subdir.clone(),
+            inputs,
+            outputs,
+            command,
+            depfile,
+            depend_files,
+            depends: kw.list("depends"),
+            depend_env,
+            always_stale: kw.bool("build_always_stale", false)?,
+            build_by_default: kw.bool("build_by_default", false)?,
+            capture: kw.bool("capture", false)?,
+            feed: kw.bool("feed", false)?,
+            console: kw.bool("console", false)?,
+            env: env.unwrap_or_default(),
+            description: String::new(),
+            run_only: false,
+        });
+        self.targets.push(AnyTarget::Custom(c.clone()));
+        Ok(c)
+    }
+
+    /// Installing isn't supported: accept only what doesn't ask for it.
+    fn no_install(&self, kw: &mut Kw) -> R<()> {
+        if kw.bool("install", false)? {
+            bail!("{}: Kaon can't install yet", kw.what);
+        }
+        kw.ignore(&["install_dir", "install_mode", "install_tag", "install_rpath"]);
+        Ok(())
+    }
+
+    fn build_target(&mut self, kind: Kind, args: Vec<Value>, mut kw: Kw) -> R<Value> {
+        let Some(name) = args.first().map(|v| str_of(v, "the name of a target")).transpose()? else {
+            bail!("{} needs a name", kw.what);
+        };
+        if paths_inside(&name) {
+            bail!("the name of a target can't have a folder: `{name}`");
+        }
+        let m = self.machine.clone();
+        let win = m.windows();
+        let default_prefix = match kind {
+            Kind::Executable => "",
+            Kind::Shared | Kind::Module if m.system == "cygwin" => "cyg",
+            _ => "lib",
+        };
+        let default_suffix = match kind {
+            Kind::Executable if win => "exe",
+            Kind::Executable => "",
+            Kind::Static => "a",
+            _ if win => "dll",
+            Kind::Shared if m.darwin() => "dylib",
+            _ => "so",
+        };
+        let text = |v: Option<Value>, default: &str| match v {
+            Some(Value::Str(s)) => s.to_string(),
+            _ => default.to_string(),
+        };
+        let prefix = text(kw.take("name_prefix"), default_prefix);
+        let suffix = text(kw.take("name_suffix"), default_suffix);
+        let filename = format!("{prefix}{name}{}{suffix}", if suffix.is_empty() { "" } else { "." });
+
+        let mut t = Target {
+            name,
+            kind,
+            subdir: self.subdir.clone(),
+            filename,
+            subproject: self.subproject.clone(),
+            sources: vec![],
+            generated: vec![],
+            objects: vec![],
+            include_dirs: self.include_list(kw.list("include_directories"))?,
+            embed_dirs: self.include_list(kw.list("embed_directories"))?,
+            implicit_include: kw.bool("implicit_include_directories", true)?,
+            args: BTreeMap::new(),
+            pch: BTreeMap::new(),
+            link_args: kw.strs("link_args")?,
+            link_with: vec![],
+            link_whole: vec![],
+            link_depends: vec![],
+            deps: vec![],
+            overrides: vec![],
+            win_subsystem: kw.str("win_subsystem")?.unwrap_or_else(|| "console".into()),
+            build_by_default: kw.bool("build_by_default", true)?,
+            pic: None,
+            pie: None,
+        };
+        for l in LANGS {
+            t.args.insert(l, kw.strs(&format!("{l}_args"))?);
+            let pch = kw.strs(&format!("{l}_pch"))?;
+            if let Some(h) = pch.first() {
+                let path = join(&self.subdir, h);
+                if !is_file(&join(&self.src, &path)) {
+                    bail!("the precompiled header `{h}` doesn't exist");
+                }
+                t.pch.insert(l, path);
+            }
+        }
+        if let Some(Value::Bool(b)) = kw.take("pic") {
+            t.pic = Some(b);
+        }
+        if let Some(Value::Bool(b)) = kw.take("pie") {
+            t.pie = Some(b);
+        }
+        match kw.take("override_options") {
+            Some(Value::Dict(d)) => t.overrides = d.iter().map(|(k, v)| (k.to_string(), option_text(v))).collect(),
+            Some(v) => {
+                for v in v.flatten() {
+                    let s = str_of(&v, "`override_options`")?;
+                    let Some((k, v)) = s.split_once('=') else { bail!("`{s}` is not option=value") };
+                    t.overrides.push((k.to_string(), v.to_string()));
+                }
+            }
+            None => {}
+        }
+        for (k, v) in &t.overrides {
+            match self.opts.all.get(k) {
+                Some(o) => drop(o.parse(k, v)?),
+                None => bail!("`override_options` has the unknown option `{k}`"),
+            }
+        }
+        for v in kw.list("link_depends") {
+            t.link_depends.push(match v {
+                Value::Str(_) => Value::File(Rc::new(self.source_file(&v)?)),
+                v => v,
+            });
+        }
+        kw.ignore(&["extra_files", "d_import_dirs", "gnu_symbol_visibility", "native", "dependencies_first"]);
+        self.no_install(&mut kw)?;
+
+        let mut sources: Vec<Value> = args[1..].to_vec();
+        sources.extend(kw.list("sources"));
+        for v in &sources {
+            self.add_source(&mut t, v)?;
+        }
+        for v in kw.list("objects") {
+            match v {
+                Value::Str(_) | Value::File(_) => t.objects.push(self.source_file(&v)?),
+                v => bail!("`objects` can't have {}", v.type_name()),
+            }
+        }
+        // Libraries named here come before those of dependencies.
+        for v in kw.list("link_with") {
+            match v {
+                Value::Target(l) if l.kind != Kind::Executable => t.link_with.push(l),
+                v @ (Value::Custom(_) | Value::CustomIndex(..)) => self.add_source(&mut t, &v)?,
+                v => bail!("`link_with` can't have {}", v.type_name()),
+            }
+        }
+        t.link_whole.extend(target_list(kw.list("link_whole"), "link_whole")?);
+        let deps = dep_list(kw.list("dependencies"))?;
+        kw.end()?;
+        let mut seen = Vec::new();
+        self.add_deps(&mut t, &deps, &mut seen)?;
+
+        // A static library has the objects of those it's linked with as a whole, as archives can't contain archives.
+        if t.sources.is_empty() && t.generated.is_empty() && t.objects.is_empty() && t.link_whole.is_empty() {
+            self.warn(format!("the target `{}` has no sources", t.name));
+        }
+        let out = t.output();
+        let clash = self.targets.iter().any(|o| match o {
+            AnyTarget::Build(o) => o.output() == out,
+            AnyTarget::Custom(c) => !c.run_only && (0..c.outputs.len()).any(|i| c.output(i) == out),
+        });
+        if clash {
+            bail!("two targets make `{out}`");
+        }
+        let t = Rc::new(t);
+        self.targets.push(AnyTarget::Build(t.clone()));
+        Ok(Value::Target(t))
+    }
+
+    fn add_source(&mut self, t: &mut Target, v: &Value) -> R<()> {
+        match v {
+            Value::Str(_) | Value::File(_) => {
+                let f = self.source_file(v)?;
+                if is_object(&f.path) {
+                    t.objects.push(f);
+                } else if !t.sources.contains(&f) {
+                    t.sources.push(f);
+                }
+            }
+            Value::Custom(c) => t.generated.push((c.clone(), None)),
+            Value::CustomIndex(c, i) => t.generated.push((c.clone(), Some(*i))),
+            v => bail!("the sources of `{}` can't have {}", t.name, v.type_name()),
+        }
+        Ok(())
+    }
+
+    fn add_deps(&mut self, t: &mut Target, deps: &[Rc<Dep>], seen: &mut Vec<*const Dep>) -> R<()> {
+        for d in deps {
+            if seen.contains(&Rc::as_ptr(d)) {
+                continue;
+            }
+            seen.push(Rc::as_ptr(d));
+            if !d.internal {
+                if d.found {
+                    t.deps.push(d.clone());
+                }
+                continue;
+            }
+            for s in &d.sources {
+                self.add_source(t, s)?;
+            }
+            t.include_dirs.extend(d.include_dirs.iter().cloned());
+            for l in &d.link_with {
+                if !t.link_with.iter().any(|x| Rc::ptr_eq(x, l)) {
+                    t.link_with.push(l.clone());
+                }
+            }
+            for l in &d.link_whole {
+                if !t.link_whole.iter().any(|x| Rc::ptr_eq(x, l)) {
+                    t.link_whole.push(l.clone());
+                }
+            }
+            if !d.compile_args.is_empty() || !d.link_args.is_empty() {
+                t.deps.push(Rc::new(Dep {
+                    found: true,
+                    compile_args: d.compile_args.clone(),
+                    link_args: d.link_args.clone(),
+                    ..Dep::default()
+                }));
+            }
+            self.add_deps(t, &d.deps, seen)?;
+        }
+        Ok(())
+    }
+
+    pub fn compiler_method(&mut self, c: &Rc<Compiler>, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
+        let what = kw.what.clone();
+        let flat: Vec<Value> = args.iter().flat_map(Value::flatten).collect();
+        let tmp = join(&self.private, "check");
+        let yes = |b: bool| if b { crate::paint("YES", 32) } else { crate::paint("NO", 31) };
+        let strs = || flat.iter().map(|v| str_of(v, &what)).collect::<R<Vec<_>>>();
+        // Options of the machine file, such as the target, apply to checks too.
+        let base = |i: &Interp, link: bool| {
+            let mut a = i.opts.list(&format!("{}_args", c.lang));
+            if link {
+                a.extend(i.opts.list(&format!("{}_link_args", c.lang)));
+            }
+            a
+        };
+        let v: Value = match name {
+            "get_id" => c.id.into(),
+            "get_linker_id" => c.linker_id.as_str().into(),
+            "version" => c.version.as_str().into(),
+            "cmd_array" => c.cmd.clone().into(),
+            "get_argument_syntax" => "gcc".into(),
+            "get_define" => {
+                kw.ignore(&["prefix", "args", "dependencies", "include_directories"]);
+                c.defines.get(&strs()?[0]).cloned().unwrap_or_default().into()
+            }
+            "has_define" => {
+                kw.ignore(&["prefix", "args", "dependencies", "include_directories"]);
+                Value::Bool(c.defines.contains_key(&strs()?[0]))
+            }
+            "symbols_have_underscore_prefix" => Value::Bool(self.machine.darwin()),
+            "get_supported_arguments"
+            | "get_supported_link_arguments"
+            | "has_argument"
+            | "has_link_argument"
+            | "has_multi_arguments"
+            | "has_multi_link_arguments"
+            | "first_supported_argument"
+            | "first_supported_link_argument" => {
+                let linking = name.contains("link");
+                let (required, _) = kw.required(false)?;
+                let checked = kw.str("checked")?;
+                let list = strs()?;
+                let base = base(self, linking);
+                let sets: Vec<Vec<String>> = if name.contains("multi") {
+                    vec![list.clone()]
+                } else {
+                    list.iter().map(|a| vec![a.clone()]).collect()
+                };
+                let full: Vec<Vec<String>> = sets.iter().map(|s| base.iter().chain(s).cloned().collect()).collect();
+                let ok = if checked.as_deref() == Some("off") {
+                    vec![true; sets.len()]
+                } else {
+                    c.supported(&full, linking, &tmp)?
+                };
+                let shown = |i: usize| sets[i].join(" ");
+                let bad: Vec<_> = (0..ok.len()).filter(|i| !ok[*i]).map(shown).collect();
+                let kind = if linking { "linker" } else { lang_name(c.lang) };
+                if bad.is_empty() {
+                    self.log(format!("{kind} supports {}: {}", list.join(" "), yes(true)));
+                } else {
+                    self.log(format!("{kind} doesn't support {}", bad.join(" ")));
+                }
+                if (required || checked.as_deref() == Some("require")) && !bad.is_empty() {
+                    bail!("the {} compiler doesn't support {}", lang_name(c.lang), bad.join(" "));
+                }
+                let good = (0..ok.len()).filter(|i| ok[*i]).map(|i| sets[i][0].clone());
+                match name {
+                    "get_supported_arguments" | "get_supported_link_arguments" => good.collect::<Vec<_>>().into(),
+                    "first_supported_argument" | "first_supported_link_argument" => {
+                        good.take(1).collect::<Vec<_>>().into()
+                    }
+                    _ => Value::Bool(ok.first().copied().unwrap_or(true)),
+                }
+            }
+            "compiles" | "links" | "has_header" | "check_header" | "has_header_symbol" | "has_function" | "has_type"
+            | "has_member" | "sizeof" | "alignment" => {
+                let (required, look) = kw.required(false)?;
+                let shown = kw.str("name")?;
+                let prefix = kw.strs("prefix")?.join("\n");
+                let werror = kw.bool("werror", false)?;
+                let mut extra = base(self, name == "links" || name == "has_function");
+                extra.extend(kw.strs("args")?);
+                if werror {
+                    extra.push("-Werror".into());
+                }
+                for i in self.include_list(kw.list("include_directories"))? {
+                    for d in &i.dirs {
+                        extra.push(format!("-I{}", join(&self.src, &join(&i.curdir, d))));
+                    }
+                }
+                let mut link = Vec::new();
+                for d in dep_list(kw.list("dependencies"))? {
+                    extra.extend(d.compile_args.iter().cloned());
+                    link.extend(d.link_args.iter().cloned());
+                }
+                kw.ignore(&["no_builtin_args"]);
+                kw.end()?;
+                if !look {
+                    return Ok(Value::Bool(false));
+                }
+                let a = |i: usize| -> R<String> {
+                    match flat.get(i) {
+                        Some(Value::File(f)) => Ok(read(&self.full_path(f))?),
+                        Some(v) => str_of(v, &what),
+                        None => bail!("{what} takes more arguments"),
+                    }
+                };
+                let (code, mode) = match name {
+                    "compiles" => (a(0)?, Mode::Compile),
+                    "links" => (a(0)?, Mode::Link),
+                    "has_header" => {
+                        let h = a(0)?;
+                        let code = format!(
+                            "{prefix}\n#ifdef __has_include\n#if !__has_include(\"{h}\")\n#error \"no header\"\n#endif\n\
+                             #else\n#include <{h}>\n#endif\n"
+                        );
+                        (code, Mode::Preprocess)
+                    }
+                    "check_header" => (format!("{prefix}\n#include <{}>\n", a(0)?), Mode::Compile),
+                    "has_header_symbol" => {
+                        let (h, s) = (a(0)?, a(1)?);
+                        let code = format!(
+                            "{prefix}\n#include <{h}>\nint main(void) {{\n#ifndef {s}\n  (void) {s};\n#endif\n  return 0;\n}}\n"
+                        );
+                        (code, Mode::Compile)
+                    }
+                    "has_function" => {
+                        let f = a(0)?;
+                        let extern_c = if c.lang.ends_with("pp") { "extern \"C\"\n" } else { "" };
+                        // Declared as something else, so that a missing prefix doesn't matter.
+                        let code = if prefix.contains("#include") {
+                            format!("{prefix}\nint main(void) {{\n  void *a = (void*) &{f};\n  long long b = (long long) a;\n  return (int) b;\n}}\n")
+                        } else {
+                            format!(
+                                "{prefix}\n#define {f} kaon_disabled_{f}\n#include <limits.h>\n#undef {f}\n{extern_c}char {f} (void);\n\
+                                 int main(void) {{ return {f} (); }}\n"
+                            )
+                        };
+                        (code, Mode::Link)
+                    }
+                    "has_type" => {
+                        (format!("{prefix}\nvoid bar(void) {{ (void) sizeof({}); }}\n", a(0)?), Mode::Compile)
+                    }
+                    "has_member" => {
+                        let (t, m) = (a(0)?, a(1)?);
+                        (format!("{prefix}\nvoid bar(void) {{ {t} foo; (void) (foo.{m}); (void) foo; }}\n"), Mode::Compile)
+                    }
+                    _ => {
+                        // The size is the first one that makes this compile.
+                        let t = a(0)?;
+                        let op = if name == "sizeof" { "sizeof" } else { "__alignof__" };
+                        for n in 0..=1024 {
+                            let code = format!("{prefix}\n#include <stddef.h>\nint a[({op}({t}) == {n}) ? 1 : -1];\n");
+                            if c.check(&code, Mode::Compile, &extra, &tmp)? {
+                                self.log(format!("Size or alignment of {t}: {n}"));
+                                return Ok(Value::Int(n));
+                            }
+                        }
+                        return Ok(Value::Int(-1));
+                    }
+                };
+                extra.extend(link);
+                let ok = c.check(&code, mode, &extra, &tmp)?;
+                let shown = shown.unwrap_or_else(|| match name {
+                    "compiles" | "links" => String::new(),
+                    _ => flat.iter().map(|v| v.display(false)).collect::<Vec<_>>().join(" "),
+                });
+                if !shown.is_empty() {
+                    self.log(format!("Checking {name} \"{shown}\": {}", yes(ok)));
+                }
+                if required && !ok {
+                    bail!("the check {name} \"{shown}\" failed");
+                }
+                return Ok(Value::Bool(ok));
+            }
+            "find_library" => {
+                let (required, look) = kw.required(true)?;
+                let dirs = kw.strs("dirs")?;
+                let static_only = kw.bool("static", false)?;
+                let disabler = kw.bool("disabler", false)?;
+                let headers = kw.strs("has_headers")?;
+                kw.ignore(&["header_include_directories", "header_dependencies", "header_args", "header_prefix"]);
+                let Some(lib) = strs()?.first().cloned() else { bail!("find_library() needs a name") };
+                let mut found = None;
+                if look {
+                    found = c.find_library(&lib, &dirs, static_only, &tmp)?;
+                    for h in &headers {
+                        let code = format!("#include <{h}>\n");
+                        if found.is_some() && !c.check(&code, Mode::Preprocess, &base(self, false), &tmp)? {
+                            found = None;
+                        }
+                    }
+                }
+                self.log(format!("Library {lib} found: {}", yes(found.is_some())));
+                if found.is_none() && required {
+                    bail!("the library `{lib}` wasn't found");
+                }
+                if found.is_none() && disabler {
+                    return Ok(Value::Disabler);
+                }
+                Value::Dep(Rc::new(Dep {
+                    name: lib,
+                    found: found.is_some(),
+                    link_args: found.unwrap_or_default(),
+                    version: "unknown".into(),
+                    ..Dep::default()
+                }))
+            }
+            _ => bail!("Kaon doesn't support the compiler method `{name}`"),
+        };
+        kw.end()?;
+        Ok(v)
+    }
+
+    pub fn module_method(&mut self, module: &str, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
+        let what = format!("{module}.{name}()");
+        let path = |i: &Interp, n: usize| -> R<String> {
+            match args.get(n) {
+                Some(Value::File(f)) => Ok(i.full_path(f)),
+                Some(v) => Ok(slashes(&str_of(v, &what)?)),
+                None => bail!("{what} takes more arguments"),
+            }
+        };
+        let here = join(&self.src, &self.subdir);
+        let full = |i: &Interp| -> R<String> {
+            let p = path(i, 0)?;
+            Ok(match p.strip_prefix("~/") {
+                Some(r) => join(&slashes(&std::env::var("HOME").or(std::env::var("USERPROFILE")).unwrap_or_default()), r),
+                None => normalize(&join(&here, &p)),
+            })
+        };
+        let v: Value = match (module, name) {
+            ("fs", "exists") => Value::Bool(std::path::Path::new(&full(self)?).exists()),
+            ("fs", "is_file") => Value::Bool(is_file(&full(self)?)),
+            ("fs", "is_dir") => Value::Bool(is_dir(&full(self)?)),
+            ("fs", "is_symlink") => Value::Bool(std::path::Path::new(&full(self)?).is_symlink()),
+            ("fs", "is_absolute") => Value::Bool(is_abs(&path(self, 0)?)),
+            ("fs", "is_samepath") => {
+                let real = |p: String| std::fs::canonicalize(join(&here, &p)).ok();
+                let (a, b) = (real(path(self, 0)?), real(path(self, 1)?));
+                Value::Bool(a.is_some() && a == b)
+            }
+            ("fs", "as_posix") => path(self, 0)?.replace("//", "/").into(),
+            ("fs", "parent") => match dirname(&path(self, 0)?) {
+                "" => ".".into(),
+                d => d.into(),
+            },
+            ("fs", "name") => basename(&path(self, 0)?).into(),
+            ("fs", "stem") => stem(&path(self, 0)?).into(),
+            ("fs", "suffix") => match ext(&path(self, 0)?) {
+                "" => "".into(),
+                e => format!(".{e}").into(),
+            },
+            ("fs", "expanduser") => full(self)?.into(),
+            ("fs", "replace_suffix") => {
+                let p = path(self, 0)?;
+                let e = ext(&p);
+                let base = if e.is_empty() { p.as_str() } else { &p[..p.len() - e.len() - 1] };
+                format!("{base}{}", str_of(&args[1], &what)?).into()
+            }
+            ("fs", "relative_to") => {
+                let (a, b) = (join(&here, &path(self, 0)?), join(&here, &path(self, 1)?));
+                relative(&a, &b).unwrap_or(a).into()
+            }
+            ("fs", "size") => {
+                let p = full(self)?;
+                Value::Int(std::fs::metadata(&p).map_err(|e| format!("{p}: {e}"))?.len() as i64)
+            }
+            ("fs", "read") => {
+                kw.ignore(&["encoding"]);
+                let p = full(self)?;
+                self.regen.push(p.clone());
+                read(&p)?.into()
+            }
+            ("python", "find_installation") => {
+                let (required, look) = kw.required(true)?;
+                kw.ignore(&["disabler", "modules", "pure"]);
+                let name = args.first().map(|v| str_of(v, &what)).transpose()?.unwrap_or_else(|| "python3".into());
+                let mut cmd = Vec::new();
+                let names = if matches!(name.as_str(), "python" | "python3") {
+                    vec!["python3".to_string(), "python".to_string()]
+                } else {
+                    vec![name.clone()]
+                };
+                for n in names.iter().filter(|_| look) {
+                    let p = self.find_program(n, &[])?;
+                    if p.cmd.is_empty() {
+                        continue;
+                    }
+                    // The program in PATH may only be a launcher, which costs time on each use.
+                    let ask: Vec<String> =
+                        p.cmd.iter().cloned().chain(["-c".into(), "import sys; print(sys.executable)".into()]).collect();
+                    let o = run(&ask, "", &[], None)?;
+                    if o.code == 0 {
+                        let exe = slashes(o.out.trim());
+                        cmd = if is_file(&exe) { vec![exe] } else { p.cmd.clone() };
+                        break;
+                    }
+                }
+                if cmd.is_empty() && required {
+                    bail!("Python (`{name}`) wasn't found");
+                }
+                self.log(format!("Program {name} found: {} ({})", yes_no(!cmd.is_empty()), cmd.join(" ")));
+                Value::Program(Rc::new(Program { name, cmd }))
+            }
+            ("windows", "compile_resources") => self.compile_resources(&args, &mut kw)?,
+            _ => bail!("Kaon doesn't support {what}"),
+        };
+        kw.end()?;
+        Ok(v)
+    }
+
+    fn compile_resources(&mut self, args: &[Value], kw: &mut Kw) -> R<Value> {
+        let what = "windows.compile_resources()";
+        let mut names = vec!["windres".to_string()];
+        if let Ok(v) = std::env::var("WINDRES") {
+            names.insert(0, v);
+        }
+        // A cross toolchain's has the target in its name, next to its compiler.
+        if let Some(c) = self.compilers.values().next()
+            && let Some((dir, target)) = which(&c.link_cmd[0]).as_deref().and_then(|p| p.rsplit_once('/')).and_then(
+                |(d, f)| Some((d.to_string(), stem(f).rsplit_once('-')?.0.to_string())),
+            )
+        {
+            names.insert(0, format!("{dir}/{target}-windres"));
+        }
+        let mut windres = None;
+        for n in names {
+            let p = self.find_program(&n, &[])?;
+            if !p.cmd.is_empty() {
+                windres = Some(p);
+                break;
+            }
+        }
+        let Some(windres) = windres else { bail!("{what} needs windres") };
+        let mut extra = kw.strs("args")?;
+        for i in self.include_list(kw.list("include_directories"))? {
+            for d in &i.dirs {
+                let rel = join(&i.curdir, d);
+                extra.push(format!("-I{}", join(&self.src, &rel)));
+                extra.push(format!("-I{}", join(&self.build, &rel)));
+            }
+        }
+        let mut depend_files = Vec::new();
+        for f in kw.list("depend_files") {
+            depend_files.push(self.source_file(&f)?);
+        }
+        let depends = kw.list("depends");
+        let mut out = Vec::new();
+        for v in args.iter().flat_map(Value::flatten) {
+            let f = self.source_file(&v)?;
+            let id: String = f.path.replace(['/', '\\', ':'], "_");
+            let output = format!("{id}_{}.o", stem(&f.path));
+            let mut command = vec![Value::Program(windres.clone())];
+            command.extend(extra.iter().map(|a| Value::from(a.as_str())));
+            for a in [
+                "@INPUT@",
+                "@OUTPUT@",
+                "--preprocessor-arg=-MD",
+                "--preprocessor-arg=-MQ@OUTPUT@",
+                "--preprocessor-arg=-MF@DEPFILE@",
+            ] {
+                command.push(a.into());
+            }
+            let c = Rc::new(Custom {
+                name: basename(&f.path).to_string(),
+                subdir: self.subdir.clone(),
+                inputs: vec![Value::File(Rc::new(f.clone()))],
+                depfile: Some(format!("{output}.d")),
+                outputs: vec![output],
+                command,
+                depend_files: depend_files.clone(),
+                depends: depends.clone(),
+                depend_env: vec![],
+                always_stale: false,
+                build_by_default: false,
+                capture: false,
+                feed: false,
+                console: false,
+                env: vec![],
+                description: format!("Compiling Windows resource {}", f.path),
+                run_only: false,
+            });
+            self.targets.push(AnyTarget::Custom(c.clone()));
+            out.push(Value::Custom(c));
+        }
+        Ok(Value::Array(Rc::new(out)))
+    }
+}
+
+fn yes_no(b: bool) -> String {
+    if b { crate::paint("YES", 32) } else { crate::paint("NO", 31) }
+}
+
+/// A value as text for an option.
+fn option_text(v: &Value) -> String {
+    match v {
+        Value::Array(a) => a.iter().map(|v| v.display(false)).collect::<Vec<_>>().join(","),
+        v => v.display(false),
+    }
+}
+
+fn target_list(v: Vec<Value>, what: &str) -> R<Vec<Rc<Target>>> {
+    v.into_iter()
+        .map(|v| match v {
+            Value::Target(t) if t.kind != Kind::Executable => Ok(t),
+            v => bail!("`{what}` can't have {}", v.type_name()),
+        })
+        .collect()
+}
+
+fn dep_list(v: Vec<Value>) -> R<Vec<Rc<Dep>>> {
+    v.into_iter()
+        .map(|v| match v {
+            Value::Dep(d) => Ok(d),
+            v => bail!("`dependencies` can't have {}", v.type_name()),
+        })
+        .collect()
+}
+
+fn config_header(conf: &ConfData, c: bool, macro_name: Option<&str>) -> R<String> {
+    if !c {
+        bail!("configure_file(): Kaon only supports the output format `c`");
+    }
+    let mut out = String::from("/*\n * Autogenerated by Kaon.\n * Do not edit, your changes will be lost.\n */\n\n");
+    match macro_name {
+        Some(m) => out += &format!("#ifndef {m}\n#define {m}\n\n"),
+        None => out += "#pragma once\n\n",
+    }
+    for (k, (v, description)) in &conf.values {
+        if !description.is_empty() {
+            out += &format!("/* {description} */\n");
+        }
+        out += &match v {
+            Value::Bool(true) => format!("#define {k}\n\n"),
+            Value::Bool(false) => format!("#undef {k}\n\n"),
+            Value::Int(_) | Value::Str(_) => format!("#define {k} {}\n\n", v.display(false)),
+            v => bail!("`{k}` in the configuration data can't be {}", v.type_name()),
+        };
+    }
+    if macro_name.is_some() {
+        out += "#endif\n";
+    }
+    Ok(out)
+}
+
+/// Replaces `@NAME@` and `#mesondefine NAME`. Returns the names that aren't set, too.
+fn substitute(text: &str, conf: &ConfData) -> R<(String, Vec<String>)> {
+    let mut missing = Vec::new();
+    let mut value = |name: &str| match conf.values.get(name) {
+        Some((v, _)) => v.display(false),
+        None => {
+            if !missing.iter().any(|m| m == name) {
+                missing.push(name.to_string());
+            }
+            String::new()
+        }
+    };
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        if line.trim_start().starts_with("#mesondefine") {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            let [_, name] = words.as_slice() else { bail!("#mesondefine needs one name: {}", line.trim()) };
+            out += &match conf.values.get(*name) {
+                None => format!("/* #undef {name} */\n"),
+                Some((Value::Bool(true), _)) => format!("#define {name}\n"),
+                Some((Value::Bool(false), _)) => format!("#undef {name}\n"),
+                Some((v, _)) => format!("{}\n", format!("#define {name} {}", v.display(false)).trim_end()),
+            };
+            continue;
+        }
+        let mut rest = line;
+        while let Some(at) = rest.find('@') {
+            let slashes = rest[..at].bytes().rev().take_while(|b| *b == b'\\').count();
+            let after = &rest[at + 1..];
+            let is_name = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+            let len = after.find(|c| !is_name(c)).unwrap_or(after.len());
+            // Pairs of backslashes before an `@` stand for one each.
+            out.push_str(&rest[..at - slashes]);
+            out.push_str(&"\\".repeat(slashes / 2));
+            if slashes % 2 == 0 && len > 0 && after[len..].starts_with('@') {
+                out += &value(&after[..len]);
+                rest = &after[len + 1..];
+            } else if slashes % 2 == 1 && len > 0 && after[len..].starts_with("\\@") {
+                out += &format!("@{}@", &after[..len]);
+                rest = &after[len + 2..];
+            } else {
+                if slashes % 2 == 1 {
+                    out.push('\\');
+                }
+                out.push('@');
+                rest = after;
+            }
+        }
+        out.push_str(rest);
+    }
+    Ok((out, missing))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_files() {
+        let mut c = ConfData::default();
+        c.values.insert("A".into(), (Value::Int(1), String::new()));
+        c.values.insert("B".into(), ("x y".into(), "why".into()));
+        c.values.insert("C".into(), (Value::Bool(false), String::new()));
+        let (s, missing) = match substitute("a@A@ @B@@ \\@A\\@ \\\\@A@ @N@\n#mesondefine C\n#mesondefine D\n", &c) {
+            Ok(r) => r,
+            Err(e) => panic!("{}", e.msg),
+        };
+        assert_eq!(s, "a1 x y@ @A@ \\1 \n#undef C\n/* #undef D */\n");
+        assert_eq!(missing, ["N"]);
+        let h = config_header(&c, true, None).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert!(h.ends_with("#pragma once\n\n#define A 1\n\n/* why */\n#define B x y\n\n#undef C\n\n"));
+    }
+}
