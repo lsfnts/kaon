@@ -68,6 +68,11 @@ pub fn relative(path: &str, base: &str) -> Option<String> {
     Some(if out.is_empty() { ".".into() } else { out.join("/") })
 }
 
+/// The name of the build file in a folder: `kaon.build`, or that of Meson, which only counts without it.
+pub fn build_file(dir: &str) -> Option<&'static str> {
+    ["kaon.build", "meson.build"].into_iter().find(|f| is_file(&join(dir, f)))
+}
+
 pub fn dirname(p: &str) -> &str {
     p.rfind('/').map_or("", |i| &p[..i])
 }

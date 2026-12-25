@@ -1,4 +1,4 @@
-//! Lexer and parser for `meson.build` and `meson.options`.
+//! Lexer and parser for build files and those with options.
 
 use crate::simd::ByteSet;
 use std::rc::Rc;

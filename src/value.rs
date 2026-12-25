@@ -1,4 +1,4 @@
-//! Values of the `meson.build` language, and the targets it defines.
+//! Values of the build language, and the targets it defines.
 
 use crate::rustc::Rustc;
 use crate::toolchain::{Compiler, Machine};
@@ -38,6 +38,8 @@ pub enum Value {
     Subproject(Rc<Subproject>),
     Module(&'static str),
     Meson,
+    /// The same in a `kaon.build`, but for the version.
+    Kaon,
     /// Stands for something that isn't available: what uses it is skipped.
     Disabler,
 }
@@ -318,6 +320,7 @@ impl Value {
             Value::Subproject(_) => "a subproject",
             Value::Module(_) => "a module",
             Value::Meson => "the meson object",
+            Value::Kaon => "the kaon object",
             Value::Disabler => "a disabler",
         }
     }

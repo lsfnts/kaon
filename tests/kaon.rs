@@ -353,6 +353,40 @@ test('dylib', executable('use-dyn', 'use_dyn.rs', link_with: dyn))
     assert!(!ok && out.contains("only Rust can use the library `my-lib`"), "{out}");
 }
 
+/// `kaon.build` counts over `meson.build`, in each folder.
+#[test]
+fn kaon_files() {
+    let p = Project::new(
+        "kaon files",
+        &[
+            (
+                "kaon.build",
+                "project('own', version: '2.5', kaon_version: '>=0.1')\n\
+                 assert(kaon.project_version() == '2.5' and get_option('from') == 'kaon')\n\
+                 assert(kaon.version() != meson.version())\nsubdir('a')\nsubdir('b')\n\
+                 assert(a == 'kaon' and b == 'meson')\n\
+                 assert(subproject('old').get_variable('from') == 'meson')\nmessage('all read')\n",
+            ),
+            ("kaon.options", "option('from', type: 'string', value: 'kaon')\n"),
+            ("meson.build", "project('own')\nerror('the one of Meson')\n"),
+            ("meson.options", "option('from', type: 'string', value: 'meson')\n"),
+            ("a/kaon.build", "a = 'kaon'\n"),
+            ("a/meson.build", "a = 'meson'\n"),
+            ("b/meson.build", "kaon = 'meson'\nb = kaon\n"),
+            // In Meson's files, `kaon` is a name like any other, and kaon.options aren't theirs.
+            ("subprojects/old/meson.build", "project('old')\nkaon = get_option('from')\nfrom = kaon\n"),
+            ("subprojects/old/meson.options", "option('from', type: 'string', value: 'meson')\n"),
+            ("subprojects/old/kaon.options", "option('from', type: 'string', value: 'kaon')\n"),
+        ],
+    );
+    assert!(p.ok(&["setup", "build"]).contains("all read"));
+    p.write("kaon.build", "project('own', kaon_version: '>=99')\n");
+    let (ok, out) = p.kaon(&["setup", "build"], &[]);
+    assert!(!ok && out.contains("kaon.build:1") && out.contains("needs Kaon >=99"), "{out}");
+    p.write("kaon.build", "project('own')\nkaon = 1\n");
+    assert!(p.kaon(&["setup", "build"], &[]).1.contains("`kaon` can't be assigned"));
+}
+
 /// Building from the project's folder, without naming a build folder.
 #[test]
 fn from_project_folder() {

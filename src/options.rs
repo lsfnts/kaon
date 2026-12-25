@@ -1,4 +1,4 @@
-//! Build options: the built-in ones, and those of `meson.options`.
+//! Build options: the built-in ones, and those of `kaon.options` or `meson.options`.
 
 use std::collections::{BTreeMap, HashMap};
 

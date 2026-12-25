@@ -1,6 +1,6 @@
 # Kaon
 
-Kaon configures C, C++ and Rust projects that have `meson.build` files, and builds them with
+Kaon configures C, C++ and Rust projects that have `kaon.build` or `meson.build` files, and builds them with
 [Shuriken](https://github.com/lsfnts/shuriken). It's a rewrite in Rust of the part of
 [Meson](https://github.com/mesonbuild/meson) that such projects use, with the language of Meson 1.13.1. It needs no
 Python.
@@ -16,7 +16,7 @@ kaon -c                     # removes what was built
 With build folders of your own:
 
 ```
-kaon setup build            # reads meson.build, writes build/build.shuriken
+kaon setup build            # reads kaon.build, writes build/build.shuriken
 kaon compile -C build       # or: shuriken -C build
 kaon test -C build          # --setup, --benchmark, --failfast, --repeat, --junit, --json
 kaon configure build -Doption=value
@@ -49,13 +49,27 @@ kaon watch build --test     # auto-reconfigure, rebuild, and re-test on file edi
 - **A smaller build file.** What all sources of a target have in common is written once: 1.9 MB instead of 19 MB for
   Godot Substrate, which Shuriken reads on every build.
 
+## kaon.build
+
+Projects that are only for Kaon have `kaon.build` and `kaon.options`. The language started as Meson's, and may go its own
+way there, while `meson.build` stays what Meson reads.
+
+```meson
+project('demo', 'cpp', version: '1.0', kaon_version: '>=0.1', default_options: ['cpp_std=c++23'])
+executable('demo', 'main.cpp', cpp_args: '-DVERSION="@0@"'.format(kaon.project_version()))
+```
+
+- `kaon` has all that `meson` has. `kaon.version()` is the version of Kaon, and `kaon_version` in `project()` asks for one.
+- Each folder counts by itself: `kaon.build` if it's there, or else `meson.build`. So a subproject can still be one of
+  Meson, and a project can have files for both.
+
 ## Building from the project's folder
 
 This works as with SCons: there is no step to set anything up, and what you don't give isn't changed by an earlier build.
 
 - `kaon name=value` sets options, of the project or built-in ones. `yes` and `no` work for booleans and features.
 - Each set of options has its own folder in `build/`, so going back and forth doesn't build everything again.
-- `custom.ini` next to `meson.build` has your own defaults, for all builds. `profile=release` adds `profiles/release.ini`
+- `custom.ini` next to the build file has your own defaults, for all builds. `profile=release` adds `profiles/release.ini`
   (or the file you name). The command line counts over the profile, and that over `custom.ini`. Both are
   [machine files](https://mesonbuild.com/Machine-files.html), so they can name compilers as well:
 

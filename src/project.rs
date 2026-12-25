@@ -24,13 +24,14 @@ fn is_build_folder(d: &str) -> bool {
     is_file(&join(d, "kaon-private/setup.json"))
 }
 
-/// The innermost folder from here upwards whose `meson.build` has a `project()`.
+/// The innermost folder from here upwards whose build file has a `project()`.
 fn find_project() -> Option<String> {
     let is_call = |l: &str| l.trim_start().strip_prefix("project").is_some_and(|r| r.trim_start().starts_with('('));
     let mut dir = std::path::PathBuf::from(absolute("."));
     loop {
-        if std::fs::read_to_string(dir.join("meson.build")).is_ok_and(|t| t.lines().any(is_call)) {
-            return Some(slashes(&dir.to_string_lossy()));
+        let here = slashes(&dir.to_string_lossy());
+        if build_file(&here).is_some_and(|f| read(&join(&here, f)).is_ok_and(|t| t.lines().any(is_call))) {
+            return Some(here);
         }
         if !dir.pop() {
             return None;

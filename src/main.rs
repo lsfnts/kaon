@@ -1,4 +1,4 @@
-//! Kaon: configures projects with `meson.build` files, and builds them with Shuriken.
+//! Kaon: configures projects with `kaon.build` or `meson.build` files, and builds them with Shuriken.
 
 mod backend;
 mod funcs;
@@ -236,14 +236,14 @@ fn setup(args: &[String]) -> Result<u8, String> {
         [a, b] => (a.clone(), b.clone()),
         _ => return Err("setup takes at most two folders".into()),
     };
-    // They may be given in either order: the source folder is the one with a meson.build.
-    let has = |d: &str| is_file(&join(d, "meson.build"));
+    // They may be given in either order: the source folder is the one with a build file.
+    let has = |d: &str| build_file(d).is_some();
     let (build, src) = if !has(&b) && has(&a) { (b, a) } else { (a, b) };
     let old = State::load(&build).ok();
     let src = match &old {
         Some(o) if !has(&src) => o.src.clone(),
         _ if has(&src) => src,
-        _ => return Err(format!("{src} has no meson.build")),
+        _ => return Err(format!("{src} has no kaon.build or meson.build")),
     };
     if build == src {
         return Err("the build folder can't be the source folder".into());
@@ -421,7 +421,7 @@ fn generate(state: &State, build: &str, clear: bool, by_hand: bool) -> Result<()
         None => e.msg,
     })?;
     if i.project_name.is_empty() {
-        return Err("meson.build doesn't call project()".into());
+        return Err(format!("{} doesn't call project()", build_file(&i.src).unwrap_or("kaon.build")));
     }
     for n in state.options.keys() {
         if !i.opts.all.contains_key(n) {

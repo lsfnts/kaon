@@ -383,8 +383,8 @@ impl Interp {
                 }
                 let old = std::mem::take(&mut self.subdir);
                 self.subdir = join(&old, &d);
-                if !is_file(&join(&self.src, &join(&self.subdir, "meson.build"))) {
-                    bail!("the folder `{}` has no meson.build", self.subdir);
+                if build_file(&join(&self.src, &self.subdir)).is_none() {
+                    bail!("the folder `{}` has no kaon.build or meson.build", self.subdir);
                 }
                 mkdir(&join(&self.build, &self.subdir))?;
                 self.run_file()?;
@@ -629,6 +629,11 @@ impl Interp {
         {
             bail!("the project needs Meson {need}, and Kaon has the language of Meson {MESON_VERSION}");
         }
+        if let Some(need) = kw.str("kaon_version")?
+            && !need.split(',').all(|c| version_ok(env!("CARGO_PKG_VERSION"), c))
+        {
+            bail!("the project needs Kaon {need}, and this is {}", env!("CARGO_PKG_VERSION"));
+        }
         let version = match kw.take("version") {
             None => "undefined".to_string(),
             Some(Value::Str(s)) => s.to_string(),
@@ -655,7 +660,9 @@ impl Interp {
         self.project_license = license;
 
         let dir = join(&self.src, &self.project_dir);
-        for f in ["meson.options", "meson_options.txt"] {
+        // A project can have files for both. This one is read by Kaon only.
+        let own = self.in_kaon_file().then_some("kaon.options");
+        for f in own.into_iter().chain(["meson.options", "meson_options.txt"]) {
             let path = join(&dir, f);
             if is_file(&path) {
                 self.regen.push(path.clone());
@@ -710,7 +717,7 @@ impl Interp {
         Ok(Value::Void)
     }
 
-    /// Reads `meson.options`, which only has calls of `option()`.
+    /// Reads `kaon.options` or `meson.options`, which only have calls of `option()`.
     fn read_options(&mut self, path: &str) -> R<()> {
         use crate::parse::{ExprKind, Stmt, parse};
         let shown = join(&self.project_dir, basename(path));
@@ -794,7 +801,7 @@ impl Interp {
             return Ok(s.clone());
         }
         let dir = format!("{}/{name}", self.subproject_dir);
-        if !is_file(&format!("{}/{dir}/meson.build", self.src)) {
+        if build_file(&format!("{}/{dir}", self.src)).is_none() {
             return Ok(None);
         }
         self.log(format!("\nSubproject {}", crate::paint(name, 1)));
