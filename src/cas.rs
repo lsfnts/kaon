@@ -1,8 +1,8 @@
 //! Zero-dependency Beyond-SOTA Content-Addressed Storage (CAS) & Dual-Engine Compression.
 //!
-//! Container (`KCAS` v1 & v2, 28-byte header):
+//! Container (`KCAS` v2, 28-byte header):
 //!   [0..4]   magic            = b"KCAS"
-//!   [4..8]   version          = 1u32 or 2u32 LE (v1 decoded seamlessly)
+//!   [4..8]   version          = 2u32 LE
 //!   [8..12]  flags            = codec (bits 0..3: 0=RAW, 1=KAON-LZ, 2=KAON-DEEP)
 //!   [12..20] uncompressed_len = u64 LE
 //!   [20..28] fnv1a_64         = checksum of uncompressed payload
@@ -29,8 +29,7 @@ use std::fs;
 use std::path::Path;
 
 const MAGIC: &[u8; 4] = b"KCAS";
-const VERSION_V1: u32 = 1;
-const VERSION_V2: u32 = 2;
+const VERSION: u32 = 2;
 const CODEC_MASK: u32 = 0x0F;
 const CODEC_RAW: u32 = 0;
 const CODEC_LZ: u32 = 1;
@@ -955,7 +954,7 @@ pub fn decompress_deep(src: &[u8], expected_len: usize) -> Result<Vec<u8>, Strin
 }
 
 // ---------------------------------------------------------------------------
-// KCAS Container Encoding / Decoding (v1 + v2 Backwards-Compatible)
+// KCAS v2 Container Encoding / Decoding
 // ---------------------------------------------------------------------------
 
 /// Encodes a payload into a checksummed `KCAS` v2 container using the selected `CompressionProfile`.
@@ -990,7 +989,7 @@ pub fn encode_kcas_profile(raw: &[u8], profile: CompressionProfile) -> Vec<u8> {
     let payload = if codec != CODEC_RAW { body.as_slice() } else { raw };
     let mut out = Vec::with_capacity(HEADER_LEN + payload.len());
     out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&VERSION_V2.to_le_bytes());
+    out.extend_from_slice(&VERSION.to_le_bytes());
     out.extend_from_slice(&codec.to_le_bytes());
     out.extend_from_slice(&(raw.len() as u64).to_le_bytes());
     out.extend_from_slice(&checksum.to_le_bytes());
@@ -1008,13 +1007,13 @@ pub fn encode_kcas(raw: &[u8], compress: bool) -> Vec<u8> {
     encode_kcas_profile(raw, profile)
 }
 
-/// Decodes and verifies a `KCAS` v1 or v2 container.
+/// Decodes and verifies a `KCAS` v2 container.
 pub fn decode_kcas(data: &[u8]) -> Result<Vec<u8>, String> {
     if data.len() < HEADER_LEN || &data[0..4] != MAGIC {
         return Err("invalid KCAS header".into());
     }
     let ver = u32::from_le_bytes(data[4..8].try_into().unwrap());
-    if ver != VERSION_V1 && ver != VERSION_V2 {
+    if ver != VERSION {
         return Err(format!("unsupported KCAS version {ver}"));
     }
     let flags = u32::from_le_bytes(data[8..12].try_into().unwrap());
