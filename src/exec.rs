@@ -1194,7 +1194,12 @@ fn split_argv(cmd: &str) -> Vec<String> {
     args
 }
 
-fn run_edge_command(build_dir: &str, edge: &Edge, is_console: bool) -> Result<(i32, String, String), String> {
+fn run_edge_command(
+    build_dir: &str,
+    edge: &Edge,
+    is_console: bool,
+    lithify: Option<&crate::lithify::CacheSession>,
+) -> Result<(i32, String, String, bool), String> {
     if !edge.rspfile.is_empty() {
         let rsp_full = join(build_dir, &edge.rspfile);
         let parent = dirname(&rsp_full);
@@ -1215,7 +1220,18 @@ fn run_edge_command(build_dir: &str, edge: &Edge, is_console: bool) -> Result<(i
     let mut cmd = if !needs_shell(&edge.command) {
         let argv = split_argv(&edge.command);
         if argv.is_empty() {
-            return Ok((0, String::new(), String::new()));
+            return Ok((0, String::new(), String::new(), false));
+        }
+        // Zero-spawn embedded Lithify compiler cache for single-TU compile edges.
+        if !is_console && !edge.generator {
+            if let Some(cache) = lithify {
+                if let Some(res) = cache.try_execute(build_dir, &argv) {
+                    if !edge.rspfile.is_empty() && res.as_ref().is_ok_and(|(c, _, _, _)| *c == 0) {
+                        let _ = fs::remove_file(join(build_dir, &edge.rspfile));
+                    }
+                    return res;
+                }
+            }
         }
         let prog = crate::util::program_path(&argv[0]);
         let mut c = Command::new(prog);
@@ -1235,16 +1251,16 @@ fn run_edge_command(build_dir: &str, edge: &Edge, is_console: bool) -> Result<(i
     let res = if is_console {
         cmd.stdin(Stdio::inherit()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
         let st = cmd.status().map_err(|e| format!("spawn failed: {e}"))?;
-        Ok((st.code().unwrap_or(1), String::new(), String::new()))
+        Ok((st.code().unwrap_or(1), String::new(), String::new(), false))
     } else {
         cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let out = cmd.output().map_err(|e| format!("spawn failed: {e}"))?;
         let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
         let stderr = String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n");
-        Ok((out.status.code().unwrap_or(1), stdout, stderr))
+        Ok((out.status.code().unwrap_or(1), stdout, stderr, false))
     };
 
-    if !edge.rspfile.is_empty() && res.as_ref().is_ok_and(|(c, _, _)| *c == 0) {
+    if !edge.rspfile.is_empty() && res.as_ref().is_ok_and(|(c, _, _, _)| *c == 0) {
         let _ = fs::remove_file(join(build_dir, &edge.rspfile));
     }
     res
@@ -1408,7 +1424,7 @@ pub fn run_build(build_dir: &str, args: &[String]) -> Result<u8, String> {
             if !opt.dry_run {
                 let desc = if e.description.is_empty() { "Regenerating build files" } else { &e.description };
                 println!("[0/1] {desc}");
-                let (code, stdout, stderr) = run_edge_command(build_dir, e, true)?;
+                let (code, stdout, stderr, _) = run_edge_command(build_dir, e, true, None)?;
                 if !stdout.is_empty() {
                     print!("{stdout}");
                 }
@@ -1664,6 +1680,13 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
     } else {
         None
     };
+    let lithify_disabled = std::env::var("LITHIFY_DISABLE").ok().as_deref() == Some("1")
+        || std::env::var("KAON_NO_CACHE").ok().as_deref() == Some("1");
+    let lithify = if lithify_disabled {
+        None
+    } else {
+        Some(crate::lithify::CacheSession::new(None))
+    };
 
     struct Shared {
         ready: BinaryHeap<ReadyItem>,
@@ -1675,6 +1698,7 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
         completed: usize,
         failures: usize,
         cas_hits: usize,
+        lithify_hits: usize,
         cutoff_pruned: usize,
         log: HashMap<String, LogEntry>,
         deps_db: HashMap<String, DepsEntry>,
@@ -1722,6 +1746,7 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
             completed: 0,
             failures: 0,
             cas_hits: 0,
+            lithify_hits: 0,
             cutoff_pruned: 0,
             log,
             deps_db,
@@ -1743,6 +1768,7 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
             let crit_weight = &crit_weight;
             let locally_dirty = &locally_dirty;
             let cas = &cas;
+            let lithify = lithify.as_ref();
 
             s.spawn(move || {
                 let (lock, cvar) = &*shared;
@@ -1879,12 +1905,12 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
                         }
                     }
 
-                    let (code, stdout, stderr) = if cas_hit {
-                        (0, String::new(), String::new())
+                    let (code, stdout, stderr, lithify_hit) = if cas_hit {
+                        (0, String::new(), String::new(), false)
                     } else {
-                        match run_edge_command(build_dir, edge, edge.pool == "console") {
+                        match run_edge_command(build_dir, edge, edge.pool == "console", lithify) {
                             Ok(r) => r,
-                            Err(e) => (1, String::new(), format!("{e}\n")),
+                            Err(e) => (1, String::new(), format!("{e}\n"), false),
                         }
                     };
 
@@ -1953,6 +1979,9 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
                     if cas_hit {
                         st.cas_hits += 1;
                     }
+                    if lithify_hit {
+                        st.lithify_hits += 1;
+                    }
                     if !edge.pool.is_empty() {
                         if let Some(c) = st.active_pools.get_mut(&edge.pool) {
                             *c = c.saturating_sub(1);
@@ -1964,7 +1993,13 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
                     } else {
                         edge.description.as_str()
                     };
-                    let tag = if cas_hit { " [CAS]" } else { "" };
+                    let tag = if cas_hit {
+                        " [CAS]"
+                    } else if lithify_hit {
+                        " [CACHE]"
+                    } else {
+                        ""
+                    };
                     if is_tty && clean_stdout.is_empty() && stderr.is_empty() && code == 0 && !opt.verbose {
                         print!("\r\x1b[2K[{step_num}/{runnable_total}] {label}{tag}");
                         let _ = std::io::stdout().flush();
@@ -1988,7 +2023,7 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
                             ts_us,
                             dur_us,
                             tid,
-                            cas_hit,
+                            cas_hit: cas_hit || lithify_hit,
                         });
                     }
 
@@ -2028,17 +2063,21 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
         println!();
     }
 
+    if let Some(ref l) = lithify {
+        l.flush_stats();
+    }
     let st = shared.0.lock().unwrap();
     let _ = save_build_log(build_dir, &st.log);
     let _ = save_deps_db(build_dir, &st.deps_db);
     if let Some(ref trace_path) = opt.trace_file {
         write_perfetto_trace(trace_path, &st.traces)?;
     }
-    if st.cas_hits > 0 || st.cutoff_pruned > 0 {
+    if st.cas_hits > 0 || st.lithify_hits > 0 || st.cutoff_pruned > 0 {
         println!(
-            "kaon: built {} step(s) in {:.2}s (CAS hits: {}, early-cutoff pruned: {})",
+            "kaon: built {} step(s) in {:.2}s (cache hits: {}, CAS hits: {}, early-cutoff pruned: {})",
             st.completed,
             build_start.elapsed().as_secs_f32(),
+            st.lithify_hits,
             st.cas_hits,
             st.cutoff_pruned
         );

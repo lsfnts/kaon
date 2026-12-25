@@ -1,8 +1,9 @@
 # Kaon
 
-Kaon is a single-binary, zero-dependency Rust 2024 meta-build system and native Shuriken-in-Rust build executor
+Kaon is a single-binary, zero-dependency Rust 2024 meta-build system, native Shuriken-in-Rust build executor,
+embedded Lithify compiler cache, polyglot C/C++/build formatter, and built-in C/C++ & build LSP
 for C, C++, Objective-C/C++, and Rust projects (`kaon.build` or `meson.build`, Meson 1.13.1 language).
-It needs no Python and no external `ninja` or `shuriken` binary.
+It needs no Python, no external `ninja` or `shuriken`, no external `lithify`, no `clang-format`, and no `clice`/`clangd`.
 
 ```
 cd my-project
@@ -27,11 +28,12 @@ kaon doctor build --hygiene --repro  # static, depfile hygiene, and reproducibil
 kaon clean build                 # remove built artifacts and object folders
 kaon watch build --test          # native OS-event watcher (ReadDirectoryChangesW / inotify)
 kaon ide -C build                # sync compile_commands.json & rust-project.json to project root
-kaon fmt [--check]               # canonical formatter for kaon.build / meson.build
-kaon lsp                         # built-in stdio JSON-RPC 2.0 Language Server
+kaon cache [stats|explain|gc|clear|-- CMD] # built-in zero-spawn Lithify compiler cache
+kaon fmt [--check] [--style=google|llvm|webkit|allman] [--sort-includes] [PATH...] # C/C++/ObjC + build formatter
+kaon lsp                         # built-in polyglot C/C++ & kaon.build Language Server (no clice/clangd)
 ```
 
-`kaon --help` lists all options. Set `KAON_EXTERNAL_SHURIKEN=1` to delegate to an external `shuriken` binary.
+`kaon --help` lists all options. Set `KAON_EXTERNAL_SHURIKEN=1` to delegate to an external `shuriken` binary, or `LITHIFY_DISABLE=1` / `KAON_NO_CACHE=1` to bypass the embedded compiler cache.
 
 ## Differences from Meson
 
@@ -86,11 +88,13 @@ This works as with SCons: there is no step to set anything up, and what you don'
 - Folders inside of the project work too. `-C FOLDER`, or being in a build folder, uses that one. Cross builds need
   `kaon setup --cross-file`.
 
-## Compiler cache
+## Embedded Lithify compiler cache
 
-If `lithify` is in `PATH`, Kaon compiles C, C++, Objective-C and Rust through it, without any setup. For all but Rust,
-`sccache` and `ccache` are next in line. A compiler that you name yourself, in `CC`, `CXX`, `RUSTC` or a machine file, is
-used as it is: write `CC="lithify clang"` to have both. `LITHIFY_DISABLE=1` turns the cache off for one build.
+Kaon embeds Lithify directly in-process inside its native build executor (`src/lithify.rs`), eliminating wrapper process
+spawns and sharing an L0 RAM header-hash table across all parallel build workers. Direct-mode manifests (`kmf1`),
+comment-insensitive hashing, compressed `KCAS` storage, and depfile synthesis run automatically on every compile edge.
+Inspect or manage the cache with `kaon cache stats`, `kaon cache explain <cmd>`, `kaon cache gc`, or `kaon cache clear`.
+Set `LITHIFY_DISABLE=1` or `KAON_NO_CACHE=1` to bypass caching, or `LITHIFY_EXTERNAL=1` to use an external `lithify` binary.
 
 ## What it has
 

@@ -258,7 +258,19 @@ impl Compiler {
                 ("c" | "objc", false) => &["cc", "gcc", "clang"],
                 (_, false) => &["c++", "g++", "clang++"],
             };
-            let launcher = DEFAULT_LAUNCHERS.iter().find(|l| which(l).is_some());
+            // Kaon embeds Lithify directly in-process inside `exec.rs` (zero wrapper spawn overhead).
+            // Only prepend an external launcher if explicitly requested via LITHIFY_EXTERNAL=1 or
+            // for non-Lithify launchers (sccache/ccache) when embedded cache is disabled.
+            let use_external_lithify = std::env::var("LITHIFY_EXTERNAL").ok().as_deref() == Some("1");
+            let embedded_disabled = std::env::var("LITHIFY_DISABLE").ok().as_deref() == Some("1")
+                || std::env::var("KAON_NO_CACHE").ok().as_deref() == Some("1");
+            let launcher = DEFAULT_LAUNCHERS.iter().find(|&&l| {
+                if l == "lithify" {
+                    use_external_lithify && which(l).is_some()
+                } else {
+                    embedded_disabled && which(l).is_some()
+                }
+            });
             names
                 .iter()
                 .filter(|n| which(n).is_some())

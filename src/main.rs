@@ -2,6 +2,7 @@
 
 mod backend;
 mod cas;
+mod cpp_index;
 mod cpp_modules;
 mod exec;
 mod fmt;
@@ -9,6 +10,7 @@ mod funcs;
 mod interp;
 mod introspect;
 mod json;
+mod lithify;
 mod lsp;
 mod machine_file;
 mod options;
@@ -58,7 +60,8 @@ With build folders of your own:
        kaon clean [-C BUILD_FOLDER] [--dry-run]
        kaon watch [-C BUILD_FOLDER] [--test] [--affected] [--poll] [--interval MS] [--once]
        kaon ide [-C BUILD_FOLDER]
-       kaon fmt [--check] [FILE_OR_DIR...]
+       kaon fmt [--check] [--style=google|llvm|webkit|allman] [--sort-includes] [FILE_OR_DIR...]
+       kaon cache [stats [--json] | explain CMD... | gc | clear | -- CMD...]
        kaon lsp
 
 setup options:
@@ -107,7 +110,7 @@ fn main() -> ExitCode {
 
 fn dispatch(args: &[String]) -> Result<u8, String> {
     // These don't work on a build folder that could be found here.
-    let others = ["setup", "diff", "fmt", "lsp", "regenerate", "exec", "copy", "--version", "-V", "--help", "-h", "help"];
+    let others = ["setup", "diff", "fmt", "cache", "lsp", "regenerate", "exec", "copy", "--version", "-V", "--help", "-h", "help"];
     if args.first().is_some_and(|a| others.contains(&a.as_str())) {
         return command(args);
     }
@@ -133,6 +136,7 @@ fn command(args: &[String]) -> Result<u8, String> {
         Some("watch") => runner::watch(&args[1..]),
         Some("ide") => runner::ide(&args[1..]),
         Some("fmt") => fmt::fmt_cmd(&args[1..]),
+        Some("cache") => lithify::cache_cmd(&args[1..]),
         Some("lsp") => lsp::run_lsp(),
         Some("regenerate") if args.len() == 2 => {
             let build = absolute(&args[1]);
