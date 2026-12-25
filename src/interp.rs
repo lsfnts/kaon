@@ -2,6 +2,7 @@
 
 use crate::options::{OptKind, OptValue, Options};
 use crate::parse::{self, Args, BinOp, Expr, ExprKind, Stmt};
+use crate::rustc::Rustc;
 use crate::toolchain::*;
 use crate::util::*;
 use crate::value::*;
@@ -54,6 +55,9 @@ impl Kw {
     pub fn take(&mut self, name: &str) -> Option<Value> {
         let i = self.map.iter().position(|(k, _)| k == name)?;
         Some(self.map.remove(i).1)
+    }
+    pub fn set(&mut self, name: &str, v: Value) {
+        self.map.push((name.into(), v));
     }
     pub fn list(&mut self, name: &str) -> Vec<Value> {
         self.take(name).map(|v| v.flatten()).unwrap_or_default()
@@ -108,6 +112,9 @@ pub fn str_of(v: &Value, what: &str) -> R<String> {
     }
 }
 
+/// The exit code of a check with `run()` whose program didn't compile.
+pub const NOT_COMPILED: i32 = i32::MIN;
+
 pub struct PostScript {
     pub cmd: Vec<String>,
 }
@@ -127,6 +134,7 @@ pub struct Interp {
     pub project_dir: String,
     pub vars: HashMap<String, Value>,
     pub compilers: BTreeMap<&'static str, Rc<Compiler>>,
+    pub rust: Option<Rc<Rustc>>,
     pub machine: Rc<Machine>,
     pub build_machine: Rc<Machine>,
     pub cross: bool,
@@ -157,6 +165,7 @@ pub struct Interp {
     pub program_cache: HashMap<String, Rc<Program>>,
     pub files_read: Vec<String>,
     pub verbose: bool,
+    pub warned_install: bool,
 }
 
 pub fn feature(name: &str, state: &str) -> Value {
@@ -470,6 +479,7 @@ impl Interp {
             Value::Str(s) => return string_method(s, name, &args),
             Value::Meson => return self.meson_method(name, args, kw),
             Value::Compiler(c) => return self.compiler_method(&c.clone(), name, args, kw),
+            Value::Rustc(r) => return self.rustc_method(&r.clone(), name, args, kw),
             Value::Module(m) => return self.module_method(m, name, args, kw),
             Value::Int(i) => match name {
                 "is_even" => Value::Bool(i % 2 == 0),
@@ -603,7 +613,7 @@ impl Interp {
                 "returncode" => Value::Int(i64::from(o.code)),
                 "stdout" => o.out.as_str().into(),
                 "stderr" => o.err.as_str().into(),
-                "compiled" => Value::Bool(true),
+                "compiled" => Value::Bool(o.code != NOT_COMPILED),
                 _ => bail!("the result of a command has no method `{name}`"),
             },
             Value::Program(p) => match name {
@@ -624,7 +634,8 @@ impl Interp {
                 "path" => join(&self.build, &t.output()).into(),
                 "name" => t.name.as_str().into(),
                 "found" => Value::Bool(true),
-                "private_dir_include" => Value::Include(Rc::new(IncludeDirs {
+                "extract_all_objects" => Value::Objects(t.clone(), kw.bool("recursive", true)?),
+                "private_dir_include" =>Value::Include(Rc::new(IncludeDirs {
                     curdir: String::new(),
                     dirs: vec![join(&self.build, &t.private_dir())],
                     system: false,
@@ -801,9 +812,10 @@ impl Interp {
             "get_compiler" => {
                 kw.ignore(&["native"]);
                 let l = str_arg(0)?;
-                match self.compilers.get(l.as_str()) {
-                    Some(c) => Value::Compiler(c.clone()),
-                    None => bail!("the project doesn't use the language `{l}`"),
+                match (self.compilers.get(l.as_str()), &self.rust) {
+                    (Some(c), _) => Value::Compiler(c.clone()),
+                    (_, Some(r)) if l == "rust" => Value::Rustc(r.clone()),
+                    _ => bail!("the project doesn't use the language `{l}`"),
                 }
             }
             "get_external_property" | "has_external_property" | "get_cross_property" => {
@@ -821,7 +833,11 @@ impl Interp {
                 self.post.push(PostScript { cmd });
                 Value::Void
             }
-            "add_devenv" => Value::Void,
+            "add_devenv" | "add_dist_script" => Value::Void,
+            "add_install_script" => {
+                self.warn_install();
+                return Ok(Value::Void);
+            }
             "override_dependency" => {
                 arity(name, &args, 2, 2)?;
                 kw.ignore(&["static", "native"]);
@@ -853,6 +869,7 @@ impl Interp {
                 Value::Program(p) if p.cmd.is_empty() => bail!("the program `{}` wasn't found", p.name),
                 Value::Program(p) => out.extend(p.cmd.iter().cloned()),
                 Value::Compiler(c) => out.extend(c.cmd.iter().cloned()),
+                Value::Rustc(r) => out.extend(r.cmd.iter().cloned()),
                 v => bail!("a command that runs now can't have {}", v.type_name()),
             }
         }

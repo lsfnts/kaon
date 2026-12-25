@@ -1,5 +1,7 @@
 //! Writes `build.shuriken` and `compile_commands.json`.
 
+mod rust;
+
 use crate::interp::*;
 use crate::toolchain::*;
 use crate::util::*;
@@ -169,6 +171,8 @@ pub struct Backend<'a> {
     i: &'a Interp,
     out: String,
     compile_db: Vec<Json>,
+    /// Rust crates, for `rust-project.json`.
+    crates: Vec<Json>,
     ar: Option<Archiver>,
     /// Objects of each static library.
     archives: Vec<(String, Vec<String>)>,
@@ -185,6 +189,7 @@ pub fn write(i: &Interp, kaon: &str) -> R<()> {
         i,
         out: String::with_capacity(1 << 22),
         compile_db: vec![],
+        crates: vec![],
         ar: None,
         archives: vec![],
         all: vec![],
@@ -192,6 +197,7 @@ pub fn write(i: &Interp, kaon: &str) -> R<()> {
         outputs: HashSet::new(),
     };
     b.rules(kaon)?;
+    b.rust_rules();
     for t in &i.targets {
         match t {
             AnyTarget::Build(t) => b.build_target(t)?,
@@ -249,7 +255,8 @@ impl Backend<'_> {
             )
             .unwrap();
         }
-        if self.i.targets.iter().any(|t| matches!(t, AnyTarget::Build(t) if t.kind == Kind::Static)) {
+        let needs_ar = |t: &AnyTarget| matches!(t, AnyTarget::Build(t) if t.kind == Kind::Static && t.rust.is_none());
+        if self.i.targets.iter().any(needs_ar) {
             let ar = self.archiver()?;
             let cmd = escape(&command(&ar.cmd));
             // `ar` only adds to a library: what is no longer part of it has to go first. On Windows, Kaon deletes the
@@ -294,7 +301,8 @@ impl Backend<'_> {
         if help.contains("[D]") {
             flags.push('D');
         }
-        if help.contains("[T]") && !self.i.machine.darwin() {
+        // Without copies of the objects, but rustc can't put such a library into its own.
+        if help.contains("[T]") && !self.i.machine.darwin() && self.i.rust.is_none() {
             flags.push('T');
         }
         Ok(Archiver { cmd, flags })
@@ -487,7 +495,15 @@ impl Backend<'_> {
             }
         }
         objects.extend(t.objects.iter().map(|o| self.i.from_build(o)));
-        if t.kind == Kind::Static {
+        for (o, all) in &t.extracted {
+            if o.rust.is_some() {
+                bail!("`{}` can't use the objects of `{}`, as that is a Rust target", t.name, o.name);
+            }
+            // What a target compiles itself is in its own folder.
+            let own = o.private_dir() + "/";
+            objects.extend(self.all_objects(o)?.into_iter().filter(|f| *all || f.starts_with(&own)));
+        }
+        if t.kind == Kind::Static && t.rust.is_none() {
             // An archive can't have archives in it, so it gets their objects.
             for l in &t.link_whole {
                 objects.extend(self.all_objects(l)?);
@@ -496,8 +512,8 @@ impl Backend<'_> {
         files.extend(t.sources.iter().cloned());
         let mut pch_done = HashSet::new();
         for f in &files {
-            let Some(lang) = lang_of(&f.path) else { continue };
-            let c = self.compiler(lang, &f.path)?;
+            let Some(lang) = lang_of(&f.path).filter(|l| *l != "rust") else { continue };
+            let c =self.compiler(lang, &f.path)?;
             if !args.contains_key(lang) {
                 let text = escape(&command(&self.compile_args(t, &c, use_pch && lang != "asm")));
                 args.insert(lang, (c.clone(), text));
@@ -546,11 +562,22 @@ impl Backend<'_> {
             self.compile_db.push(json!({"directory": self.i.build, "command": full, "file": src, "output": obj}));
             objects.push(obj);
         }
+        // The same object may come from several others.
+        let mut seen = HashSet::new();
+        objects.retain(|o| seen.insert(o.clone()));
         self.objects.insert(Rc::as_ptr(t), Rc::new(objects.clone()));
 
         let out = t.output();
         if t.build_by_default {
             self.all.push(out.clone());
+        }
+        if t.rust.is_some() {
+            // The first source is the one that has the others as modules, so one that is listed comes before generated ones.
+            let mut sources: Vec<&File> = files.iter().filter(|f| lang_of(&f.path) == Some("rust")).collect();
+            sources.sort_by_key(|f| f.built && t.sources.iter().any(|s| lang_of(&s.path) == Some("rust") && s != *f));
+            let sources: Vec<String> = sources.into_iter().map(|f| self.i.from_build(f)).collect();
+            objects.extend(libraries);
+            return self.rust_target(t, &sources, &objects, &order);
         }
         if t.kind == Kind::Static {
             let long = paths(&objects).len() > MAX_COMMAND;
@@ -560,6 +587,19 @@ impl Backend<'_> {
             return Ok(());
         }
         self.link(t, &out, &objects, &libraries, &langs)
+    }
+
+    /// The file to link with for using a library. On Windows, shared ones have another for this.
+    fn link_file(&self, l: &Target) -> String {
+        if !self.i.machine.windows() || !matches!(l.kind, Kind::Shared | Kind::Module) {
+            return l.output();
+        }
+        match (&l.rust, &self.i.rust) {
+            (Some(_), Some(r)) if r.msvc() => l.output() + ".lib",
+            // rustc chooses this name.
+            (Some(_), _) => join(&l.subdir, &format!("lib{}.dll.a", stem(&l.filename))),
+            _ => l.output() + ".a",
+        }
     }
 
     /// The objects of a library and of those that are part of it as a whole.
@@ -574,13 +614,9 @@ impl Backend<'_> {
         let i = self.i;
         let mut targets = Vec::new();
         collect_libraries(t, &mut targets);
-        // C++ anywhere needs its compiler for linking.
-        fn has_cpp(i: &Interp, t: &Target) -> bool {
-            let cpp = |f: &str| matches!(lang_of(f), Some("cpp" | "objcpp"));
-            t.sources.iter().any(|f| cpp(&f.path))
-                || t.generated.iter().any(|(c, _)| c.outputs.iter().any(|o| cpp(o)))
-                || t.link_with.iter().chain(&t.link_whole).any(|l| has_cpp(i, l))
-        }
+        // Only Rust knows the format of its own libraries. Those in between have been checked.
+        let rust = targets.iter().chain(&t.link_whole).any(|l| l.rust.as_ref().is_some_and(|r| r.crate_type == "staticlib"));
+        targets.retain(|l| !l.rust_abi());
         let lang = if langs.iter().any(|l| l.ends_with("pp")) || has_cpp(i, t) {
             ["objcpp", "cpp"].into_iter().find(|l| langs.contains(l)).unwrap_or("cpp")
         } else {
@@ -616,7 +652,7 @@ impl Backend<'_> {
                 } else if mac {
                     a.add([format!("-Wl,-install_name,@rpath/{}", t.filename)]);
                 } else {
-                    let import = join(&t.subdir, &format!("{}.a", t.filename));
+                    let import = self.link_file(t);
                     a.add([format!("-Wl,--out-implib={import}")]);
                     implicit.push(import);
                 }
@@ -624,9 +660,6 @@ impl Backend<'_> {
             _ if t.pie.unwrap_or(self.opt(t, "b_pie") == "true") => a.add(["-pie"]),
             _ => {}
         }
-        let dep_file = |l: &Target| {
-            if win && matches!(l.kind, Kind::Shared | Kind::Module) { l.output() + ".a" } else { l.output() }
-        };
         if !t.link_whole.is_empty() {
             let whole: Vec<String> = t.link_whole.iter().map(|l| l.output()).collect();
             if mac {
@@ -641,7 +674,7 @@ impl Backend<'_> {
         a.add(i.project_link_args.get(&(t.subproject.clone(), c.lang)).unwrap_or(&empty));
         a.add(i.global_link_args.get(c.lang).unwrap_or(&empty));
         a.add(i.opts.list(&format!("{}_link_args", c.lang)));
-        let internal: Vec<String> = targets.iter().map(|l| dep_file(l)).collect();
+        let internal: Vec<String> = targets.iter().map(|l| self.link_file(l)).collect();
         // Shared libraries of the build are found next to the program that uses them.
         let mut rpaths: Vec<String> = Vec::new();
         for l in targets.iter().filter(|l| matches!(l.kind, Kind::Shared | Kind::Module) && !win) {
@@ -655,21 +688,13 @@ impl Backend<'_> {
         a.add(&internal);
         a.add(libs);
         a.add(&t.link_args);
-        // Libraries of the system: the target's, then those of the static libraries in it.
-        fn deps(t: &Target, out: &mut Vec<Rc<Dep>>) {
-            for d in &t.deps {
-                if !out.iter().any(|o| Rc::ptr_eq(o, d)) {
-                    out.push(d.clone());
-                }
-            }
-            for l in t.link_with.iter().chain(&t.link_whole).filter(|l| l.kind == Kind::Static) {
-                deps(l, out);
-            }
-        }
         let mut all_deps = Vec::new();
-        deps(t, &mut all_deps);
+        external_deps(t, &mut all_deps);
         for d in &all_deps {
             a.add_link(&d.link_args);
+        }
+        if let Some(r) = i.rust.as_ref().filter(|_| rust) {
+            a.add_link(r.native_libs(&join(&i.private, "check"))?);
         }
         if win {
             let sub = t.win_subsystem.split(',').next().unwrap();
@@ -937,6 +962,9 @@ impl Backend<'_> {
                 }
                 let mut dirs = Vec::new();
                 shared(exe, &i.build, &mut dirs);
+                if let Some(r) = i.rust.as_ref().filter(|_| self.dynamic_std(exe)) {
+                    dirs.push(r.lib_dir.replace('/', "\\"));
+                }
                 if !dirs.is_empty() {
                     let own = env.iter().position(|(k, _)| k.eq_ignore_ascii_case("PATH")).map(|n| env.remove(n).1);
                     dirs.push(own.or(std::env::var("PATH").ok()).unwrap_or_default());
@@ -998,6 +1026,7 @@ impl Backend<'_> {
         .unwrap();
 
         self.remove_stale_archives()?;
+        self.write_rust_project()?;
         write_if_changed(&join(&i.build, "compile_commands.json"), &format!("{:#}\n", Json::Array(self.compile_db)))?;
         // Always written, as its time stamp says when this was done.
         let p = join(&i.build, "build.shuriken");
@@ -1040,6 +1069,26 @@ fn collect_libraries(t: &Rc<Target>, out: &mut Vec<Rc<Target>>) {
     for l in &t.link_whole {
         collect_libraries(l, out);
     }
+}
+
+/// Libraries of the system: the target's, then those of the static libraries in it.
+fn external_deps(t: &Target, out: &mut Vec<Rc<Dep>>) {
+    for d in &t.deps {
+        if !out.iter().any(|o| Rc::ptr_eq(o, d)) {
+            out.push(d.clone());
+        }
+    }
+    for l in t.link_with.iter().chain(&t.link_whole).filter(|l| l.kind == Kind::Static) {
+        external_deps(l, out);
+    }
+}
+
+/// Whether there is C++ anywhere in a target, which then needs its compiler for linking.
+fn has_cpp(i: &Interp, t: &Target) -> bool {
+    let cpp = |f: &str| matches!(lang_of(f), Some("cpp" | "objcpp"));
+    t.sources.iter().any(|f| cpp(&f.path))
+        || t.generated.iter().any(|(c, _)| c.outputs.iter().any(|o| cpp(o)))
+        || t.link_with.iter().chain(&t.link_whole).any(|l| has_cpp(i, l))
 }
 
 /// A command that runs another with an environment, or with its input or output in a file.

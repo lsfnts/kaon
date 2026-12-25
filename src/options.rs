@@ -148,6 +148,13 @@ impl Options {
             add(&format!("{l}_link_args"), list(), "Extra linker arguments");
             add(&format!("{l}_std"), (OptKind::Str, text("none")), "Language standard");
         }
+        add("rust_args", list(), "Extra arguments for rustc");
+        add("rust_link_args", list(), "Extra linker arguments for Rust programs and shared libraries");
+        add("rust_std", (combo(&["none", "2015", "2018", "2021", "2024"]), text("none")), "Rust edition");
+        add("rust_panic", (combo(&["none", "unwind", "abort"]), text("none")), "What a panic does");
+        add("rust_overflow_checks", flag(false), "Check for integer overflows at run time");
+        add("rust_codegen_units", (OptKind::Int(Some(0), None), OptValue::Int(0)), "Parts a crate is compiled in");
+        add("rust_dynamic_std", flag(false), "Use the shared version of Rust's standard library");
         // Kaon doesn't install, but projects ask for these folders, for example to put them in a header.
         for (name, dir) in [
             ("bindir", "bin"),

@@ -93,7 +93,7 @@ impl Cache {
         }
     }
 
-    fn get(&self, key: &str) -> Option<Output> {
+    pub fn get(&self, key: &str) -> Option<Output> {
         let find = |m: &Map<String, Json>| {
             let v = m.get(key)?;
             Some(Output {
@@ -108,7 +108,7 @@ impl Cache {
         hit
     }
 
-    fn put(&self, key: &str, o: &Output) {
+    pub fn put(&self, key: &str, o: &Output) {
         let map = if o.code == 0 { &self.shared } else { &self.local };
         map.borrow_mut().insert(key.to_string(), json!([o.code, o.out, o.err]));
         *self.changed.borrow_mut() = true;
@@ -168,6 +168,7 @@ pub fn lang_of(file: &str) -> Option<&'static str> {
         "cpp" | "cc" | "cxx" | "c++" | "C" | "cppm" | "ixx" => "cpp",
         "m" => "objc",
         "mm" => "objcpp",
+        "rs" => "rust",
         // Assembly and LLVM's IR are compiled by the C compiler, or else the C++ one.
         "s" | "S" | "sx" | "ll" => "asm",
         _ => return None,
@@ -179,7 +180,7 @@ pub fn is_object(f: &str) -> bool {
 }
 
 pub fn is_library(f: &str) -> bool {
-    matches!(ext(f), "a" | "lib" | "so" | "dylib" | "dll")
+    matches!(ext(f), "a" | "lib" | "so" | "dylib" | "dll" | "rlib")
 }
 
 impl Compiler {

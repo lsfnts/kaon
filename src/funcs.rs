@@ -2,6 +2,7 @@
 
 use crate::interp::*;
 use crate::options::*;
+use crate::rustc::Rustc;
 use crate::toolchain::*;
 use crate::util::*;
 use crate::value::*;
@@ -10,9 +11,9 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 fn lang(name: &str) -> R<&'static str> {
-    match LANGS.iter().find(|l| **l == name) {
+    match LANGS.iter().chain(&["rust"]).find(|l| **l == name) {
         Some(l) => Ok(l),
-        None => bail!("Kaon doesn't support the language `{name}`, only {}", LANGS.join(", ")),
+        None => bail!("Kaon doesn't support the language `{name}`, only {} and rust", LANGS.join(", ")),
     }
 }
 
@@ -130,7 +131,8 @@ impl Interp {
                     Some("fs") => Value::Module("fs"),
                     Some("python") => Value::Module("python"),
                     Some("windows") => Value::Module("windows"),
-                    Some(m) => bail!("Kaon doesn't have the module `{m}`, only fs, python and windows"),
+                    Some("rust" | "unstable-rust") => Value::Module("rust"),
+                    Some(m) => bail!("Kaon doesn't have the module `{m}`, only fs, python, rust and windows"),
                     None => bail!("import() needs a name"),
                 }
             }
@@ -267,6 +269,7 @@ impl Interp {
                 d.sources = custom;
                 d.link_with = target_list(libs, "link_with")?;
                 d.link_whole = target_list(kw.list("link_whole"), "link_whole")?;
+                d.sources.extend(kw.list("objects"));
                 for v in kw.list("sources") {
                     d.sources.push(match v {
                         Value::Str(_) => Value::File(Rc::new(self.source_file(&v)?)),
@@ -403,33 +406,15 @@ impl Interp {
                     None => flat[1].clone(),
                 }];
                 cmd.extend(kw.list("args"));
-                let mut suites = kw.strs("suite")?;
-                if suites.is_empty() {
-                    suites.push(String::new());
-                }
-                let env = kw.take("env").map(|e| self.env_of(&e)).transpose()?.map(|e| e.resolve());
-                self.tests.push(Test {
-                    name: str_of(&flat[0], "test(): the name")?,
-                    suites,
-                    cmd,
-                    env: env.unwrap_or_default(),
-                    workdir: kw.str("workdir")?.unwrap_or_default(),
-                    timeout: kw.int("timeout", 30)?,
-                    should_fail: kw.bool("should_fail", false)?,
-                    parallel: kw.bool("is_parallel", true)?,
-                    priority: kw.int("priority", 0)?,
-                    depends: kw.list("depends"),
-                });
-                if let Some(p) = kw.str("protocol")?
-                    && p != "exitcode"
-                {
-                    bail!("test(): Kaon only supports the protocol `exitcode`, not `{p}`");
-                }
-                kw.ignore(&["verbose"]);
+                self.add_test(str_of(&flat[0], "test(): the name")?, cmd, &mut kw)?;
                 Value::Void
             }
             "install_data" | "install_headers" | "install_man" | "install_subdir" | "install_symlink"
-            | "install_emptydir" | "generator" | "vcs_tag" | "benchmark" | "both_libraries" | "jar"
+            | "install_emptydir" => {
+                self.warn_install();
+                return Ok(Value::Void);
+            }
+            "generator" | "vcs_tag" | "benchmark" | "both_libraries" | "jar"
             | "structured_sources" | "add_test_setup" => bail!("Kaon doesn't support {name}() yet"),
             _ => bail!("unknown function `{name}`"),
         };
@@ -504,7 +489,15 @@ impl Interp {
 
     pub fn add_language(&mut self, name: &str) -> R<()> {
         let l = lang(name)?;
-        if self.compilers.contains_key(l) {
+        if self.compilers.contains_key(l) || l == "rust" && self.rust.is_some() {
+            return Ok(());
+        }
+        if l == "rust" {
+            let c = self.compilers.values().next().cloned();
+            let given = self.binaries.get("rust").cloned();
+            let r = Rustc::detect(given, c.as_deref(), self.cross, &self.cache)?;
+            self.log(format!("Rust compiler: {} ({}, target {})", crate::paint(&r.cmd[0], 1), r.version, r.target));
+            self.rust = Some(Rc::new(r));
             return Ok(());
         }
         let given = self.binaries.get(l).cloned();
@@ -535,7 +528,12 @@ impl Interp {
             }
             self.machine = Rc::new(m);
         }
+        let first = self.compilers.is_empty();
         self.compilers.insert(l, Rc::new(c));
+        if first && self.rust.take().is_some() {
+            // Which target Rust builds for depends on this compiler.
+            self.add_language("rust")?;
+        }
         Ok(())
     }
 
@@ -620,6 +618,7 @@ impl Interp {
             }
         }
         self.log(format!("Project: {} {version}", crate::paint(&name, 1)));
+        names.sort_by_key(|n| n == "rust");
         for l in names {
             self.add_language(&l)?;
         }
@@ -986,7 +985,7 @@ impl Interp {
             bail!("{what}: `{n}` isn't the name of an environment variable");
         }
         let env = kw.take("env").map(|e| self.env_of(&e)).transpose()?.map(|e| e.resolve());
-        self.no_install(kw)?;
+        let install = self.no_install(kw)?;
         let c = Rc::new(Custom {
             name: name.unwrap_or_else(|| outputs[0].clone()),
             subdir: self.subdir.clone(),
@@ -998,7 +997,8 @@ impl Interp {
             depends: kw.list("depends"),
             depend_env,
             always_stale: kw.bool("build_always_stale", false)?,
-            build_by_default: kw.bool("build_by_default", false)?,
+            // What would be installed is built.
+            build_by_default: kw.bool("build_by_default", install)?,
             capture: kw.bool("capture", false)?,
             feed: kw.bool("feed", false)?,
             console: kw.bool("console", false)?,
@@ -1010,13 +1010,20 @@ impl Interp {
         Ok(c)
     }
 
-    /// Installing isn't supported: accept only what doesn't ask for it.
-    fn no_install(&self, kw: &mut Kw) -> R<()> {
-        if kw.bool("install", false)? {
-            bail!("{}: Kaon can't install yet", kw.what);
+    /// Installing isn't supported, which doesn't change what is built. Returns whether it's asked for.
+    fn no_install(&mut self, kw: &mut Kw) -> R<bool> {
+        let install = kw.bool("install", false)?;
+        kw.ignore(&["install_dir", "install_mode", "install_tag", "install_rpath", "install_vala_targets"]);
+        if install {
+            self.warn_install();
         }
-        kw.ignore(&["install_dir", "install_mode", "install_tag", "install_rpath"]);
-        Ok(())
+        Ok(install)
+    }
+
+    pub fn warn_install(&mut self) {
+        if !std::mem::replace(&mut self.warned_install, true) {
+            self.warn("Kaon doesn't install. The project is built, but what it says about installing has no effect");
+        }
     }
 
     fn build_target(&mut self, kind: Kind, args: Vec<Value>, mut kw: Kw) -> R<Value> {
@@ -1026,38 +1033,22 @@ impl Interp {
         if paths_inside(&name) {
             bail!("the name of a target can't have a folder: `{name}`");
         }
-        let m = self.machine.clone();
-        let win = m.windows();
-        let default_prefix = match kind {
-            Kind::Executable => "",
-            Kind::Shared | Kind::Module if m.system == "cygwin" => "cyg",
-            _ => "lib",
+        let text = |v: Option<Value>| match v {
+            Some(Value::Str(s)) => Some(s.to_string()),
+            _ => None,
         };
-        let default_suffix = match kind {
-            Kind::Executable if win => "exe",
-            Kind::Executable => "",
-            Kind::Static => "a",
-            _ if win => "dll",
-            Kind::Shared if m.darwin() => "dylib",
-            _ => "so",
-        };
-        let text = |v: Option<Value>, default: &str| match v {
-            Some(Value::Str(s)) => s.to_string(),
-            _ => default.to_string(),
-        };
-        let prefix = text(kw.take("name_prefix"), default_prefix);
-        let suffix = text(kw.take("name_suffix"), default_suffix);
-        let filename = format!("{prefix}{name}{}{suffix}", if suffix.is_empty() { "" } else { "." });
+        let (prefix, suffix) = (text(kw.take("name_prefix")), text(kw.take("name_suffix")));
 
         let mut t = Target {
             name,
             kind,
             subdir: self.subdir.clone(),
-            filename,
+            filename: String::new(),
             subproject: self.subproject.clone(),
             sources: vec![],
             generated: vec![],
             objects: vec![],
+            extracted: vec![],
             include_dirs: self.include_list(kw.list("include_directories"))?,
             embed_dirs: self.include_list(kw.list("embed_directories"))?,
             implicit_include: kw.bool("implicit_include_directories", true)?,
@@ -1073,7 +1064,9 @@ impl Interp {
             build_by_default: kw.bool("build_by_default", true)?,
             pic: None,
             pie: None,
+            rust: None,
         };
+        t.args.insert("rust", kw.strs("rust_args")?);
         for l in LANGS {
             t.args.insert(l, kw.strs(&format!("{l}_args"))?);
             let pch = kw.strs(&format!("{l}_pch"))?;
@@ -1125,6 +1118,7 @@ impl Interp {
         for v in kw.list("objects") {
             match v {
                 Value::Str(_) | Value::File(_) => t.objects.push(self.source_file(&v)?),
+                v @ Value::Objects(..) => self.add_source(&mut t, &v)?,
                 v => bail!("`objects` can't have {}", v.type_name()),
             }
         }
@@ -1138,12 +1132,98 @@ impl Interp {
         }
         t.link_whole.extend(target_list(kw.list("link_whole"), "link_whole")?);
         let deps = dep_list(kw.list("dependencies"))?;
+        let (abi, crate_type) = (kw.str("rust_abi")?, kw.str("rust_crate_type")?);
+        let names = match kw.take("rust_dependency_map") {
+            Some(Value::Dict(d)) => d.iter().map(|(k, v)| (k.to_string(), v.display(false))).collect(),
+            Some(v) => bail!("`rust_dependency_map` must be a dictionary, not {}", v.type_name()),
+            None => vec![],
+        };
         kw.end()?;
         let mut seen = Vec::new();
         self.add_deps(&mut t, &deps, &mut seen)?;
 
+        let mut files = t.sources.iter().map(|f| f.path.as_str()).chain(
+            t.generated.iter().flat_map(|(c, n)| {
+                c.outputs.iter().enumerate().filter(|(i, _)| n.is_none_or(|n| n == *i)).map(|(_, o)| o.as_str())
+            }),
+        );
+        if files.any(|f| lang_of(f) == Some("rust")) {
+            let default = match (kind, abi.as_deref()) {
+                (_, Some(a)) if a != "c" && a != "rust" => bail!("`rust_abi` must be c or rust, not `{a}`"),
+                (Kind::Executable, _) => "bin",
+                (Kind::Static, Some("c")) => "staticlib",
+                (Kind::Static, _) => "rlib",
+                (_, Some("c")) => "cdylib",
+                _ => "dylib",
+            };
+            let crate_type = match (kind, crate_type.as_deref()) {
+                (_, None) => default,
+                (Kind::Executable, Some("bin")) => "bin",
+                (Kind::Static, Some("lib" | "rlib")) => "rlib",
+                (Kind::Static, Some("staticlib")) => "staticlib",
+                (Kind::Shared, Some("lib" | "dylib")) => "dylib",
+                (Kind::Shared, Some("cdylib")) => "cdylib",
+                (Kind::Shared, Some("proc-macro")) => "proc-macro",
+                (_, Some(c)) => bail!("{}: this can't be a Rust crate of the type `{c}`", t.name),
+            };
+            t.rust = Some(RustCrate { crate_type: crate_type.into(), names });
+        }
+        self.target_file(&mut t, prefix, suffix);
+        Ok(Value::Target(self.add_target(t)?))
+    }
+
+    /// Names the file that a target makes.
+    fn target_file(&self, t: &mut Target, prefix: Option<String>, suffix: Option<String>) {
+        let m = &self.machine;
+        let win = m.windows();
+        let rust = t.rust.as_ref().map(|r| r.crate_type.as_str());
+        let default_prefix = match t.kind {
+            Kind::Executable => "",
+            // As rustc names them.
+            Kind::Shared if win && rust.is_some() => "",
+            Kind::Shared | Kind::Module if m.system == "cygwin" => "cyg",
+            _ => "lib",
+        };
+        let default_suffix = match t.kind {
+            Kind::Executable if win => "exe",
+            Kind::Executable => "",
+            Kind::Static if rust == Some("rlib") => "rlib",
+            Kind::Static => "a",
+            _ if win => "dll",
+            Kind::Shared if m.darwin() => "dylib",
+            _ => "so",
+        };
+        let prefix = prefix.unwrap_or_else(|| default_prefix.into());
+        let suffix = suffix.unwrap_or_else(|| default_suffix.into());
+        // rustc looks for crates that others use by the names of their files.
+        let name = if t.rust_abi() { t.name.replace(['-', ' ', '.'], "_") } else { t.name.clone() };
+        t.filename = format!("{prefix}{name}{}{suffix}", if suffix.is_empty() { "" } else { "." });
+    }
+
+    fn add_target(&mut self, t: Target) -> R<Rc<Target>> {
+        if t.rust.is_none() {
+            if let Some(l) = t.link_with.iter().chain(&t.link_whole).find(|l| l.rust_abi()) {
+                bail!("only Rust can use the library `{}`. For `{}` to use it, it needs rust_abi: 'c'", l.name, t.name);
+            }
+            if let Some(l) = t.link_whole.iter().find(|l| l.rust.is_some() && t.kind == Kind::Static) {
+                bail!("the Rust library `{}` can't be put into another library. Use link_with", l.name);
+            }
+        } else if t.rust.as_ref().is_some_and(|r| r.crate_type == "proc-macro")
+            && let Some(r) = self.rust.as_ref().filter(|r| r.cmd.len() > r.host_cmd.len())
+            && let Some(l) = t.link_with.iter().chain(&t.link_whole).find(|l| {
+                l.rust.as_ref().is_none_or(|r| r.crate_type != "proc-macro")
+            })
+        {
+            bail!(
+                "the procedural macro `{}` can't use `{}`: that is built for {}, but the macro runs in the compiler",
+                t.name,
+                l.name,
+                r.target
+            );
+        }
         // A static library has the objects of those it's linked with as a whole, as archives can't contain archives.
-        if t.sources.is_empty() && t.generated.is_empty() && t.objects.is_empty() && t.link_whole.is_empty() {
+        let empty = t.sources.is_empty() && t.generated.is_empty() && t.objects.is_empty() && t.extracted.is_empty();
+        if empty && t.link_whole.is_empty() {
             self.warn(format!("the target `{}` has no sources", t.name));
         }
         let out = t.output();
@@ -1156,7 +1236,163 @@ impl Interp {
         }
         let t = Rc::new(t);
         self.targets.push(AnyTarget::Build(t.clone()));
-        Ok(Value::Target(t))
+        Ok(t)
+    }
+
+    /// `rust.test()`: a program with the tests in the source of a library.
+    fn rust_test(&mut self, args: &[Value], kw: &mut Kw) -> R<Value> {
+        let [name, Value::Target(lib)] = args else { bail!("rust.test() needs a name and a Rust target") };
+        let name = str_of(name, "rust.test(): the name")?;
+        if lib.rust.is_none() {
+            bail!("rust.test(): `{}` isn't a Rust target", lib.name);
+        }
+        let mut t = Target {
+            name: name.clone(),
+            kind: Kind::Executable,
+            subdir: self.subdir.clone(),
+            filename: String::new(),
+            subproject: lib.subproject.clone(),
+            sources: lib.sources.clone(),
+            generated: lib.generated.clone(),
+            objects: lib.objects.clone(),
+            extracted: lib.extracted.clone(),
+            include_dirs: vec![],
+            embed_dirs: vec![],
+            implicit_include: false,
+            args: lib.args.clone(),
+            pch: BTreeMap::new(),
+            link_args: lib.link_args.clone(),
+            link_with: lib.link_with.clone(),
+            link_whole: lib.link_whole.clone(),
+            link_depends: vec![],
+            deps: lib.deps.clone(),
+            overrides: lib.overrides.clone(),
+            win_subsystem: "console".into(),
+            build_by_default: false,
+            pic: None,
+            pie: None,
+            rust: Some(RustCrate { crate_type: "bin".into(), names: lib.rust.as_ref().unwrap().names.clone() }),
+        };
+        let rust_args = t.args.entry("rust").or_default();
+        rust_args.push("--test".into());
+        rust_args.extend(kw.strs("rust_args")?);
+        t.link_with.extend(target_list(kw.list("link_with"), "link_with")?);
+        t.link_whole.extend(target_list(kw.list("link_whole"), "link_whole")?);
+        let deps = dep_list(kw.list("dependencies"))?;
+        self.add_deps(&mut t, &deps, &mut Vec::new())?;
+        self.target_file(&mut t, None, None);
+        let exe = self.add_target(t)?;
+        let mut cmd = vec![Value::Target(exe)];
+        cmd.extend(kw.list("args"));
+        self.add_test(name, cmd, kw)?;
+        Ok(Value::Void)
+    }
+
+    fn add_test(&mut self, name: String, cmd: Vec<Value>, kw: &mut Kw) -> R<()> {
+        let mut suites = kw.strs("suite")?;
+        if suites.is_empty() {
+            suites.push(String::new());
+        }
+        let env = kw.take("env").map(|e| self.env_of(&e)).transpose()?.map(|e| e.resolve());
+        self.tests.push(Test {
+            name,
+            suites,
+            cmd,
+            env: env.unwrap_or_default(),
+            workdir: kw.str("workdir")?.unwrap_or_default(),
+            timeout: kw.int("timeout", 30)?,
+            should_fail: kw.bool("should_fail", false)?,
+            parallel: kw.bool("is_parallel", true)?,
+            priority: kw.int("priority", 0)?,
+            depends: kw.list("depends"),
+        });
+        if let Some(p) = kw.str("protocol")?
+            // The programs of these test libraries say with their exit code whether all tests passed.
+            && !matches!(p.as_str(), "exitcode" | "rust" | "gtest")
+        {
+            bail!("test(): Kaon only supports the protocol `exitcode`, not `{p}`");
+        }
+        kw.ignore(&["verbose"]);
+        Ok(())
+    }
+
+    /// `compiler.run()`: compiles a program with `cmd` and runs it. Not from the cache, as it could do anything.
+    fn run_check(&mut self, mut cmd: Vec<String>, suffix: &str, code: &str, kw: &mut Kw) -> R<Value> {
+        let shown = kw.str("name")?;
+        kw.ignore(&["dependencies", "include_directories", "no_builtin_args", "werror", "required"]);
+        if self.cross && !self.binaries.contains_key("exe_wrapper") {
+            bail!("run() can't run programs for another machine without an `exe_wrapper` in the cross file");
+        }
+        let tmp = join(&self.private, "check");
+        mkdir(&tmp)?;
+        let (src, exe) = (format!("{tmp}/run.{suffix}"), format!("{tmp}/run.exe"));
+        std::fs::write(&src, code).map_err(|e| format!("can't write {src}: {e}"))?;
+        cmd.extend([src, "-o".into(), exe.clone()]);
+        let mut o = run(&cmd, &tmp, &[], None)?;
+        if o.code != 0 {
+            o.code = NOT_COMPILED;
+        } else {
+            let wrapper = self.binaries.get("exe_wrapper").cloned().unwrap_or_default();
+            o = run(&wrapper.into_iter().chain([exe.clone()]).collect::<Vec<_>>(), &tmp, &[], None)?;
+        }
+        let _ = std::fs::remove_file(&exe);
+        if let Some(n) = shown {
+            let result = if o.code == NOT_COMPILED { "doesn't compile".into() } else { format!("exit code {}", o.code) };
+            self.log(format!("Checking run \"{n}\": {result}"));
+        }
+        Ok(Value::RunResult(Rc::new(o)))
+    }
+
+    pub fn rustc_method(&mut self, r: &Rc<Rustc>, name: &str, args: Vec<Value>, mut kw: Kw) -> R<Value> {
+        let what = kw.what.clone();
+        let flat: Vec<Value> = args.iter().flat_map(Value::flatten).collect();
+        let list = || flat.iter().map(|v| str_of(v, &what)).collect::<R<Vec<_>>>();
+        let tmp = join(&self.private, "check");
+        let v: Value = match name {
+            "get_id" => "rustc".into(),
+            "version" => r.version.as_str().into(),
+            "cmd_array" => r.cmd.clone().into(),
+            "get_argument_syntax" => if r.msvc() { "msvc" } else { "gcc" }.into(),
+            "get_supported_arguments" | "has_argument" | "has_multi_arguments" | "first_supported_argument" => {
+                let list = list()?;
+                let check = |a: &[String]| r.check("fn main() {}\n", "bin", a, &tmp);
+                if name == "has_multi_arguments" {
+                    Value::Bool(check(&list)?)
+                } else {
+                    let mut good = Vec::new();
+                    for a in list {
+                        if check(std::slice::from_ref(&a))? {
+                            good.push(a);
+                        }
+                    }
+                    match name {
+                        "has_argument" => Value::Bool(!good.is_empty()),
+                        "first_supported_argument" => good.into_iter().take(1).collect::<Vec<_>>().into(),
+                        _ => good.into(),
+                    }
+                }
+            }
+            "compiles" | "links" => {
+                let Some(code) = list()?.into_iter().next() else { bail!("{what} needs code") };
+                let extra = kw.strs("args")?;
+                let shown = kw.str("name")?.unwrap_or_default();
+                let ok = r.check(&code, if name == "links" { "bin" } else { "rlib" }, &extra, &tmp)?;
+                if !shown.is_empty() {
+                    self.log(format!("Checking {name} \"{shown}\": {}", yes_no(ok)));
+                }
+                Value::Bool(ok)
+            }
+            "run" => {
+                let Some(code) = list()?.into_iter().next() else { bail!("{what} needs code") };
+                let mut cmd = r.cmd.clone();
+                cmd.extend(["--crate-type", "bin", "-Dunknown_lints"].map(String::from));
+                cmd.extend(kw.strs("args")?);
+                return self.run_check(cmd, "rs", &code, &mut kw);
+            }
+            _ => bail!("Kaon doesn't support the method `{name}` of the Rust compiler"),
+        };
+        kw.end()?;
+        Ok(v)
     }
 
     fn add_source(&mut self, t: &mut Target, v: &Value) -> R<()> {
@@ -1169,6 +1405,7 @@ impl Interp {
                     t.sources.push(f);
                 }
             }
+            Value::Objects(o, all) => t.extracted.push((o.clone(), *all)),
             Value::Custom(c) => t.generated.push((c.clone(), None)),
             Value::CustomIndex(c, i) => t.generated.push((c.clone(), Some(*i))),
             v => bail!("the sources of `{}` can't have {}", t.name, v.type_name()),
@@ -1417,6 +1654,22 @@ impl Interp {
                 }
                 return Ok(Value::Bool(ok));
             }
+            "run" => {
+                let code = match flat.first() {
+                    Some(Value::File(f)) => read(&self.full_path(f))?,
+                    Some(v) => str_of(v, &what)?,
+                    None => bail!("{what} needs code"),
+                };
+                let mut cmd = c.link_cmd.clone();
+                cmd.extend(base(self, true));
+                cmd.extend(kw.strs("args")?);
+                let suffix = match c.lang {
+                    "objc" => "m",
+                    "objcpp" => "mm",
+                    l => l,
+                };
+                return self.run_check(cmd, suffix, &code, &mut kw);
+            }
             "find_library" => {
                 let (required, look) = kw.required(true)?;
                 let dirs = kw.strs("dirs")?;
@@ -1548,6 +1801,45 @@ impl Interp {
                 Value::Program(Rc::new(Program { name, cmd }))
             }
             ("windows", "compile_resources") => self.compile_resources(&args, &mut kw)?,
+            ("rust", "test") => self.rust_test(&args, &mut kw)?,
+            ("rust", "proc_macro") => {
+                kw.set("rust_crate_type", "proc-macro".into());
+                let flat = args.iter().flat_map(Value::flatten).collect();
+                return self.build_target(Kind::Shared, flat, kw);
+            }
+            ("fs", "copyfile") => {
+                let Some(from) = args.first() else { bail!("{what} needs a file") };
+                let from = self.source_file(from)?;
+                let to = args.get(1).map(|v| str_of(v, &what)).transpose()?;
+                self.no_install(&mut kw)?;
+                let kaon = std::env::current_exe().map_err(|e| e.to_string())?;
+                let kaon = slashes(&kaon.to_string_lossy());
+                let c = Rc::new(Custom {
+                    name: to.clone().unwrap_or_else(|| basename(&from.path).into()),
+                    subdir: self.subdir.clone(),
+                    outputs: vec![to.unwrap_or_else(|| basename(&from.path).into())],
+                    inputs: vec![Value::File(Rc::new(from))],
+                    command: vec![
+                        Value::Program(Rc::new(Program { name: "kaon".into(), cmd: vec![kaon, "copy".into()] })),
+                        "@INPUT@".into(),
+                        "@OUTPUT@".into(),
+                    ],
+                    depfile: None,
+                    depend_files: vec![],
+                    depends: vec![],
+                    depend_env: vec![],
+                    always_stale: false,
+                    build_by_default: false,
+                    capture: false,
+                    feed: false,
+                    console: false,
+                    env: vec![],
+                    description: String::new(),
+                    run_only: false,
+                });
+                self.targets.push(AnyTarget::Custom(c.clone()));
+                Value::Custom(c)
+            }
             _ => bail!("Kaon doesn't support {what}"),
         };
         kw.end()?;

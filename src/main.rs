@@ -7,6 +7,7 @@ mod machine_file;
 mod options;
 mod parse;
 mod runner;
+mod rustc;
 mod toolchain;
 mod util;
 mod value;
@@ -76,6 +77,11 @@ fn dispatch(args: &[String]) -> Result<u8, String> {
             Ok(0)
         }
         Some("exec") => runner::exec(&args[1..]),
+        Some("copy") if args.len() == 3 => {
+            let text = std::fs::read(&args[1]).map_err(|e| format!("can't read {}: {e}", args[1]))?;
+            std::fs::write(&args[2], text).map_err(|e| format!("can't write {}: {e}", args[2]))?;
+            Ok(0)
+        }
         Some("--version" | "-V") => {
             println!("{}", env!("CARGO_PKG_VERSION"));
             Ok(0)
@@ -283,6 +289,7 @@ fn generate(state: &State, build: &str, clear: bool, by_hand: bool) -> Result<()
         project_dir: String::new(),
         vars: HashMap::new(),
         compilers: BTreeMap::new(),
+        rust: None,
         machine: Rc::new(build_machine.clone()),
         build_machine: Rc::new(build_machine),
         cross: !state.cross.is_empty(),
@@ -308,6 +315,7 @@ fn generate(state: &State, build: &str, clear: bool, by_hand: bool) -> Result<()
         program_overrides: HashMap::new(),
         program_cache: HashMap::new(),
         files_read: vec![],
+        warned_install: false,
         verbose: std::env::var("KAON_DEBUG").is_ok(),
     };
     println!("{}", paint(&format!("Kaon {}", env!("CARGO_PKG_VERSION")), 1));
@@ -320,7 +328,8 @@ fn generate(state: &State, build: &str, clear: bool, by_hand: bool) -> Result<()
             ("CXXFLAGS", &["cpp_args"]),
             ("OBJCFLAGS", &["objc_args"]),
             ("OBJCXXFLAGS", &["objcpp_args"]),
-            ("LDFLAGS", &["c_link_args", "cpp_link_args", "objc_link_args", "objcpp_link_args"]),
+            ("RUSTFLAGS", &["rust_args"]),
+            ("LDFLAGS",&["c_link_args", "cpp_link_args", "objc_link_args", "objcpp_link_args"]),
         ] {
             let Ok(v) = std::env::var(var) else { continue };
             for o in opts {

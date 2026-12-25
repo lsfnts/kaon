@@ -257,6 +257,94 @@ fn subprojects() {
     assert!(steps.contains("-std=c17") && steps.contains("-std=c99"));
 }
 
+/// Rust in all kinds of targets, on its own and together with C and C++.
+#[test]
+fn rust() {
+    if !can_build() || !has("rustc") {
+        return;
+    }
+    let p = Project::new(
+        "rust",
+        &[
+            (
+                "meson.build",
+                r#"project('mix', 'rust', 'c', 'cpp', default_options: ['rust_std=2021', 'cpp_std=c++17'])
+rust = import('rust')
+assert(meson.get_compiler('rust').get_id() == 'rustc')
+c_lib = static_library('c-part', 'part.c')
+cpp_lib = static_library('cpp-part', 'part.cpp', link_with: c_lib)
+gen = custom_target(output: 'made.rs', command: [import('python').find_installation(), '-c',
+  'print("pub const MADE: i32 = 5;")'], capture: true)
+macros = rust.proc_macro('make-it', 'macro.rs')
+# Uses C and C++, a macro, and a generated module.
+lib = static_library('my-lib', 'lib.rs', gen, link_with: [cpp_lib, macros],
+  rust_args: ['--cfg', 'with_c'], rust_dependency_map: {'make-it': 'maker'})
+rust.test('unit', lib, suite: 'unit')
+test('exe', executable('exe', 'main.rs', link_with: lib))
+# Rust with the main program in C++, in one target.
+test('mixed', executable('mixed', 'mixed.rs', 'mixed.cpp'))
+# Rust for C, as a static and as a shared library.
+for_c = static_library('for_c', 'for_c.rs', link_with: c_lib, rust_abi: 'c')
+test('static-in-c', executable('static-in-c', 'use.c', link_with: for_c))
+shared = shared_library('for_c_shared', 'for_c.rs', link_with: c_lib, rust_abi: 'c')
+test('shared-in-c', executable('shared-in-c', 'use.c', link_with: shared))
+# A shared library for Rust, which shares the standard library.
+dyn = shared_library('dyn', 'dyn.rs')
+test('dylib', executable('use-dyn', 'use_dyn.rs', link_with: dyn))
+"#,
+            ),
+            ("part.c", "int c_part(void) { return 1; }\n"),
+            (
+                "part.cpp",
+                "#include <string>\nextern \"C\" int c_part(void);\n\
+                 extern \"C\" int cpp_part(const char *s) { return (int) std::string(s).size() + c_part(); }\n",
+            ),
+            (
+                "macro.rs",
+                "extern crate proc_macro;\nuse proc_macro::TokenStream;\n#[proc_macro]\n\
+                 pub fn seven(_: TokenStream) -> TokenStream { \"7\".parse().unwrap() }\n",
+            ),
+            (
+                "lib.rs",
+                "#[path = \"build/made.rs\"]\nmod made;\n#[cfg(with_c)]\nextern \"C\" { fn cpp_part(s: *const std::ffi::c_char) -> i32; }\n\
+                 pub fn sum() -> i32 { unsafe { cpp_part(c\"abc\".as_ptr()) + made::MADE + maker::seven!() } }\n\
+                 pub fn env() -> &'static str { option_env!(\"KAON_TEST\").unwrap_or(\"unset\") }\n\
+                 #[test]\nfn adds() { assert_eq!(sum(), 16); }\n",
+            ),
+            ("main.rs", "fn main() { println!(\"{} {}\", my_lib::sum(), my_lib::env()); assert_eq!(my_lib::sum(), 16); }\n"),
+            (
+                "mixed.rs",
+                "extern \"C\" { fn from_cpp() -> i32; }\nfn main() { assert_eq!(unsafe { from_cpp() }, 3); }\n",
+            ),
+            ("mixed.cpp", "#include <vector>\nextern \"C\" int from_cpp() { return (int) std::vector<int>(3).size(); }\n"),
+            (
+                "for_c.rs",
+                "extern \"C\" { fn c_part() -> i32; }\n#[no_mangle]\n\
+                 pub extern \"C\" fn answer() -> i32 { format!(\"{}\", 41 + unsafe { c_part() }).parse().unwrap() }\n",
+            ),
+            ("use.c", "int answer(void);\nint main(void) { return answer() == 42 ? 0 : 1; }\n"),
+            ("dyn.rs", "pub fn name() -> String { \"dyn\".to_string() }\n"),
+            ("use_dyn.rs", "fn main() { assert_eq!(dyn_::name(), \"dyn\"); }\nextern crate r#dyn as dyn_;\n"),
+        ],
+    );
+    p.ok(&["setup", "build"]);
+    p.ok(&["test", "-C", "build"]);
+    assert!(p.ok(&["compile", "-C", "build"]).contains("no work to do"));
+    assert!(p.read("build/rust-project.json").contains("\"display_name\": \"my_lib\""));
+
+    // The variable that the library reads with option_env!() builds what uses it again.
+    let env = [("KAON_TEST", "set")];
+    let out = p.ok_env(&["test", "-C", "build", "exe", "-v"], &env);
+    assert!(out.contains("16 set"), "{out}");
+    assert!(p.ok_env(&["compile", "-C", "build"], &env).contains("no work to do"));
+
+    // C can't use a library that is only for Rust.
+    let text = p.read("meson.build");
+    p.write("meson.build", &(text + "executable('bad', 'use.c', link_with: lib)\n"));
+    let (ok, out) = p.kaon(&["setup", "build"], &[]);
+    assert!(!ok && out.contains("only Rust can use the library `my-lib`"), "{out}");
+}
+
 fn copy(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for e in std::fs::read_dir(from).unwrap() {

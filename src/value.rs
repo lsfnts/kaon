@@ -1,5 +1,6 @@
 //! Values of the `meson.build` language, and the targets it defines.
 
+use crate::rustc::Rustc;
 use crate::toolchain::{Compiler, Machine};
 use crate::util::*;
 use std::cell::RefCell;
@@ -18,7 +19,10 @@ pub enum Value {
     Feature(Rc<Feature>),
     Machine(Rc<Machine>),
     Compiler(Rc<Compiler>),
+    Rustc(Rc<Rustc>),
     Target(Rc<Target>),
+    /// `extract_all_objects()`, and whether with the objects that the target got from others.
+    Objects(Rc<Target>, bool),
     Custom(Rc<Custom>),
     /// One of the outputs of a custom target.
     CustomIndex(Rc<Custom>, usize),
@@ -155,6 +159,8 @@ pub struct Target {
     pub generated: Vec<(Rc<Custom>, Option<usize>)>,
     /// Object files that aren't compiled here.
     pub objects: Vec<File>,
+    /// Targets whose objects are used here, and whether also those that they got from others.
+    pub extracted: Vec<(Rc<Target>, bool)>,
     pub include_dirs: Vec<Rc<IncludeDirs>>,
     pub embed_dirs: Vec<Rc<IncludeDirs>>,
     pub implicit_include: bool,
@@ -171,9 +177,23 @@ pub struct Target {
     pub build_by_default: bool,
     pub pic: Option<bool>,
     pub pie: Option<bool>,
+    /// For targets with Rust sources.
+    pub rust: Option<RustCrate>,
+}
+
+#[derive(Clone)]
+pub struct RustCrate {
+    /// `bin`, `rlib`, `staticlib`, `dylib`, `cdylib` or `proc-macro`.
+    pub crate_type: String,
+    /// Other names for the crates it uses: the library's, and the one in its source.
+    pub names: Vec<(String, String)>,
 }
 
 impl Target {
+    /// Whether only Rust can use this library.
+    pub fn rust_abi(&self) -> bool {
+        self.rust.as_ref().is_some_and(|r| matches!(r.crate_type.as_str(), "rlib" | "dylib" | "proc-macro"))
+    }
     pub fn output(&self) -> String {
         join(&self.subdir, &self.filename)
     }
@@ -240,11 +260,12 @@ impl Value {
             Value::File(_) => "a file",
             Value::Feature(_) => "a feature option",
             Value::Machine(_) => "a machine",
-            Value::Compiler(_) => "a compiler",
+            Value::Compiler(_) | Value::Rustc(_) => "a compiler",
             Value::Target(t) => match t.kind {
                 Kind::Executable => "an executable",
                 _ => "a library",
             },
+            Value::Objects(..) => "objects",
             Value::Custom(_) | Value::CustomIndex(..) => "a custom target",
             Value::Include(_) => "include directories",
             Value::Dep(_) => "a dependency",
