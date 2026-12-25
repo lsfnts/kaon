@@ -1,10 +1,15 @@
 //! Kaon: configures projects with `kaon.build` or `meson.build` files, and builds them with Shuriken.
 
 mod backend;
+mod cas;
+mod cpp_modules;
+mod exec;
+mod fmt;
 mod funcs;
 mod interp;
 mod introspect;
 mod json;
+mod lsp;
 mod machine_file;
 mod options;
 mod parse;
@@ -15,6 +20,7 @@ mod simd;
 mod toolchain;
 mod util;
 mod value;
+mod watch_os;
 
 use interp::Interp;
 use json::Value as Json;
@@ -41,16 +47,19 @@ profiles/NAME.ini. The commands below that work on a build folder take OPTION=VA
 
 With build folders of your own:
        kaon setup [options] BUILD_FOLDER [SOURCE_FOLDER]
-       kaon compile [-C BUILD_FOLDER] [-j N] [-v] [TARGET...]
-       kaon test [-C BUILD_FOLDER] [options] [TEST...]
+       kaon compile [-C BUILD_FOLDER] [-j N] [-v] [--cas] [--mem-limit MB] [--trace FILE] [-t TOOL] [TARGET...]
+       kaon test [-C BUILD_FOLDER] [--affected] [--since REF] [options] [TEST...]
        kaon configure [BUILD_FOLDER] [-Doption=value...]
        kaon introspect [-C BUILD_FOLDER] [--targets|--buildoptions|--tests|--benchmarks|--projectinfo|--dependencies|--compilers|--buildsystem-files|--all]
        kaon graph [-C BUILD_FOLDER] [--format dot|mermaid|json] [--target NAME]
        kaon analyze [-C BUILD_FOLDER] [--json]
        kaon diff BUILD_A BUILD_B [--json]
-       kaon doctor [-C BUILD_FOLDER] [--strict] [--json]
+       kaon doctor [-C BUILD_FOLDER] [--strict] [--hygiene] [--repro] [--json]
        kaon clean [-C BUILD_FOLDER] [--dry-run]
-       kaon watch [-C BUILD_FOLDER] [--test] [--interval MS] [--once]
+       kaon watch [-C BUILD_FOLDER] [--test] [--affected] [--poll] [--interval MS] [--once]
+       kaon ide [-C BUILD_FOLDER]
+       kaon fmt [--check] [FILE_OR_DIR...]
+       kaon lsp
 
 setup options:
   -Doption=value         set an option of the project, or a built-in one
@@ -98,7 +107,7 @@ fn main() -> ExitCode {
 
 fn dispatch(args: &[String]) -> Result<u8, String> {
     // These don't work on a build folder that could be found here.
-    let others = ["setup", "diff", "regenerate", "exec", "copy", "--version", "-V", "--help", "-h", "help"];
+    let others = ["setup", "diff", "fmt", "lsp", "regenerate", "exec", "copy", "--version", "-V", "--help", "-h", "help"];
     if args.first().is_some_and(|a| others.contains(&a.as_str())) {
         return command(args);
     }
@@ -122,6 +131,9 @@ fn command(args: &[String]) -> Result<u8, String> {
         Some("doctor") => introspect::doctor(&args[1..]),
         Some("clean") => introspect::clean(&args[1..]),
         Some("watch") => runner::watch(&args[1..]),
+        Some("ide") => runner::ide(&args[1..]),
+        Some("fmt") => fmt::fmt_cmd(&args[1..]),
+        Some("lsp") => lsp::run_lsp(),
         Some("regenerate") if args.len() == 2 => {
             let build = absolute(&args[1]);
             generate(&State::load(&build)?, &build, false, false)?;
@@ -456,11 +468,11 @@ fn generate(state: &State, build: &str, clear: bool, by_hand: bool) -> Result<()
             return Err(format!("the script {} failed with exit code {}", p.cmd.join(" "), o.code));
         }
     }
-    if by_hand && is_file(&format!("{build}/.shuriken_log")) {
-        // Shuriken has to know that this file is new, or it would configure again. Not so for other files, as Meson does:
-        // those from a compiler cache, or that a step left as they were, have old time stamps, and would be made again.
+    // Refresh binary `.kaon_graph` snapshot immediately for zero-parse next build.
+    let _ = std::fs::remove_file(format!("{build}/.kaon_graph"));
+    let _ = exec::load_graph(build);
+    if by_hand && (is_file(&format!("{build}/.kaon_log")) || is_file(&format!("{build}/.shuriken_log"))) {
         runner::shuriken_quiet(build, &["-t", "restat", "build.shuriken"]);
-        // Outputs that nothing makes any more are deleted. When Shuriken runs this itself, it has its logs open.
         runner::shuriken_quiet(build, &["-t", "cleandead"]);
     }
 

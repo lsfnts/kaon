@@ -176,7 +176,7 @@ impl Options {
         }
         add("cpp_eh", (combo(&["none", "default"]), text("default")), "C++ exceptions");
         add("cpp_rtti", flag(true), "C++ run-time type information");
-        add("unity", (combo(&["on", "off", "subprojects"]), text("off")), "Unity build");
+        add("unity", (combo(&["on", "off", "subprojects", "smart"]), text("off")), "Unity build (smart = PGBO git-aware)");
         add("unity_size", (OptKind::Int(Some(1), None), OptValue::Int(4)), "Unity block size");
         o
     }

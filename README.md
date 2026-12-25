@@ -1,35 +1,37 @@
 # Kaon
 
-Kaon configures C, C++ and Rust projects that have `kaon.build` or `meson.build` files, and builds them with
-[Shuriken](https://github.com/lsfnts/shuriken). It's a rewrite in Rust of the part of
-[Meson](https://github.com/mesonbuild/meson) that such projects use, with the language of Meson 1.13.1. It needs no
-Python.
+Kaon is a single-binary, zero-dependency Rust 2024 meta-build system and native Shuriken-in-Rust build executor
+for C, C++, Objective-C/C++, and Rust projects (`kaon.build` or `meson.build`, Meson 1.13.1 language).
+It needs no Python and no external `ninja` or `shuriken` binary.
 
 ```
 cd my-project
-kaon                        # sets up build/default if needed, and builds
+kaon                        # sets up build/default if needed, and builds in-process
 kaon buildtype=release      # in build/buildtype-release, next to the other
-kaon test                   # builds, and runs the tests
+kaon test --affected        # builds, and runs only tests impacted by local edits
 kaon -c                     # removes what was built
 ```
 
 With build folders of your own:
 
 ```
-kaon setup build            # reads kaon.build, writes build/build.shuriken
-kaon compile -C build       # or: shuriken -C build
-kaon test -C build          # --setup, --benchmark, --failfast, --repeat, --junit, --json
+kaon setup build -Dunity=smart   # reads kaon.build, writes build.shuriken + .kaon_graph
+kaon compile -C build --cas      # native Rust executor: .kaon_graph, CAS, early cutoff, --trace
+kaon test -C build --affected    # transitive depfile test selection (+ --since, --junit, --json)
 kaon configure build -Doption=value
 kaon introspect build --targets
 kaon graph build --format mermaid
-kaon analyze build          # critical path, header fan-out bottlenecks, unity savings
-kaon diff build_a build_b   # structural build configuration diff
-kaon doctor build --strict  # static build hygiene and toolchain auditor
-kaon clean build            # remove built artifacts and object folders
-kaon watch build --test     # auto-reconfigure, rebuild, and re-test on file edits
+kaon analyze build               # critical path, .kaon_log timings, header parse-cost hotspots
+kaon diff build_a build_b        # structural build configuration diff
+kaon doctor build --hygiene --repro  # static, depfile hygiene, and reproducibility auditor
+kaon clean build                 # remove built artifacts and object folders
+kaon watch build --test          # native OS-event watcher (ReadDirectoryChangesW / inotify)
+kaon ide -C build                # sync compile_commands.json & rust-project.json to project root
+kaon fmt [--check]               # canonical formatter for kaon.build / meson.build
+kaon lsp                         # built-in stdio JSON-RPC 2.0 Language Server
 ```
 
-`kaon --help` lists the options. `shuriken` has to be in `PATH`, or its path in the variable `SHURIKEN`.
+`kaon --help` lists all options. Set `KAON_EXTERNAL_SHURIKEN=1` to delegate to an external `shuriken` binary.
 
 ## Differences from Meson
 
@@ -125,14 +127,20 @@ set the project up with both, with the same options, and run `tools/compare.py M
 | `src/parse.rs` | the language: words, expressions, statements |
 | `src/interp.rs` | runs it: variables, operators, methods of values |
 | `src/funcs.rs` | functions such as `executable()`, methods of compilers, modules |
-| `src/toolchain.rs` | finds compilers, runs checks and keeps their results |
+| `src/toolchain.rs` | finds compilers, runs checks, atomic merge-safe global probe cache |
 | `src/rustc.rs` | the same for Rust |
-| `src/backend.rs` | writes `build.shuriken`, `compile_commands.json`, and unity sources |
+| `src/backend.rs` | writes `build.shuriken`, `compile_commands.json`, C++20/23 BMIs, `-Dunity=smart` |
 | `src/backend/rust.rs` | the Rust part of that |
-| `src/introspect.rs` | `introspect`, `graph`, `analyze`, `diff`, `doctor`, and `clean` |
+| `src/cpp_modules.rs` | C++20/23 module scanner and topological BMI dependency graph |
+| `src/exec.rs` | native in-process Rust Shuriken build executor (`.kaon_graph`, `.kaon_log`, `.kaon_deps`, early cutoff, `--trace`, `--mem-limit`) |
+| `src/cas.rs` | zero-dependency LZ77 block compressor (`KCAS`) and local artifact store |
+| `src/watch_os.rs` | zero-dependency native OS file watcher (`ReadDirectoryChangesW` / `inotify`) |
+| `src/introspect.rs` | `introspect`, `graph`, `analyze` (PGBO telemetry), `diff`, `doctor` (`--hygiene`, `--repro`), `clean` |
+| `src/fmt.rs` | canonical formatter for `kaon.build` / `meson.build` / `kaon.options` |
+| `src/lsp.rs` | built-in stdio JSON-RPC 2.0 Language Server (`kaon lsp`) |
 | `src/json.rs` | zero-dependency RFC 8259 SIMD JSON parser and writer |
 | `src/simd.rs` | searches text with AVX-512, AVX2, SSE4.2 or NEON |
-| `src/runner.rs` | runs Shuriken, tests, benchmarks, setups, JUnit/JSON reports, `watch` |
+| `src/runner.rs` | native executor dispatch, `test` (`--affected`), `watch`, `ide` sync |
 
 `KAON_DEBUG=1 kaon setup build` shows where the time goes. Asking the system about files was most of it, so `is_file()` lists
 each folder once.
