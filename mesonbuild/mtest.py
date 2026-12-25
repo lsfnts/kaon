@@ -1830,7 +1830,8 @@ class TestHarness:
             # tests and their dependencies to compute
             if not self.options.no_rebuild:
                 teststdo = subprocess.run(self.ninja + ['-n', 'build.ninja'], capture_output=True).stdout
-                if b'ninja: no work to do.' not in teststdo and b'samu: nothing to do' not in teststdo:
+                if not any(s in teststdo for s in (b'shuriken: no work to do.', b'ninja: no work to do.',
+                                                   b'samu: nothing to do')):
                     stdo = sys.stderr if self.options.list else sys.stdout
                     ret = subprocess.run(self.ninja + ['build.ninja'], stdout=stdo.fileno())
                     if ret.returncode != 0:

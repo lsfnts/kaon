@@ -409,6 +409,15 @@ CT_BUILD_ALWAYS_STALE: KwargInfo[T.Optional[bool]] = KwargInfo(
     since='0.47.0',
 )
 
+CT_DEPEND_ENV_KW: KwargInfo[T.List[str]] = KwargInfo(
+    'depend_env',
+    ContainerTypeInfo(list, str),
+    listify=True,
+    default=[],
+    validator=lambda x: next((f'{n!r} is not the name of an environment variable'
+                              for n in x if not re.fullmatch(r'[^\s=$;]+', n)), None),
+)
+
 INSTALL_DIR_KW: KwargInfo[T.Optional[str]] = KwargInfo('install_dir', (str, NoneType))
 
 INCLUDE_DIRECTORIES: KwargInfo[T.List[T.Union[str, IncludeDirs]]] = KwargInfo(

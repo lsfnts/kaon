@@ -100,6 +100,10 @@ def find_coverage_tools(coredata: coredata.CoreData) -> T.Tuple[T.Optional[str],
 
     return gcovr_exe, gcovr_version, lcov_exe, lcov_version, genhtml_exe, llvm_cov_exe
 
+def is_shuriken(command: T.List[str]) -> bool:
+    """Whether a command from detect_ninja() is Shuriken, which has features Ninja doesn't."""
+    return os.path.basename(command[-1]).lower().startswith('shuriken')
+
 def detect_ninja(version: str = '1.8.2', log: bool = False) -> T.Optional[T.List[str]]:
     r = detect_ninja_command_and_version(version, log)
     return r[0] if r else None
@@ -109,7 +113,7 @@ def detect_ninja_command_and_version(version: str = '1.8.2', log: bool = False) 
     if env_ninja and os.path.dirname(env_ninja) and not os.path.isabs(env_ninja):
         raise mesonlib.MesonException(
             f'NINJA environment variable must be a program name or an absolute path, not {env_ninja!r}')
-    for n in [env_ninja] if env_ninja else ['ninja', 'ninja-build', 'samu']:
+    for n in [env_ninja] if env_ninja else ['shuriken', 'ninja', 'ninja-build', 'samu']:
         prog = ExternalProgram(n, silent=True)
         if not prog.found():
             continue

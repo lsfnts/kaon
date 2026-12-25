@@ -161,6 +161,17 @@ kwargs:
       *Note:* due to an [issue with path handling](https://github.com/mesonbuild/meson/issues/1564)
       any backslash (`\`) characters are rewritten as slash (`/`).
 
+  depend_env:
+    type: array[str]
+    description: |
+      *(only in Kaon)* The names of environment variables that the command
+      uses. With Shuriken, the command runs again when one of them changes, is
+      set, or is unset. Ninja and the other backends can't tell, so with those
+      the target is always out of date, as with `build_always_stale`.
+
+      Configure again after switching from Shuriken to Ninja: the build files
+      written for Shuriken don't make Ninja run the command.
+
   depend_files:
     type: array[str | file]
     description: |

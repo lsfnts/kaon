@@ -739,13 +739,15 @@ class Vs2010Backend(backends.Backend):
                                                    force_serialize=True,
                                                    env=target.env,
                                                    verbose=target.console)
-        if target.build_always_stale:
+        # Visual Studio can't tell whether an environment variable changed.
+        always_stale = target.build_always_stale or bool(target.depend_env)
+        if always_stale:
             # Use a nonexistent file to always consider the target out-of-date.
             ofilenames += [self.nonexistent_file(os.path.join(self.environment.get_scratch_dir(),
                                                  'outofdate.file'))]
         self.add_custom_build(root, 'custom_target', ' '.join(self.quote_arguments(wrapper_cmd)),
                               deps=wrapper_cmd[-1:] + srcs + depend_files, outputs=ofilenames,
-                              verify_files=not target.build_always_stale)
+                              verify_files=not always_stale)
         ET.SubElement(root, 'Import', Project=r'$(VCTargetsPath)\Microsoft.Cpp.targets')
         self.generate_custom_generator_commands(target, root)
         self.add_regen_dependency(root)

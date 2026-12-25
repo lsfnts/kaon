@@ -99,7 +99,7 @@ class BasePlatformTests(TestCase):
 
         # Misc stuff
         if cls.backend is Backend.ninja:
-            cls.no_rebuild_stdout = ['ninja: no work to do.', 'samu: nothing to do']
+            cls.no_rebuild_stdout = ['shuriken: no work to do.', 'ninja: no work to do.','samu: nothing to do']
         else:
             # VS doesn't have a stable output when no changes are done
             # XCode backend is untested with unit tests, help welcome!

@@ -1507,6 +1507,30 @@ class AllPlatformTests(BasePlatformTests):
             self.utime(os.path.join(testdir, f))
             self.assertBuildRelinkedOnlyTarget('prog')
 
+    def test_custom_target_depend_env(self):
+        '''
+        Test that a custom target with depend_env is rebuilt when one of the
+        variables changes, and that only Shuriken skips it otherwise.
+        '''
+        if self.backend is not Backend.ninja:
+            raise SkipTest('Needs the ninja backend')
+        tooldetect = mesonbuild.tooldetect
+        shuriken = tooldetect.is_shuriken(tooldetect.detect_ninja())
+        testdir = os.path.join(self.unit_test_dir, '148 custom target depend env')
+        outfile = os.path.join(self.builddir, 'out.txt')
+
+        def build(**env):
+            out = self.build(override_envvars={'KAON_TEST_A': '', 'KAON_TEST_B': '', **env})
+            with open(outfile, encoding='utf-8') as f:
+                return f.read(), 'Generating out.txt' in out
+
+        self.init(testdir)
+        self.assertEqual(build(KAON_TEST_A='1'), ('1 ', True))
+        self.assertEqual(build(KAON_TEST_A='1'), ('1 ', not shuriken))
+        self.assertEqual(build(KAON_TEST_A='2'), ('2 ', True))
+        self.assertEqual(build(KAON_TEST_A='2', KAON_TEST_B='3'), ('2 3', True))
+        self.assertEqual(build(KAON_TEST_A='2', KAON_TEST_B='3'), ('2 3', not shuriken))
+
     def test_source_generator_program_cause_rebuild(self):
         '''
         Test that changes to generator programs in the source tree cause

@@ -214,6 +214,7 @@ class CustomTarget(TypedDict):
     capture: bool
     command: T.List[build.CommandTypes]
     console: bool
+    depend_env: T.List[str]
     depend_files: T.List[FileOrString]
     depends: T.List[TargetDepends]
     depfile: T.Optional[str]

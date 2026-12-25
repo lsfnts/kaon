@@ -86,7 +86,7 @@ rsp_threshold = mesonlib.get_rsp_threshold()
 # variables (or variables we use them in) is interpreted directly by ninja
 # (e.g. the value of the depfile variable is a pathname that ninja will read
 # from, etc.), so it must not be shell quoted.
-raw_names = {'DEPFILE_UNQUOTED', 'DESC', 'pool', 'description', 'targetdep', 'dyndep'}
+raw_names = {'DEPFILE_UNQUOTED', 'DESC', 'pool', 'description', 'targetdep', 'dyndep', 'env_deps'}
 
 NINJA_QUOTE_BUILD_PAT = re.compile(r"[$ :\n]")
 NINJA_QUOTE_VAR_PAT = re.compile(r"[$ \n]")
@@ -1281,7 +1281,9 @@ class NinjaBackend(backends.Backend):
         deps = self.get_paths_for_dep_outputs(target, target.get_dependencies())
         deps += self.get_target_depend_files(target)
         deps += self.get_paths_for_dep_outputs(target, target.extra_depends)
-        if target.build_always_stale:
+        # Only Shuriken can tell whether an environment variable changed.
+        use_env_deps = bool(target.depend_env) and tooldetect.is_shuriken(self.ninja_command)
+        if target.build_always_stale or (target.depend_env and not use_env_deps):
             deps.append('PHONY')
         if target.depfile_type == 'gcc':
             rulename = 'CUSTOM_COMMAND_DEP'
@@ -1310,6 +1312,8 @@ class NinjaBackend(backends.Backend):
             abs_pdir = os.path.join(self.environment.get_build_dir(), self.get_target_dir(target))
             os.makedirs(abs_pdir, exist_ok=True)
             elem.add_item('DEPFILE', rel_dfile)
+        if use_env_deps:
+            elem.add_item('env_deps', target.depend_env)
         if target.console:
             elem.add_item('pool', 'console')
         full_name = as_posix(target.subdir, target.name)

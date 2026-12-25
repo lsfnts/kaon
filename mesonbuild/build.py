@@ -3191,6 +3191,7 @@ class CustomTarget(Target, CustomTargetBase, CommandTargetProto):
                  build_by_default: T.Optional[bool] = None,
                  capture: bool = False,
                  console: bool = False,
+                 depend_env: list[str] | None = None,
                  depend_files: list[File] | None = None,
                  extra_depends: T.Optional[T.Sequence[TargetDepends]] = None,
                  depfile: T.Optional[str] = None,
@@ -3218,6 +3219,7 @@ class CustomTarget(Target, CustomTargetBase, CommandTargetProto):
         self.build_by_default = build_by_default if build_by_default is not None else install
         self.capture = capture
         self.console = console
+        self.depend_env = list(depend_env or [])
         self.depend_files = list(depend_files or [])
         self.dependencies: T.List[BuildTargetProto] = []
         # must be after depend_files and dependencies

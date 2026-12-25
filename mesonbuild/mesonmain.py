@@ -82,7 +82,7 @@ class CommandLineParser:
 
         self.commands: T.Dict[str, argparse.ArgumentParser] = {}
         self.hidden_commands: T.List[str] = []
-        self.parser = argparse.ArgumentParser(prog='meson', formatter_class=self.formatter)
+        self.parser = argparse.ArgumentParser(prog='kaon', formatter_class=self.formatter)
         self.subparsers = self.parser.add_subparsers(title='Commands', dest='command',
                                                      description='If no command is specified it defaults to setup command.')
         self.add_command('setup', msetup.add_arguments, msetup.run,

@@ -1,6 +1,14 @@
-<p align="center">
-<img src="https://mesonbuild.com/assets/images/meson_logo.png">
-</p>
+# Kaon
+
+Kaon is a fork of [Meson](https://github.com/mesonbuild/meson) 1.13.1 that builds with
+[Shuriken](https://github.com/lsfnts/shuriken), and with Ninja if there is no `shuriken` in `PATH`. The `NINJA`
+environment variable still overrides both. It reads the same `meson.build` files. The command is `kaon`, but the Python
+package is still `mesonbuild`, so install it apart from Meson: `uv tool install git+https://github.com/lsfnts/kaon`.
+
+`custom_target()` has a new argument, `depend_env`: the names of environment variables its command uses. With Shuriken
+the command runs again when one of them changes, and otherwise on every build. Meson doesn't know this argument.
+
+The rest of this file is Meson's own.
 Meson® is a project to create the best possible next-generation
 build system.
 
