@@ -97,8 +97,8 @@ impl Backend<'_> {
         }
         // Tells apart crates of the same name.
         add(&["-C", &format!("metadata={}", &sha1(&t.output())[..16])]);
-        a.extend(i.project_args.get(&(t.subproject.clone(), "rust")).into_iter().flatten().cloned());
-        a.extend(i.global_args.get("rust").into_iter().flatten().cloned());
+        a.extend(i.project_args.get(&(t.subproject.clone(), "rust", t.native)).into_iter().flatten().cloned());
+        a.extend(i.global_args.get(&("rust", t.native)).into_iter().flatten().cloned());
         a.extend(i.opts.list("rust_args"));
         a
     }
@@ -187,7 +187,7 @@ impl Backend<'_> {
         for l in t.link_args.iter().chain(&i.opts.list("rust_link_args")) {
             link(&mut args, l);
         }
-        for l in i.project_link_args.get(&(t.subproject.clone(), "rust")).into_iter().flatten() {
+        for l in i.project_link_args.get(&(t.subproject.clone(), "rust", t.native)).into_iter().flatten() {
             link(&mut args, l);
         }
         let mut external = Vec::new();

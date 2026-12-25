@@ -195,13 +195,22 @@ pub fn is_library(f: &str) -> bool {
     matches!(ext(f), "a" | "lib" | "so" | "dylib" | "dll" | "rlib")
 }
 
+/// What a compiler is for: a build for this machine or for another one, or in the latter case, programs that run while
+/// building.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Purpose {
+    Native,
+    Cross,
+    ForBuild,
+}
+
 impl Compiler {
     /// Finds the compiler for a language: `cmd` from a machine file, the environment, or the usual names.
     pub fn detect(
         lang: &'static str,
         given: Option<Vec<String>>,
         host: &Machine,
-        cross: bool,
+        purpose: Purpose,
         cache: &Rc<Cache>,
     ) -> Result<Compiler, String> {
         let var = match lang {
@@ -211,12 +220,17 @@ impl Compiler {
             _ => "OBJCXX",
         };
         let from_env = || {
-            let v = std::env::var(var).ok().filter(|v| !v.trim().is_empty() && !cross)?;
+            let v = match purpose {
+                Purpose::Native => std::env::var(var),
+                Purpose::Cross => return None,
+                Purpose::ForBuild => std::env::var(format!("{var}_FOR_BUILD")),
+            };
+            let v = v.ok().filter(|v| !v.trim().is_empty())?;
             Some(v.split_whitespace().map(str::to_string).collect::<Vec<_>>())
         };
         let candidates: Vec<Vec<String>> = if let Some(c) = given.or_else(from_env) {
             vec![c]
-        } else if cross {
+        } else if purpose == Purpose::Cross {
             return Err(format!("the cross file doesn't name a {} compiler (`{lang}` in [binaries])", lang_name(lang)));
         } else {
             let names: &[&str] = match (lang, WINDOWS) {

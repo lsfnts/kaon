@@ -290,6 +290,8 @@ fn generate(state: &State, build: &str, clear: bool, by_hand: bool) -> Result<()
         project_dir: String::new(),
         vars: HashMap::new(),
         compilers: BTreeMap::new(),
+        native_compilers: BTreeMap::new(),
+        native_binaries: HashMap::new(),
         rust: None,
         machine: Rc::new(build_machine.clone()),
         build_machine: Rc::new(build_machine),
@@ -344,8 +346,18 @@ fn generate(state: &State, build: &str, clear: bool, by_hand: bool) -> Result<()
             }
         }
     }
-    for f in state.native.iter().filter(|_| state.cross.is_empty()).chain(&state.cross) {
+    let given = i.opts.given.clone();
+    for f in &state.native {
         machine_file::load(&mut i, f)?;
+    }
+    if !state.cross.is_empty() {
+        // Only the programs are of use then.
+        i.native_binaries = std::mem::take(&mut i.binaries);
+        i.properties.clear();
+        i.opts.given = given;
+        for f in &state.cross {
+            machine_file::load(&mut i, f)?;
+        }
     }
     i.opts.given.extend(state.options.iter().map(|(k, v)| (k.clone(), v.clone())));
 

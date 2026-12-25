@@ -345,6 +345,61 @@ test('dylib', executable('use-dyn', 'use_dyn.rs', link_with: dyn))
     assert!(!ok && out.contains("only Rust can use the library `my-lib`"), "{out}");
 }
 
+/// A program that runs while building, and gets neither the arguments of the project nor, in a cross build, its compiler.
+#[test]
+fn native_program() {
+    if !can_build() {
+        return;
+    }
+    let p = Project::new(
+        "native program",
+        &[
+            (
+                "meson.build",
+                r#"project('native', 'c')
+add_project_arguments('-DFOR_HOST', language: 'c')
+add_project_arguments('-DFOR_BUILD', language: 'c', native: true)
+gen = executable('gen', 'gen.c', native: true)
+h = custom_target(output: 'made.h', command: [gen, '@OUTPUT@'])
+test('uses it', executable('app', 'app.c', h), args: meson.is_cross_build() ? 'cross' : 'native')
+"#,
+            ),
+            (
+                "gen.c",
+                "#if defined(FOR_HOST) || defined(OF_CROSS_FILE) || !defined(FOR_BUILD)\n#error wrong arguments\n#endif\n\
+                 #include <stdio.h>\nint main(int n, char **a) {\n  FILE *f = fopen(a[1], \"w\");\n  \
+                 return fputs(\"#define MADE 3\\n\", f) < 0 || fclose(f);\n}\n",
+            ),
+            (
+                "app.c",
+                "#include \"made.h\"\n#include <string.h>\n#if !defined(FOR_HOST) || defined(FOR_BUILD) || MADE != 3\n\
+                 #error wrong arguments\n#endif\n#ifdef OF_CROSS_FILE\n#define KIND \"cross\"\n#else\n#define KIND \"native\"\n\
+                 #endif\nint main(int n, char **a) { return strcmp(a[1], KIND); }\n",
+            ),
+            (
+                "cross.ini",
+                &format!(
+                    "[binaries]\nc = 'clang'\n[built-in options]\nc_args = ['-DOF_CROSS_FILE']\n[host_machine]\n\
+                     system = '{}'\ncpu_family = '{arch}'\ncpu = '{arch}'\nendian = 'little'\n",
+                    std::env::consts::OS,
+                    arch = std::env::consts::ARCH
+                ),
+            ),
+        ],
+    );
+    for args in [&["setup", "native"][..], &["setup", "cross", "--cross-file", "cross.ini"]] {
+        let out = p.kaon(args, &[("CC_FOR_BUILD", "clang")]);
+        assert!(out.0, "{}", out.1);
+        p.ok(&["test", "-C", args[1]]);
+    }
+    assert!(p.read("cross/build.shuriken").contains("c_FOR_BUILD_COMPILER"));
+
+    let text = p.read("meson.build");
+    p.write("meson.build", &(text + "add_project_arguments('-DLATE', language: 'c')\n"));
+    let (ok, out) = p.kaon(&["setup", "native"], &[]);
+    assert!(!ok && out.contains("has to come before the first target"), "{out}");
+}
+
 fn copy(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for e in std::fs::read_dir(from).unwrap() {

@@ -134,6 +134,9 @@ pub struct Interp {
     pub project_dir: String,
     pub vars: HashMap<String, Value>,
     pub compilers: BTreeMap<&'static str, Rc<Compiler>>,
+    /// In a cross build, those for `native: true`, and what the native files say in `[binaries]`.
+    pub native_compilers: BTreeMap<&'static str, Rc<Compiler>>,
+    pub native_binaries: HashMap<String, Vec<String>>,
     pub rust: Option<Rc<Rustc>>,
     pub machine: Rc<Machine>,
     pub build_machine: Rc<Machine>,
@@ -146,10 +149,11 @@ pub struct Interp {
     pub project_version: String,
     pub project_license: Vec<String>,
     /// Arguments for all targets of a project, by subproject and language.
-    pub project_args: HashMap<(String, &'static str), Vec<String>>,
-    pub project_link_args: HashMap<(String, &'static str), Vec<String>>,
-    pub global_args: HashMap<&'static str, Vec<String>>,
-    pub global_link_args: HashMap<&'static str, Vec<String>>,
+    /// and whether they are for `native: true`.
+    pub project_args: HashMap<(String, &'static str, bool), Vec<String>>,
+    pub project_link_args: HashMap<(String, &'static str, bool), Vec<String>>,
+    pub global_args: HashMap<(&'static str, bool), Vec<String>>,
+    pub global_link_args: HashMap<(&'static str, bool), Vec<String>>,
     pub targets: Vec<AnyTarget>,
     pub tests: Vec<Test>,
     pub post: Vec<PostScript>,
@@ -188,6 +192,11 @@ pub fn arity(name: &str, args: &[Value], min: usize, max: usize) -> R<()> {
 }
 
 impl Interp {
+    /// The machine that a target is for.
+    pub fn machine_of(&self, t: &Target) -> &Machine {
+        if t.native && self.cross { &self.build_machine } else { &self.machine }
+    }
+
     pub fn log(&self, s: impl AsRef<str>) {
         println!("{}", s.as_ref());
     }

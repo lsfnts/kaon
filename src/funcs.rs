@@ -50,17 +50,20 @@ impl Interp {
             | "add_global_arguments"
             | "add_global_link_arguments" => {
                 let list = strs(name)?;
-                if matches!(kw.take("native"), Some(Value::Bool(true))) {
-                    return Ok(Value::Void);
+                let native = kw.bool("native", false)?;
+                // Meson says so too: the arguments would have no effect on what came before.
+                let own = |t: &AnyTarget| matches!(t, AnyTarget::Build(t) if t.subproject == self.subproject);
+                if self.targets.iter().any(own) {
+                    bail!("{name}() has to come before the first target");
                 }
                 for l in kw.strs("language")? {
                     let l = lang(&l)?;
-                    let project = (self.subproject.clone(), l);
+                    let project = (self.subproject.clone(), l, native);
                     let to = match name {
                         "add_project_arguments" => self.project_args.entry(project).or_default(),
                         "add_project_link_arguments" => self.project_link_args.entry(project).or_default(),
-                        "add_global_arguments" => self.global_args.entry(l).or_default(),
-                        _ => self.global_link_args.entry(l).or_default(),
+                        "add_global_arguments" => self.global_args.entry((l, native)).or_default(),
+                        _ => self.global_link_args.entry((l, native)).or_default(),
                     };
                     to.extend(list.iter().cloned());
                 }
@@ -487,6 +490,27 @@ impl Interp {
             .collect()
     }
 
+    fn log_compiler(&self, c: &Compiler, note: &str) {
+        let cmd = crate::paint(&c.cmd.join(" "), 1);
+        self.log(format!("{} compiler{note}: {cmd} ({} {}, linker {})", lang_name(c.lang), c.id, c.version, c.linker_id));
+    }
+
+    /// In a cross build, finds compilers for programs that run while building. Only when there is one, as many cross
+    /// builds do without.
+    fn find_native_compilers(&mut self) -> R<()> {
+        let langs: Vec<&'static str> = self.compilers.keys().copied().collect();
+        for l in langs {
+            if !self.native_compilers.contains_key(l) {
+                let given = self.native_binaries.get(l).cloned();
+                let c = Compiler::detect(l, given, &self.build_machine, Purpose::ForBuild, &self.cache)
+                    .map_err(|e| format!("programs with `native: true` need a compiler for this machine: {e}"))?;
+                self.log_compiler(&c, " for this machine");
+                self.native_compilers.insert(l, Rc::new(c));
+            }
+        }
+        Ok(())
+    }
+
     pub fn add_language(&mut self, name: &str) -> R<()> {
         let l = lang(name)?;
         if self.compilers.contains_key(l) || l == "rust" && self.rust.is_some() {
@@ -501,15 +525,9 @@ impl Interp {
             return Ok(());
         }
         let given = self.binaries.get(l).cloned();
-        let c = Compiler::detect(l, given, &self.machine, self.cross, &self.cache)?;
-        self.log(format!(
-            "{} compiler: {} ({} {}, linker {})",
-            lang_name(l),
-            crate::paint(&c.cmd.join(" "), 1),
-            c.id,
-            c.version,
-            c.linker_id
-        ));
+        let purpose = if self.cross { Purpose::Cross } else { Purpose::Native };
+        let c = Compiler::detect(l, given, &self.machine, purpose, &self.cache)?;
+        self.log_compiler(&c, "");
         if self.compilers.is_empty() && !self.cross {
             // What the compiler builds for matters, not the machine it runs on: it may be a 32-bit one.
             let mut m = (*self.machine).clone();
@@ -1066,6 +1084,7 @@ impl Interp {
             build_by_default: kw.bool("build_by_default", true)?,
             pic: None,
             pie: None,
+            native: kw.bool("native", false)?,
             rust: None,
         };
         t.args.insert("rust", kw.strs("rust_args")?);
@@ -1109,7 +1128,7 @@ impl Interp {
                 v => v,
             });
         }
-        kw.ignore(&["extra_files", "d_import_dirs", "gnu_symbol_visibility", "native", "dependencies_first"]);
+        kw.ignore(&["extra_files", "d_import_dirs", "gnu_symbol_visibility", "dependencies_first"]);
         self.no_install(&mut kw)?;
 
         let mut sources: Vec<Value> = args[1..].to_vec();
@@ -1170,13 +1189,19 @@ impl Interp {
             };
             t.rust = Some(RustCrate { crate_type: crate_type.into(), names });
         }
+        if t.native && self.cross && t.rust.as_ref().is_none_or(|r| r.crate_type != "proc-macro") {
+            if kind != Kind::Executable || t.rust.is_some() || !t.link_with.is_empty() || !t.link_whole.is_empty() {
+                bail!("{}: in a cross build, only C and C++ programs without libraries can be `native: true`", t.name);
+            }
+            self.find_native_compilers()?;
+        }
         self.target_file(&mut t, prefix, suffix);
         Ok(Value::Target(self.add_target(t)?))
     }
 
     /// Names the file that a target makes.
     fn target_file(&self, t: &mut Target, prefix: Option<String>, suffix: Option<String>) {
-        let m = &self.machine;
+        let m = self.machine_of(t);
         let win = m.windows();
         let rust = t.rust.as_ref().map(|r| r.crate_type.as_str());
         let default_prefix = match t.kind {
@@ -1273,6 +1298,7 @@ impl Interp {
             build_by_default: false,
             pic: None,
             pie: None,
+            native: lib.native,
             rust: Some(RustCrate { crate_type: "bin".into(), names: lib.rust.as_ref().unwrap().names.clone() }),
         };
         let rust_args = t.args.entry("rust").or_default();

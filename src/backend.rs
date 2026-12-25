@@ -240,10 +240,21 @@ impl Backend<'_> {
         self.i.opts.text(if !t.subproject.is_empty() && self.i.opts.all.contains_key(&own) { &own } else { name })
     }
 
-    fn compiler(&self, lang: &str, file: &str) -> R<Rc<Compiler>> {
+    /// Whether a target is a program for this machine in a build for another one. Options are for the latter then.
+    fn for_build(&self, t: &Target) -> bool {
+        t.native && self.i.cross
+    }
+
+    /// What the names of the rules for a language start with.
+    fn rule(&self, t: &Target, lang: &str) -> String {
+        format!("{lang}{}", if self.for_build(t) { "_FOR_BUILD" } else { "" })
+    }
+
+    fn compiler(&self, t: &Target, lang: &str, file: &str) -> R<Rc<Compiler>> {
+        let all = if self.for_build(t) { &self.i.native_compilers } else { &self.i.compilers };
         let c = match lang {
-            "asm" => self.i.compilers.get("c").or_else(|| self.i.compilers.get("cpp")),
-            l => self.i.compilers.get(l),
+            "asm" => all.get("c").or_else(|| all.get("cpp")),
+            l => all.get(l),
         };
         match c {
             Some(c) => Ok(c.clone()),
@@ -260,8 +271,9 @@ impl Backend<'_> {
             write!(o, "pool link_pool\n  depth = {links}\n\n").unwrap();
             pool = "  pool = link_pool\n";
         }
-        for (l, c) in &self.i.compilers {
-            let (name, cmd) = (lang_name(l), escape(&command(&c.cmd)));
+        let for_build = self.i.native_compilers.iter().map(|(l, c)| (format!("{l}_FOR_BUILD"), c));
+        for (l, c) in self.i.compilers.iter().map(|(l, c)| (l.to_string(), c)).chain(for_build) {
+            let (name, cmd) = (lang_name(c.lang), escape(&command(&c.cmd)));
             write!(
                 o,
                 "rule {l}_COMPILER\n  command = {cmd} $ARGS -MD -MQ $out -MF $out.d -o $out -c $in\n  deps = gcc\n  \
@@ -370,7 +382,7 @@ impl Backend<'_> {
     fn compile_args(&self, t: &Target, c: &Compiler, with_pch: bool) -> Vec<String> {
         let i = self.i;
         let mut a = ArgList::default();
-        let win = i.machine.windows();
+        let (win, mac) = (i.machine_of(t).windows(), i.machine_of(t).darwin());
         // What the options ask for.
         if self.opt(t, "b_lto") == "true" {
             a.add([if self.opt(t, "b_lto_mode") == "thin" { "-flto=thin" } else { "-flto" }]);
@@ -408,7 +420,7 @@ impl Backend<'_> {
                 a.add(["-Winvalid-pch".to_string(), "-include".into(), pch]);
             }
         }
-        if !i.machine.darwin() {
+        if !mac {
             a.add(["-D_FILE_OFFSET_BITS=64"]);
         }
         a.add(c.warning_args(&self.opt(t, "warning_level")));
@@ -444,15 +456,17 @@ impl Backend<'_> {
             a.add(["-g"]);
         }
         let empty = vec![];
-        a.add(i.project_args.get(&(t.subproject.clone(), c.lang)).unwrap_or(&empty));
-        a.add(i.global_args.get(c.lang).unwrap_or(&empty));
-        a.add(i.opts.list(&format!("{}_args", c.lang)));
+        a.add(i.project_args.get(&(t.subproject.clone(), c.lang, t.native)).unwrap_or(&empty));
+        a.add(i.global_args.get(&(c.lang, t.native)).unwrap_or(&empty));
+        if !self.for_build(t) {
+            a.add(i.opts.list(&format!("{}_args", c.lang)));
+        }
         let pic = match t.kind {
             Kind::Shared | Kind::Module => true,
             Kind::Static => t.pic.unwrap_or(self.opt(t, "b_staticpic") == "true"),
             Kind::Executable => false,
         };
-        if pic && !win && !i.machine.darwin() {
+        if pic && !win && !mac {
             a.add(["-fPIC"]);
         } else if t.pie.unwrap_or(self.opt(t, "b_pie") == "true") && matches!(t.kind, Kind::Static | Kind::Executable) {
             a.add(["-fPIE"]);
@@ -511,7 +525,8 @@ impl Backend<'_> {
         } else {
             String::new()
         };
-        let suffix = self.i.compilers.values().next().map_or("o", |c| c.object_suffix());
+        let compilers = if self.for_build(t) { &self.i.native_compilers } else { &self.i.compilers };
+        let suffix = compilers.values().next().map_or("o", |c| c.object_suffix());
         let mut objects = Vec::new();
         // For each language, the name of the variable with its arguments, and these as a command line.
         let mut args: HashMap<&'static str, (String, String)> = HashMap::new();
@@ -551,7 +566,7 @@ impl Backend<'_> {
         let mut pch_done = HashSet::new();
         for f in &files {
             let Some(lang) = lang_of(&f.path).filter(|l| *l != "rust") else { continue };
-            let c = self.compiler(lang, &f.path)?;
+            let c = self.compiler(t, lang, &f.path)?;
             if !args.contains_key(lang) {
                 let text = command(&self.compile_args(t, &c, use_pch && lang != "asm"));
                 self.variables += 1;
@@ -573,7 +588,8 @@ impl Backend<'_> {
                     }
                     let src = path(&join(&self.i.to_src, h));
                     let a = escape(&command(&a));
-                    write!(self.out, "build {}: {}_PCH {src}{order}\n  ARGS = {a}\n\n", path(&out), c.lang).unwrap();
+                    let rule = self.rule(t, c.lang);
+                    write!(self.out, "build {}: {rule}_PCH {src}{order}\n  ARGS = {a}\n\n", path(&out)).unwrap();
                 }
                 deps = format!(" | {}", path(&out));
             }
@@ -583,11 +599,11 @@ impl Backend<'_> {
                 bail!("`{}` is compiled twice in the target `{}`", f.path, t.name);
             }
             let (name, start) = &args[lang];
+            let rule = self.rule(t, c.lang);
             write!(
                 self.out,
-                "build {}: {}_COMPILER {}{deps}{order}\n  ARGS = ${name}\n\n",
+                "build {}: {rule}_COMPILER {}{deps}{order}\n  ARGS = ${name}\n\n",
                 path(&obj),
-                c.lang,
                 path(&src)
             )
             .unwrap();
@@ -657,8 +673,9 @@ impl Backend<'_> {
             langs.first().copied().unwrap_or("c")
         };
         let lang = if i.compilers.contains_key(lang) { lang } else { *i.compilers.keys().next().unwrap_or(&"c") };
-        let c = self.compiler(lang, out)?;
-        let (win, mac) = (i.machine.windows(), i.machine.darwin());
+        let c = self.compiler(t, lang, out)?;
+        let machine = i.machine_of(t);
+        let (win, mac) = (machine.windows(), machine.darwin());
 
         let mut a = ArgList::default();
         if self.opt(t, "b_lto") == "true" {
@@ -671,7 +688,7 @@ impl Backend<'_> {
         if !mac && self.opt(t, "b_asneeded") == "true" && t.kind != Kind::Module && !win {
             a.add(["-Wl,--as-needed"]);
         }
-        if !mac && !win && self.opt(t, "b_lundef") == "true" && t.kind != Kind::Module && i.machine.system != "freebsd" {
+        if !mac && !win && self.opt(t, "b_lundef") == "true" && t.kind != Kind::Module && machine.system != "freebsd" {
             a.add(["-Wl,--no-undefined"]);
         }
         if !mac && self.opt(t, "optimization") == "3" {
@@ -705,9 +722,11 @@ impl Backend<'_> {
             }
         }
         let empty = vec![];
-        a.add(i.project_link_args.get(&(t.subproject.clone(), c.lang)).unwrap_or(&empty));
-        a.add(i.global_link_args.get(c.lang).unwrap_or(&empty));
-        a.add(i.opts.list(&format!("{}_link_args", c.lang)));
+        a.add(i.project_link_args.get(&(t.subproject.clone(), c.lang, t.native)).unwrap_or(&empty));
+        a.add(i.global_link_args.get(&(c.lang, t.native)).unwrap_or(&empty));
+        if !self.for_build(t) {
+            a.add(i.opts.list(&format!("{}_link_args", c.lang)));
+        }
         let internal: Vec<String> = targets.iter().map(|l| self.link_file(l)).collect();
         // Shared libraries of the build are found next to the program that uses them.
         let mut rpaths: Vec<String> = Vec::new();
@@ -783,7 +802,7 @@ impl Backend<'_> {
             self.out,
             "build {}{extra}: {}_{rule}{} |{}\n  LINK_ARGS = {}\n\n",
             path(out),
-            c.lang,
+            self.rule(t, c.lang),
             paths(objects),
             paths(&dep_files),
             escape(&text)
@@ -1005,7 +1024,7 @@ impl Backend<'_> {
                 }
             }
             if let Some(w) = i.binaries.get("exe_wrapper")
-                && matches!(t.cmd[0], Value::Target(_))
+                && matches!(&t.cmd[0], Value::Target(t) if !t.native)
             {
                 cmd.splice(..0, w.iter().cloned());
             }

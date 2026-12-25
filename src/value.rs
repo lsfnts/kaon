@@ -177,6 +177,8 @@ pub struct Target {
     pub build_by_default: bool,
     pub pic: Option<bool>,
     pub pie: Option<bool>,
+    /// Runs on this machine, also in a cross build.
+    pub native: bool,
     /// For targets with Rust sources.
     pub rust: Option<RustCrate>,
 }
