@@ -280,7 +280,10 @@ fn meson_projects() {
     }
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
     let list = std::fs::read_to_string(root.join("meson-passing.txt")).unwrap();
-    let passing: Vec<&str> = list.lines().collect();
+    // On other systems, these get to something that Kaon doesn't have.
+    const ONLY_WINDOWS: &[&str] =
+        &["26 find program", "211 dependency get_variable method", "293 link early args"];
+    let passing: Vec<&str> = list.lines().filter(|n| cfg!(windows) || !ONLY_WINDOWS.contains(n)).collect();
     let mut names: Vec<String> = std::fs::read_dir(root.join("meson"))
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())

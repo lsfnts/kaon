@@ -398,9 +398,9 @@ impl Interp {
                 if flat.len() < 2 {
                     bail!("test() needs a name and a program");
                 }
-                let mut cmd = vec![match &flat[1] {
-                    Value::Str(s) => Value::Program(self.find_program(s, &[])?),
-                    v => v.clone(),
+                let mut cmd = vec![match self.program_of(&flat[1])? {
+                    Some(p) => Value::Program(p),
+                    None => flat[1].clone(),
                 }];
                 cmd.extend(kw.list("args"));
                 let mut suites = kw.strs("suite")?;
@@ -932,11 +932,9 @@ impl Interp {
 
     pub fn target_command(&mut self, v: &Value) -> R<Vec<Value>> {
         let mut cmd = v.flatten();
-        if let Some(Value::Str(s)) = cmd.first().cloned() {
-            let p = self.find_program(&s, &[])?;
-            if p.cmd.is_empty() {
-                bail!("the program `{s}` wasn't found");
-            }
+        if let Some(first) = cmd.first().cloned()
+            && let Some(p) = self.program_of(&first)?
+        {
             cmd[0] = Value::Program(p);
         }
         if let Some(Value::Program(p)) = cmd.iter().find(|v| matches!(v, Value::Program(p) if p.cmd.is_empty())) {
@@ -1366,13 +1364,6 @@ impl Interp {
                     "has_function" => {
                         let f = a(0)?;
                         let extern_c = if c.lang.ends_with("pp") { "extern \"C\"\n" } else { "" };
-                        let builtin = format!(
-                            "#if !defined __has_builtin || !__has_builtin({f})\n#error \"no builtin\"\n#endif\n"
-                        );
-                        if f.starts_with("__builtin_") && c.check(&builtin, Mode::Compile, &extra, &tmp)? {
-                            self.log(format!("Checking {name} \"{f}\": {}", yes(true)));
-                            return Ok(Value::Bool(true));
-                        }
                         // Declared as something else, so that a missing prefix doesn't matter.
                         let code = if prefix.contains("#include") {
                             format!("{prefix}\nint main(void) {{\n  void *a = (void*) &{f};\n  long long b = (long long) a;\n  return (int) b;\n}}\n")
@@ -1406,7 +1397,14 @@ impl Interp {
                     }
                 };
                 extra.extend(link);
-                let ok = c.check(&code, mode, &extra, &tmp)?;
+                let mut ok = c.check(&code, mode, &extra, &tmp)?;
+                if name == "has_function" && !ok {
+                    // Some functions are only in the compiler, such as alloca().
+                    let f = a(0)?;
+                    let f = if f.starts_with("__builtin_") { f } else { format!("__builtin_{f}") };
+                    let code = format!("#if !__has_builtin({f})\n#error \"no builtin\"\n#endif\n");
+                    ok = c.check(&code, Mode::Compile, &extra, &tmp)?;
+                }
                 let shown = shown.unwrap_or_else(|| match name {
                     "compiles" | "links" => String::new(),
                     _ => flat.iter().map(|v| v.display(false)).collect::<Vec<_>>().join(" "),

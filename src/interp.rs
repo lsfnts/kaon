@@ -856,18 +856,30 @@ impl Interp {
                 v => bail!("a command that runs now can't have {}", v.type_name()),
             }
         }
-        // The first one may be a program by name, or a script in this folder.
-        if let Some(Value::Str(s)) = args.first().map(Value::flatten).and_then(|f| f.first().cloned()) {
-            let p = self.find_program(&s, &[])?;
-            if p.cmd.is_empty() {
-                bail!("the program `{s}` wasn't found");
-            }
+        // The first one may be a program by name, or a script.
+        if let Some(first) = args.first().map(Value::flatten).and_then(|f| f.first().cloned())
+            && let Some(p) = self.program_of(&first)?
+        {
             out.splice(..1, p.cmd.iter().cloned());
         }
         if out.is_empty() {
             bail!("the command is empty");
         }
         Ok(out)
+    }
+
+    /// How to run a string or file that is the first part of a command. `None` for other values.
+    pub fn program_of(&mut self, v: &Value) -> R<Option<Rc<Program>>> {
+        let name = match v {
+            Value::Str(s) => s.to_string(),
+            Value::File(f) => self.full_path(f),
+            _ => return Ok(None),
+        };
+        let p = self.find_program(&name, &[])?;
+        if p.cmd.is_empty() {
+            bail!("the program `{name}` wasn't found");
+        }
+        Ok(Some(p))
     }
 
     pub fn program_version(&mut self, p: &Program, arg: &str) -> R<String> {
@@ -896,9 +908,8 @@ impl Interp {
             Some(p) => {
                 let p = normalize(&p);
                 let mut cmd = Vec::new();
-                // Windows doesn't look at the `#!` line of a script.
-                if WINDOWS
-                    && which(&p).is_none()
+                // Windows doesn't look at the `#!` line of a script, and others only if it may be executed.
+                if which(&p).is_none()
                     && let Ok(text) = read(&p)
                     && let Some(line) = text.lines().next().and_then(|l| l.strip_prefix("#!"))
                 {
