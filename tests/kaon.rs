@@ -75,7 +75,7 @@ fn language() {
         "language",
         &[
             (
-                "meson.build",
+                "kaon.build",
                 r#"project('language', version: '1.2.3', default_options: {'list': 'a,b'})
 assert(meson.project_version().version_compare('>=1.2') and not '1.10'.version_compare('<1.9'))
 assert(get_option('list') == ['a', 'b'] and get_option('feature').auto() and get_option('number') == 7)
@@ -112,11 +112,11 @@ error('not reached')
 "#,
             ),
             (
-                "meson.options",
+                "kaon.options",
                 "option('list', type: 'array', choices: ['a', 'b', 'c'])\noption('feature', type: 'feature')\n\
                  option('number', type: 'integer', value: 7, min: 1, max: 9)\n",
             ),
-            ("sub/meson.build", "from_sub = meson.current_source_dir().split('/')[-1]\n"),
+            ("sub/kaon.build", "from_sub = meson.current_source_dir().split('/')[-1]\n"),
         ],
     );
     p.ok(&["setup", "build"]);
@@ -130,16 +130,16 @@ error('not reached')
 fn errors_say_where() {
     let p = Project::new("errors", &[]);
     for (text, message) in [
-        ("project('x')\n\nfoo()\n", "meson.build:3: unknown function `foo`"),
-        ("project('x')\na = [1,\n  2\nb = 3\n", "meson.build:4: unexpected `b`"),
-        ("project('x')\nmessage(y)\n", "meson.build:2: unknown variable `y`"),
-        ("project('x')\nsubdir('s')\n", "s/meson.build:2: can't add a string to a number"),
+        ("project('x')\n\nfoo()\n", "kaon.build:3: unknown function `foo`"),
+        ("project('x')\na = [1,\n  2\nb = 3\n", "kaon.build:4: unexpected `b`"),
+        ("project('x')\nmessage(y)\n", "kaon.build:2: unknown variable `y`"),
+        ("project('x')\nsubdir('s')\n", "s/kaon.build:2: can't add a string to a number"),
         ("project('x')\nmessage('x', chek: true)\n", "doesn't support the argument `chek`"),
         ("project('x', meson_version: '>=9')\n", "needs Meson >=9"),
         ("project('x', 'fortran')\n", "doesn't support the language `fortran`"),
     ] {
-        p.write("meson.build", text);
-        p.write("s/meson.build", "\nx = 1 + 'a'\n");
+        p.write("kaon.build", text);
+        p.write("s/kaon.build", "\nx = 1 + 'a'\n");
         let (ok, out) = p.kaon(&["setup", "build"], &[]);
         assert!(!ok && out.contains(message), "expected {message:?} in:\n{out}");
     }
@@ -155,7 +155,7 @@ fn build_and_test() {
         "build and test",
         &[
             (
-                "meson.build",
+                "kaon.build",
                 r#"project('demo', 'c', 'cpp', default_options: ['cpp_std=c++20', 'warning_level=2'])
 py = import('python').find_installation()
 conf = configure_file(input: 'conf.h.in', output: 'conf.h', configuration: {'NAME': 'demo', 'N': 3})
@@ -177,7 +177,7 @@ test('slow', py, args: ['-c', 'import time; time.sleep(9)'], timeout: 1, suite: 
                 "import sys, os\nopen(sys.argv[1], 'w').write('#define GEN \"%s\"\\n' % os.environ.get('KAON_TEST', 'unset'))\n",
             ),
             (
-                "lib/meson.build",
+                "lib/kaon.build",
                 "stat = static_library('stat', 'a.c', 'b.c')\nshar = shared_library('shar', 'c.cpp', link_with: stat)\n",
             ),
             ("lib/a.c", "int a(void) { return 1; }\n"),
@@ -224,7 +224,7 @@ test('slow', py, args: ['-c', 'import time; time.sleep(9)'], timeout: 1, suite: 
     }
 
     // A source that is no longer listed also leaves the library.
-    p.write("lib/meson.build", "stat = static_library('stat', 'a.c')\nshar = shared_library('shar', 'c.cpp', link_with: stat)\n");
+    p.write("lib/kaon.build", "stat = static_library('stat', 'a.c')\nshar = shared_library('shar', 'c.cpp', link_with: stat)\n");
     let (ok, out) = p.kaon(&["compile", "-C", "build"], &[]);
     assert!(!ok && out.contains("undefined symbol: b") || out.contains("undefined reference to `b'"), "{out}");
 }
@@ -238,7 +238,7 @@ fn subprojects() {
         "subprojects",
         &[
             (
-                "meson.build",
+                "kaon.build",
                 "project('main', 'c', default_options: ['c_std=c17', 'sub:value=2'])\n\
                  dep = dependency('kaon-no-such-thing', fallback: ['sub', 'sub_dep'])\nassert(dep.version() == '4')\n\
                  assert(meson.project_name() == 'main' and get_option('c_std') == 'c17')\n\
@@ -247,14 +247,14 @@ fn subprojects() {
             ),
             ("main.c", "#include \"sub.h\"\nint main(void) { return sub() == 2 ? 0 : 1; }\n"),
             (
-                "subprojects/sub/meson.build",
+                "subprojects/sub/kaon.build",
                 "project('sub', 'c', version: '4', default_options: ['c_std=c99', 'value=1'])\n\
                  assert(meson.project_name() == 'sub' and get_option('c_std') == 'c99' and get_option('value') == 2)\n\
                  run_target('t', command: ['clang', '--version'])\n\
                  lib = static_library('sub', 'sub.c', c_args: '-DVALUE=@0@'.format(get_option('value')))\n\
                  sub_dep = declare_dependency(link_with: lib, include_directories: include_directories('include'))\n",
             ),
-            ("subprojects/sub/meson.options", "option('value', type: 'integer', value: 0)\n"),
+            ("subprojects/sub/kaon.options", "option('value', type: 'integer', value: 0)\n"),
             ("subprojects/sub/include/sub.h", "int sub(void);\n"),
             ("subprojects/sub/sub.c", "#include \"include/sub.h\"\nint sub(void) { return VALUE; }\n"),
         ],
@@ -275,7 +275,7 @@ fn rust() {
         "rust",
         &[
             (
-                "meson.build",
+                "kaon.build",
                 r#"project('mix', 'rust', 'c', 'cpp', default_options: ['rust_std=2021', 'cpp_std=c++17'])
 rust = import('rust')
 assert(meson.get_compiler('rust').get_id() == 'rustc')
@@ -347,13 +347,13 @@ test('dylib', executable('use-dyn', 'use_dyn.rs', link_with: dyn))
     assert!(p.ok_env(&["compile", "-C", "build"], &env).contains("no work to do"));
 
     // C can't use a library that is only for Rust.
-    let text = p.read("meson.build");
-    p.write("meson.build", &(text + "executable('bad', 'use.c', link_with: lib)\n"));
+    let text = p.read("kaon.build");
+    p.write("kaon.build", &(text + "executable('bad', 'use.c', link_with: lib)\n"));
     let (ok, out) = p.kaon(&["setup", "build"], &[]);
     assert!(!ok && out.contains("only Rust can use the library `my-lib`"), "{out}");
 }
 
-/// `kaon.build` counts over `meson.build`, in each folder.
+/// Only `kaon.build` and `kaon.options` are read, not `meson.build` and `meson.options`.
 #[test]
 fn kaon_files() {
     let p = Project::new(
@@ -363,23 +363,23 @@ fn kaon_files() {
                 "kaon.build",
                 "project('own', version: '2.5', kaon_version: '>=0.1')\n\
                  assert(kaon.project_version() == '2.5' and get_option('from') == 'kaon')\n\
-                 assert(kaon.version() != meson.version())\nsubdir('a')\nsubdir('b')\n\
-                 assert(a == 'kaon' and b == 'meson')\n\
-                 assert(subproject('old').get_variable('from') == 'meson')\nmessage('all read')\n",
+                 assert(kaon.version() != meson.version())\nsubdir('a')\nassert(a == 'kaon')\n\
+                 assert(subproject('sub').get_variable('from') == 'sub')\nmessage('all read')\n",
             ),
             ("kaon.options", "option('from', type: 'string', value: 'kaon')\n"),
             ("meson.build", "project('own')\nerror('the one of Meson')\n"),
             ("meson.options", "option('from', type: 'string', value: 'meson')\n"),
             ("a/kaon.build", "a = 'kaon'\n"),
             ("a/meson.build", "a = 'meson'\n"),
-            ("b/meson.build", "kaon = 'meson'\nb = kaon\n"),
-            // In Meson's files, `kaon` is a name like any other, and kaon.options aren't theirs.
-            ("subprojects/old/meson.build", "project('old')\nkaon = get_option('from')\nfrom = kaon\n"),
-            ("subprojects/old/meson.options", "option('from', type: 'string', value: 'meson')\n"),
-            ("subprojects/old/kaon.options", "option('from', type: 'string', value: 'kaon')\n"),
+            ("b/meson.build", "b = 'meson'\n"),
+            ("subprojects/sub/kaon.build", "project('sub')\nfrom = get_option('from')\n"),
+            ("subprojects/sub/kaon.options", "option('from', type: 'string', value: 'sub')\n"),
         ],
     );
     assert!(p.ok(&["setup", "build"]).contains("all read"));
+    p.write("kaon.build", "project('own')\nsubdir('b')\n");
+    let (ok, out) = p.kaon(&["setup", "build"], &[]);
+    assert!(!ok && out.contains("the folder `b` has no kaon.build"), "{out}");
     p.write("kaon.build", "project('own', kaon_version: '>=99')\n");
     let (ok, out) = p.kaon(&["setup", "build"], &[]);
     assert!(!ok && out.contains("kaon.build:1") && out.contains("needs Kaon >=99"), "{out}");
@@ -404,7 +404,7 @@ fn other_versions() {
         "other versions",
         // The project is not at the top of the repository.
         &[
-            ("code/meson.build", build),
+            ("code/kaon.build", build),
             ("code/lib/part.c", &part(1)),
             ("code/main.c", main),
             ("code/other.c", "int main(void) { return 0; }\n"),
@@ -495,17 +495,17 @@ fn from_project_folder() {
         "from project",
         &[
             (
-                "meson.build",
+                "kaon.build",
                 "project('auto', 'c')\nexe = executable('app', 'main.c', c_args: '-DWHO=\"@0@ @1@ @2@\"'.format(\n  \
                  get_option('who'), get_option('loud'), get_option('extra').enabled()))\ntest('t', exe)\nsubdir('sub')\n",
             ),
             (
-                "meson.options",
+                "kaon.options",
                 "option('who', type: 'string', value: 'nobody')\noption('loud', type: 'boolean', value: false)\n\
                  option('extra', type: 'feature')\n",
             ),
             ("main.c", "#include <stdio.h>\nint main(void) { puts(WHO); return 0; }\n"),
-            ("sub/meson.build", "x = 1\n"),
+            ("sub/kaon.build", "x = 1\n"),
         ],
     );
     let says = |args: &[&str], what: &str| {
@@ -563,11 +563,11 @@ fn built_in_cache() {
     let p = Project::new(
         "built-in cache",
         &[
-            ("a/meson.build", build),
+            ("a/kaon.build", build),
             ("a/main.cpp", main),
             ("a/part.c", part),
             ("a/value.h", "#define V 1\n"),
-            ("b/meson.build", build),
+            ("b/kaon.build", build),
             ("b/main.cpp", main),
             ("b/part.c", part),
             ("b/value.h", "#define V 2\n"),
@@ -599,7 +599,7 @@ fn new_header_in_front() {
         "new header",
         &[
             (
-                "meson.build",
+                "kaon.build",
                 "project('p', 'c')\nexecutable('app', 'src/main.c', include_directories: include_directories('first', 'second'))\n",
             ),
             ("src/main.c", "#include <lib/value.h>\n#include <stdio.h>\nint main(void) { return V; }\n"),
@@ -649,7 +649,7 @@ fn comment_edits() {
     let p = Project::new(
         "comment edits",
         &[
-            ("meson.build", "project('p', 'cpp', default_options: ['buildtype=release'])\nexecutable('app', 'main.cpp')\n"),
+            ("kaon.build", "project('p', 'cpp', default_options: ['buildtype=release'])\nexecutable('app', 'main.cpp')\n"),
             ("main.cpp", "#include \"value.h\"\nint main() { return V; } // one\n"),
             ("value.h", "#define V 1 // one\n"),
         ],
@@ -692,7 +692,7 @@ fn cached_modules_and_crates() {
     let p = Project::new(
         "cached modules",
         &[
-            ("meson.build", &build),
+            ("kaon.build", &build),
             ("low.h", "#define LOW 1\n"),
             ("low.cppm", "module;\n#include \"low.h\"\nexport module low;\nexport inline int low() { return LOW; }\n"),
             ("mid.cppm", "export module mid;\nimport low;\nexport inline int mid() { return low(); }\n"),
@@ -735,10 +735,10 @@ fn only_internal_tools() {
     let p = Project::new(
         "internal tools",
         &[
-            ("meson.build", "project('cached', 'c', 'cpp')\nexecutable('app', 'main.cpp', 'part.c')\n"),
+            ("kaon.build", "project('cached', 'c', 'cpp')\nexecutable('app', 'main.cpp', 'part.c')\n"),
             ("main.cpp", "extern \"C\" int part(void);\nint main() { return part(); }\n"),
             ("part.c", "int part(void) { return 0; }\n"),
-            ("rs/meson.build", "project('cached-rs', 'c', 'rust')\nstatic_library('one', 'one.rs')\n"),
+            ("rs/kaon.build", "project('cached-rs', 'c', 'rust')\nstatic_library('one', 'one.rs')\n"),
             ("rs/one.rs", "pub fn one() -> i32 { 1 }\n"),
         ],
     );
@@ -778,7 +778,7 @@ fn profiles() {
     let p = Project::new(
         "profiles",
         &[
-            ("meson.build", "project('p', 'c', default_options: ['optimization=g'])\nexecutable('app', 'main.c')\n"),
+            ("kaon.build", "project('p', 'c', default_options: ['optimization=g'])\nexecutable('app', 'main.c')\n"),
             ("main.c", "#include <assert.h>\nint main(void) { assert(0 && \"asserts are on\"); return 0; }\n"),
         ],
     );
@@ -871,7 +871,7 @@ fn builds_again_what_changed() {
         "builds again",
         &[
             (
-                "meson.build",
+                "kaon.build",
                 r#"project('again', 'c')
 py = import('python').find_installation()
 two = custom_target(output: ['one.h', 'two.h'], input: ['gen.py', 'value.txt'], command: [py, '@INPUT@', '@OUTPUT@'])
@@ -928,7 +928,7 @@ fn unfinished_steps() {
         "unfinished",
         &[
             (
-                "meson.build",
+                "kaon.build",
                 "project('unfinished', 'c')\npy = import('python').find_installation()\n\
                  custom_target(output: 't.txt', input: ['t.py', 'mode.txt'], command: [py, '@INPUT@', '@OUTPUT@'], build_by_default: true)\n\
                  executable('app', 'main.c')\n",
@@ -981,7 +981,7 @@ fn cas_knows_headers() {
     let p = Project::new(
         "cas",
         &[
-            ("meson.build", "project('cas', 'c')\nexecutable('app', 'main.c')\n"),
+            ("kaon.build", "project('cas', 'c')\nexecutable('app', 'main.c')\n"),
             ("main.c", "#include \"value.h\"\nint main(void) { return V; }\n"),
         ],
     );
@@ -1029,7 +1029,7 @@ fn ide_finds_the_build_folder() {
     }
     let p = Project::new(
         "ide",
-        &[("meson.build", "project('p', 'c')\nexecutable('app', 'm.c')\n"), ("m.c", "int main(void) { return 0; }\n")],
+        &[("kaon.build", "project('p', 'c')\nexecutable('app', 'm.c')\n"), ("m.c", "int main(void) { return 0; }\n")],
     );
     p.ok(&["ide"]);
     assert!(p.read("compile_commands.json").contains("m.c"));
@@ -1045,7 +1045,7 @@ fn affected_tests() {
     let p = Project::new(
         "affected",
         &[
-            ("in/meson.build", "project('p', 'c')\ntest('ta', executable('a', 'a.c'))\ntest('tb', executable('b', 'b.c'))\n"),
+            ("in/kaon.build", "project('p', 'c')\ntest('ta', executable('a', 'a.c'))\ntest('tb', executable('b', 'b.c'))\n"),
             ("in/a.c", main),
             ("in/b.c", main),
         ],
@@ -1081,7 +1081,7 @@ fn new_module_import() {
         "module import",
         &[
             (
-                "meson.build",
+                "kaon.build",
                 "project('p', 'cpp', default_options: ['cpp_std=c++20'])\n\
                  test('t', executable('app', 'two.cppm', 'main.cpp'))\n",
             ),
@@ -1106,7 +1106,7 @@ fn native_program() {
         "native program",
         &[
             (
-                "meson.build",
+                "kaon.build",
                 r#"project('native', 'c')
 add_project_arguments('-DFOR_HOST', language: 'c')
 add_project_arguments('-DFOR_BUILD', language: 'c', native: true)
@@ -1145,8 +1145,8 @@ test('uses it', executable('app', 'app.c', h), args: meson.is_cross_build() ? 'c
     }
     assert!(p.read("cross/build.shuriken").contains("c_FOR_BUILD_COMPILER"));
 
-    let text = p.read("meson.build");
-    p.write("meson.build", &(text + "add_project_arguments('-DLATE', language: 'c')\n"));
+    let text = p.read("kaon.build");
+    p.write("kaon.build", &(text + "add_project_arguments('-DLATE', language: 'c')\n"));
     let (ok, out) = p.kaon(&["setup", "native"], &[]);
     assert!(!ok && out.contains("has to come before the first target"), "{out}");
 }
@@ -1161,7 +1161,7 @@ fn generator_and_project_deps() {
         "gen_and_proj_deps",
         &[
             (
-                "meson.build",
+                "kaon.build",
                 &format!(
                     r#"project('genproj', 'c')
 d = declare_dependency(compile_args: ['-DPROJ_DEP=42'])
@@ -1196,7 +1196,7 @@ fn both_libraries_and_object_reuse() {
         "both_libs",
         &[
             (
-                "meson.build",
+                "kaon.build",
                 r#"project('bothlibs', 'c')
 bl = both_libraries('mylib', 'a.c', 'b.c')
 s = bl.get_static_lib()
@@ -1236,12 +1236,12 @@ fn targets_by_name() {
         "targets by name",
         &[
             (
-                "meson.build",
+                "kaon.build",
                 "project('names', 'c')\nexecutable('app', 'main.c')\nboth_libraries('twice', 'lib.c')\n\
                  custom_target('text', output: 'text.txt', input: 'lib.c', command: [find_program('python3', 'python'),\n  \
                  '-c', 'import shutil, sys; shutil.copy(*sys.argv[1:])', '@INPUT@', '@OUTPUT@'])\nsubdir('sub')\n",
             ),
-            ("sub/meson.build", "executable('inner', '../main.c')\nexecutable('app', '../main.c')\n"),
+            ("sub/kaon.build", "executable('inner', '../main.c')\nexecutable('app', '../main.c')\n"),
             ("lib.c", "int lib(void) { return 1; }\n"),
             ("main.c", "int main(void) { return 0; }\n"),
         ],
@@ -1275,7 +1275,7 @@ fn unity_builds() {
         "unity_builds",
         &[
             (
-                "meson.build",
+                "kaon.build",
                 r#"project('unitytest', 'c')
 sub = subproject('sub')
 executable('app', 's1.c', 's2.c', 's3.c', 's4.c', 's5.c')
@@ -1286,7 +1286,7 @@ executable('app', 's1.c', 's2.c', 's3.c', 's4.c', 's5.c')
             ("s3.c", "int f3(void) { return 3; }\n"),
             ("s4.c", "int f4(void) { return 4; }\n"),
             ("s5.c", "int main(void) { return 0; }\n"),
-            ("subprojects/sub/meson.build", "project('sub', 'c')\nstatic_library('sublib', 'u1.c', 'u2.c', 'u3.c')\n"),
+            ("subprojects/sub/kaon.build", "project('sub', 'c')\nstatic_library('sublib', 'u1.c', 'u2.c', 'u3.c')\n"),
             ("subprojects/sub/u1.c", "int u1(void) { return 1; }\n"),
             ("subprojects/sub/u2.c", "int u2(void) { return 2; }\n"),
             ("subprojects/sub/u3.c", "int u3(void) { return 3; }\n"),
@@ -1313,7 +1313,7 @@ fn introspect_graph_and_analyze() {
         "introspect_graph_analyze",
         &[
             (
-                "meson.build",
+                "kaon.build",
                 &format!(
                     r#"project('intel', 'c', version: '2.5.0')
 prog = find_program('{kaon_bin}')
@@ -1371,7 +1371,7 @@ fn test_runner_setups_benchmarks_and_reports() {
         "runner_nextgen",
         &[
             (
-                "meson.build",
+                "kaon.build",
                 &format!(
                     r#"project('runnertest')
 prog = find_program('{kaon_bin}')
@@ -1409,7 +1409,7 @@ fn pkgconfig_diff_doctor_and_clean() {
         "pkg_diff_doctor_clean",
         &[
             (
-                "meson.build",
+                "kaon.build",
                 &format!(
                     r#"project('wave4', 'c', version: '3.1.4')
 lib = static_library('w4', 'a.c', 'b.c')
@@ -1468,7 +1468,7 @@ fn compiler_introspection_and_watch() {
         "comp_introspect_watch",
         &[
             (
-                "meson.build",
+                "kaon.build",
                 r#"project('wave5', 'c')
 cc = meson.get_compiler('c')
 assert(cc.sizeof('int') == 4)
@@ -1495,7 +1495,13 @@ fn copy(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for e in std::fs::read_dir(from).unwrap() {
         let e = e.unwrap();
-        let to = to.join(e.file_name());
+        let name = e.file_name();
+        // Meson's projects, under the names that Kaon reads.
+        let to = to.join(match name.to_str() {
+            Some("meson.build") => "kaon.build".as_ref(),
+            Some("meson.options" | "meson_options.txt") => "kaon.options".as_ref(),
+            _ => name.as_os_str(),
+        });
         if e.file_type().unwrap().is_dir() {
             copy(&e.path(), &to);
         } else {
