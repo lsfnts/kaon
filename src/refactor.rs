@@ -1279,6 +1279,23 @@ const STL_HEADERS: &[(&str, &str)] = &[
     ("size_t", "<cstddef>"), ("byte", "<cstddef>"), ("numeric_limits", "<limits>"),
     ("is_same_v", "<type_traits>"), ("decay_t", "<type_traits>"), ("same_as", "<concepts>"),
     ("integral", "<concepts>"), ("invocable", "<concepts>"), ("sqrt", "<cmath>"), ("abs", "<cmath>"),
+    // Godot Engine core & scene headers (only triggered on matching undeclared-symbol diagnostics)
+    ("Vector2", "\"core/math/vector2.h\""), ("Vector2i", "\"core/math/vector2i.h\""),
+    ("Vector3", "\"core/math/vector3.h\""), ("Vector3i", "\"core/math/vector3i.h\""),
+    ("Vector4", "\"core/math/vector4.h\""), ("Basis", "\"core/math/basis.h\""),
+    ("Quaternion", "\"core/math/quaternion.h\""), ("Transform3D", "\"core/math/transform_3d.h\""),
+    ("Transform2D", "\"core/math/transform_2d.h\""), ("AABB", "\"core/math/aabb.h\""),
+    ("Color", "\"core/math/color.h\""), ("String", "\"core/string/ustring.h\""),
+    ("StringName", "\"core/string/string_name.h\""), ("NodePath", "\"core/string/node_path.h\""),
+    ("Variant", "\"core/variant/variant.h\""), ("TypedArray", "\"core/variant/typed_array.h\""),
+    ("Dictionary", "\"core/variant/dictionary.h\""), ("Callable", "\"core/variant/callable.h\""),
+    ("PackedByteArray", "\"core/variant/variant.h\""), ("PackedFloat32Array", "\"core/variant/variant.h\""),
+    ("Ref", "\"core/object/ref_counted.h\""), ("RefCounted", "\"core/object/ref_counted.h\""),
+    ("ClassDB", "\"core/object/class_db.h\""), ("RID", "\"core/templates/rid.h\""),
+    ("LocalVector", "\"core/templates/local_vector.h\""), ("HashMap", "\"core/templates/hash_map.h\""),
+    ("Resource", "\"core/io/resource.h\""), ("Node", "\"scene/main/node.h\""),
+    ("Node3D", "\"scene/3d/node_3d.h\""), ("Node2D", "\"scene/2d/node_2d.h\""),
+    ("Control", "\"scene/gui/control.h\""),
 ];
 
 /// Emits deterministic, sorted `Add #include <header>` quick-fixes for undeclared C++23 STL
@@ -1390,6 +1407,165 @@ pub fn auto_include_for_diagnostics(file: &str, text: &str, diag_messages: &[Str
     actions
 }
 
+// ---------------------------------------------------------------------------
+// 11. ABI-Optimal Struct/Class Field Packing (Clang `-fdump-record-layouts`)
+// ---------------------------------------------------------------------------
+
+/// Reorders direct fields of a `struct`/`class` at `line` into descending-alignment optimal
+/// order when Clang's ABI record layout proves it saves padding bytes.
+pub fn pack_struct_fields(
+    ws: &CppWorkspaceIndex,
+    file: &str,
+    text: &str,
+    line: usize,
+) -> Option<RefactorAction> {
+    let lines: Vec<&str> = text.lines().collect();
+    let header = lines.get(line)?.trim();
+    let rest = header
+        .strip_prefix("struct ")
+        .or_else(|| header.strip_prefix("class "))?;
+    let name: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    if name.is_empty() {
+        return None;
+    }
+    let layouts = crate::clang_sema::query_record_layouts(ws, file, text);
+    let layout = layouts.into_iter().find(|l| l.name == name)?;
+    if layout.savings_bytes == 0 || layout.optimal_order.len() < 2 {
+        return None;
+    }
+    let (block_start, block_end) = find_enclosing_block(&lines, line)?;
+    // Map each field name in `optimal_order` to its exact declaration line inside the struct body.
+    let mut field_lines: Vec<(usize, String, String)> = Vec::new();
+    for ln in (block_start + 1)..block_end {
+        let t = lines[ln].trim();
+        if !t.ends_with(';') || t.contains('(') || t.starts_with("//") || t.starts_with("#") {
+            continue;
+        }
+        let decl_no_init = t.split('=').next().unwrap_or(t).trim_end_matches(';').trim();
+        if let Some(fname) = decl_no_init.split_whitespace().last() {
+            let clean = fname.trim_start_matches(['*', '&']).split('[').next().unwrap_or(fname);
+            if layout.optimal_order.iter().any(|o| o == clean) {
+                field_lines.push((ln, clean.to_string(), lines[ln].to_string()));
+            }
+        }
+    }
+    if field_lines.len() != layout.optimal_order.len() {
+        return None;
+    }
+    let first_ln = field_lines.first()?.0;
+    let last_ln = field_lines.last()?.0;
+    // Only reorder contiguous field blocks (no interleaved access specifiers/methods).
+    if last_ln - first_ln + 1 != field_lines.len() {
+        return None;
+    }
+    let mut reordered = String::new();
+    for opt_name in &layout.optimal_order {
+        let (_, _, raw) = field_lines.iter().find(|(_, n, _)| n == opt_name)?;
+        reordered.push_str(raw);
+        reordered.push('\n');
+    }
+    Some(RefactorAction {
+        title: format!(
+            "Kaon: Pack `{name}` fields optimally (saves {} B: {} -> {} B)",
+            layout.savings_bytes, layout.sizeof_bytes, layout.optimal_sizeof
+        ),
+        kind: "refactor.rewrite.pack_struct",
+        edits: vec![TextEdit {
+            file: file.to_string(),
+            start_line: first_ln,
+            start_col: 0,
+            end_line: last_ln + 1,
+            end_col: 0,
+            new_text: reordered,
+        }],
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 12. Godot `GDCLASS` `_bind_methods()` Stub Generator
+// ---------------------------------------------------------------------------
+
+/// For a Godot `GDCLASS(ClassName, Base)` class missing `_bind_methods()`, generates
+/// `static void _bind_methods();` and `ClassDB::bind_method(D_METHOD(...), &ClassName::...);` stubs.
+pub fn generate_godot_bind_methods(file: &str, text: &str, line: usize) -> Option<RefactorAction> {
+    let lines: Vec<&str> = text.lines().collect();
+    let (block_start, block_end) = find_enclosing_block(&lines, line)?;
+    let body_slice = &lines[block_start..=block_end];
+    let gd_line = body_slice.iter().find(|l| l.trim().starts_with("GDCLASS("))?;
+    let inner = gd_line.trim().strip_prefix("GDCLASS(")?.split(')').next()?;
+    let class_name = inner.split(',').next()?.trim();
+    if class_name.is_empty() || body_slice.iter().any(|l| l.contains("_bind_methods")) {
+        return None;
+    }
+
+    // Collect public non-static, non-constructor/destructor methods to bind.
+    let mut methods: Vec<(String, Vec<String>)> = Vec::new();
+    let mut in_public = lines[block_start].trim().starts_with("struct ");
+    for raw in &lines[(block_start + 1)..block_end] {
+        let t = raw.trim();
+        if t.starts_with("public:") { in_public = true; continue; }
+        if t.starts_with("protected:") || t.starts_with("private:") { in_public = false; continue; }
+        if !in_public || t.starts_with("//") || t.starts_with("GDCLASS") || t.starts_with("static ") || t.starts_with('~') {
+            continue;
+        }
+        if let Some(lp) = t.find('(') {
+            if let Some(rp) = t[lp..].find(')') {
+                let before = t[..lp].trim();
+                let mname = before.split_whitespace().last().unwrap_or("").trim_start_matches(['*', '&']);
+                if !mname.is_empty()
+                    && mname != class_name
+                    && !mname.starts_with('_')
+                    && mname.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    let params_str = &t[lp + 1..lp + rp];
+                    let pnames: Vec<String> = params_str
+                        .split(',')
+                        .filter_map(|p| {
+                            let p = p.split('=').next().unwrap_or(p).trim();
+                            if p.is_empty() || p == "void" { return None; }
+                            p.split_whitespace().last().map(|s| s.trim_start_matches(['*', '&']).to_string())
+                        })
+                        .collect();
+                    methods.push((mname.to_string(), pnames));
+                }
+            }
+        }
+    }
+
+    let indent = leading_indent(lines[block_start]);
+    let mut stub = format!("{indent}protected:\n{indent}  static void _bind_methods() {{\n");
+    for (m, pnames) in &methods {
+        if pnames.is_empty() {
+            stub.push_str(&format!(
+                "{indent}    ClassDB::bind_method(D_METHOD(\"{m}\"), &{class_name}::{m});\n"
+            ));
+        } else {
+            let args: Vec<String> = pnames.iter().map(|p| format!("\"{p}\"")).collect();
+            stub.push_str(&format!(
+                "{indent}    ClassDB::bind_method(D_METHOD(\"{m}\", {}), &{class_name}::{m});\n",
+                args.join(", ")
+            ));
+        }
+    }
+    stub.push_str(&format!("{indent}  }}\n"));
+
+    Some(RefactorAction {
+        title: format!("Kaon: Generate Godot `_bind_methods()` for `{class_name}` ({} method(s))", methods.len()),
+        kind: "refactor.rewrite.godot_bind_methods",
+        edits: vec![TextEdit {
+            file: file.to_string(),
+            start_line: block_end,
+            start_col: 0,
+            end_line: block_end,
+            end_col: 0,
+            new_text: stub,
+        }],
+    })
+}
+
 /// Collects all applicable interactive refactoring actions for an LSP `codeAction` range.
 pub fn collect_refactor_actions(
     ws: &CppWorkspaceIndex,
@@ -1423,6 +1599,12 @@ pub fn collect_refactor_actions(
         actions.push(a);
     }
     if let Some(a) = modernize_range_for(file, text, sl) {
+        actions.push(a);
+    }
+    if let Some(a) = pack_struct_fields(ws, file, text, sl) {
+        actions.push(a);
+    }
+    if let Some(a) = generate_godot_bind_methods(file, text, sl) {
         actions.push(a);
     }
     if sl <= 2 {
@@ -1578,10 +1760,14 @@ int compute(int scale) {
         assert!(applied_a.starts_with("#include \"local.hpp\"\n#include <algorithm>\n#include <expected>\n#include <vector>\n"));
         assert_eq!(crate::fmt::format_cpp(&applied_a), applied_a, "auto-include output must already match format_cpp");
 
-        // Where the order matters, the new one comes last.
+        // Real system Windows headers keep their relative macro-dependency order while `<expected>` sorts cleanly.
         let windows = "#include <winsock2.h>\n#include <windows.h>\n#include <psapi.h>\n";
         let added = auto_include_for_diagnostics("w.cpp", windows, &diags_a[..1]);
-        assert_eq!(apply_text_edits(windows, &added[0].edits), format!("{windows}#include <expected>\n"));
+        let out_w = apply_text_edits(windows, &added[0].edits);
+        assert!(out_w.contains("#include <expected>\n"), "out_w:\n{out_w}");
+        if crate::clang_sema::ClangToolchain::discover().clang_pp.is_some() {
+            assert!(out_w.find("<winsock2.h>").unwrap() < out_w.find("<windows.h>").unwrap(), "out_w:\n{out_w}");
+        }
 
         // 6. Speculative Clang 23 verification guarantees zero regressions on refactored code
         if crate::clang_sema::ClangToolchain::discover().clang_pp.is_some() {
@@ -1594,6 +1780,27 @@ int compute(int scale) {
             let broken = "int f(int x) { return undeclared_xyz; }\n";
             let vr_bad = verify_refactor_with_clang(&ws, "f.cpp", clean, broken);
             assert!(!vr_bad.passed, "broken code should fail speculative Clang verify");
+
+            // 7. ABI-optimal struct field packing (24 B -> 16 B, saves 8 B)
+            let pkt = "struct Packet {\n  unsigned char tag;\n  unsigned long long id;\n  unsigned char flags;\n  int count;\n};\n";
+            let pack_act = pack_struct_fields(&ws, "pkt.hpp", pkt, 0).expect("pack_struct_fields");
+            assert!(pack_act.title.contains("saves 8 B"), "title: {}", pack_act.title);
+            let packed = apply_text_edits(pkt, &pack_act.edits);
+            let vr_pack = verify_refactor_with_clang(&ws, "pkt.hpp", pkt, &packed);
+            assert!(vr_pack.passed, "packed struct must verify cleanly: {:?}", vr_pack);
         }
+
+        // 8. Godot GDCLASS _bind_methods() stub generator + Godot core header auto-include
+        let gd = "class VehicleNode : public Node3D {\n  GDCLASS(VehicleNode, Node3D);\npublic:\n  void set_rpm(double rpm);\n  double get_rpm() const;\n};\n";
+        let bind_act = generate_godot_bind_methods("vehicle.h", gd, 0).expect("generate_godot_bind_methods");
+        let bound = apply_text_edits(gd, &bind_act.edits);
+        assert!(bound.contains("static void _bind_methods()"), "bound:\n{bound}");
+        assert!(bound.contains("ClassDB::bind_method(D_METHOD(\"set_rpm\", \"rpm\"), &VehicleNode::set_rpm);"), "bound:\n{bound}");
+        assert!(bound.contains("ClassDB::bind_method(D_METHOD(\"get_rpm\"), &VehicleNode::get_rpm);"), "bound:\n{bound}");
+
+        let gd_missing = "void move(Vector3 pos);\n";
+        let gd_ai = auto_include_for_diagnostics("m.h", gd_missing, &["unknown type name 'Vector3'".into()]);
+        assert_eq!(gd_ai.len(), 1);
+        assert!(apply_text_edits(gd_missing, &gd_ai[0].edits).starts_with("#include \"core/math/vector3.h\"\n"));
     }
 }

@@ -856,13 +856,13 @@ fn check_expr_paths(e: &Expr, dir: &str, diags: &mut Vec<Json>) {
         if name == "subdir" {
             if let Some(Expr { kind: ExprKind::Str(sub), line }) = args.pos.first() {
                 let sub_dir = join(dir, sub);
-                if !is_file(&join(&sub_dir, "kaon.build")) && !is_file(&join(&sub_dir, "meson.build")) {
+                if !is_file(&join(&sub_dir, "kaon.build")) {
                     let l = line.saturating_sub(1);
                     diags.push(json!({
                         "range": {"start": {"line": l, "character": 0}, "end": {"line": l, "character": 80}},
                         "severity": 2,
                         "source": "kaon-lsp",
-                        "message": format!("subdir `{sub}` has no kaon.build or meson.build")
+                        "message": format!("subdir `{sub}` has no kaon.build")
                     }));
                 }
             }
@@ -1689,6 +1689,21 @@ fn handle_in_bytes(
                                     });
                                 }
                             }
+                            // Append live Clang ABI record layout (sizeof, alignof, cache lines, padding, packing savings) on struct/class hover.
+                            let is_record_hover = ws
+                                .find_definitions(&w, &path)
+                                .first()
+                                .is_some_and(|s| matches!(s.kind, 5 | 23));
+                            if is_record_hover {
+                                let layouts = crate::clang_sema::query_record_layouts(ws, &path, t);
+                                if let Some(lay) = layouts.iter().find(|l| l.name == w) {
+                                    let lay_md = lay.format_hover();
+                                    md = Some(match md {
+                                        Some(existing) => format!("{existing}\n\n{lay_md}"),
+                                        None => lay_md,
+                                    });
+                                }
+                            }
                         }
                         if md.is_some() {
                             return md;
@@ -1975,8 +1990,6 @@ fn handle_in_bytes(
                         direct
                     } else if is_file(&join(&direct, "kaon.build")) {
                         join(&direct, "kaon.build")
-                    } else if is_file(&join(&direct, "meson.build")) {
-                        join(&direct, "meson.build")
                     } else {
                         return None;
                     };
@@ -2328,7 +2341,7 @@ fn handle_in_bytes(
             let path = uri_to_path(uri);
             let edits = session.docs.get(uri).and_then(|t| {
                 let formatted = if is_cpp_file(&path) {
-                    crate::fmt::format_cpp_with(t, crate::fmt::sorts_includes(&path))
+                    crate::fmt::format_cpp_for_file(&path, t)
                 } else {
                     format_source(t).ok()?
                 };

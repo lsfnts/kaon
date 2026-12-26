@@ -29,6 +29,7 @@ mod simd;
 mod toolchain;
 mod util;
 mod value;
+mod versions;
 mod watch_os;
 mod worker;
 
@@ -56,9 +57,15 @@ profiles/NAME.ini. The commands below that work on a build folder take OPTION=VA
   kaon profiles                 list the profiles
   kaon configure                list the options
 
+To compare with other versions, for example in benchmarks:
+  kaon --save before            build, and keep a copy of the programs in build/saved/before. With a / it is a path
+  kaon --rev HEAD~3             build that commit, and keep its programs in build/saved/COMMIT, or where --save says.
+                                The checkout stays as it is. Options, profiles and targets work as usual
+  kaon test --rev HEAD~3        run the tests of that commit
+
 With build folders of your own:
        kaon setup [options] BUILD_FOLDER [SOURCE_FOLDER]
-       kaon compile [-C BUILD_FOLDER] [-j N] [-v] [--cas] [--mem-limit MB] [--trace FILE] [-t TOOL] [TARGET...]
+       kaon compile [-C BUILD_FOLDER] [-j N] [-v] [--cas] [--mem-limit MB] [--trace FILE] [--save NAME] [-t TOOL] [TARGET...]
        kaon test [-C BUILD_FOLDER] [--affected] [--since REF] [options] [TEST...]
        kaon configure [BUILD_FOLDER] [-Doption=value...]
        kaon introspect [-C BUILD_FOLDER] [--targets|--buildoptions|--tests|--benchmarks|--projectinfo|--dependencies|--compilers|--buildsystem-files|--all]
@@ -307,7 +314,7 @@ fn setup(args: &[String]) -> Result<u8, String> {
     let src = match &old {
         Some(o) if !has(&src) => o.src.clone(),
         _ if has(&src) => src,
-        _ => return Err(format!("{src} has no kaon.build or meson.build")),
+        _ => return Err(format!("{src} has no kaon.build")),
     };
     if build == src {
         return Err("the build folder can't be the source folder".into());
@@ -372,6 +379,9 @@ fn configure(args: &[String]) -> Result<u8, String> {
 fn compile(args: &[String]) -> Result<u8, String> {
     let mut build = absolute(".");
     let mut pass = Vec::new();
+    let mut args = args.to_vec();
+    let save = versions::take(&mut args, "--save")?;
+    let args = &args;
     let mut i = 0;
     while i < args.len() {
         if let Some(v) = value_of(args, &mut i, "-C")? {
@@ -383,7 +393,17 @@ fn compile(args: &[String]) -> Result<u8, String> {
         }
         i += 1;
     }
-    runner::shuriken(&build, &pass)
+    let Some(save) = save else { return runner::shuriken(&build, &pass) };
+    let how = exec::parse_exec_args(&pass)?;
+    if how.subtool.is_some() || how.dry_run {
+        return Err("--save is only for building".into());
+    }
+    let to = versions::save_folder(&State::load(&build)?.src, &save);
+    let code = runner::shuriken(&build, &pass)?;
+    if code == 0 {
+        versions::save(&build, &to, &how.targets)?;
+    }
+    Ok(code)
 }
 
 /// Reads the project and writes the build files.

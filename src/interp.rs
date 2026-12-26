@@ -215,7 +215,7 @@ impl Interp {
     /// Runs the build file of the current folder.
     pub fn run_file(&mut self) -> R<()> {
         let Some(name) = build_file(&join(&self.src, &self.subdir)) else {
-            bail!("the folder `{}` has no kaon.build or meson.build", self.subdir);
+            bail!("the folder `{}` has no kaon.build", self.subdir);
         };
         let rel = join(&self.subdir, name);
         let path = join(&self.src, &rel);

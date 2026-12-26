@@ -678,9 +678,7 @@ pub fn watch(args: &[String]) -> Result<u8, String> {
                     let bs = relevant.iter().any(|p| {
                         buildsys.iter().any(|b| b == *p)
                             || p.ends_with("kaon.build")
-                            || p.ends_with("meson.build")
                             || p.ends_with("kaon.options")
-                            || p.ends_with("meson.options")
                     });
                     (bs, !bs)
                 }

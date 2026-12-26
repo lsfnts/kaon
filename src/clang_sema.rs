@@ -1012,6 +1012,381 @@ fn parse_p1689_json(val: &Json, file_path: &str, from_cache: bool) -> P1689Rule 
     }
 }
 
+// ---------------------------------------------------------------------------
+// 5. ABI / Memory-Layout, Padding & Cache-Line Analyzer (`-fdump-record-layouts`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct FieldLayout {
+    pub offset: usize,
+    pub ty: String,
+    pub name: String,
+    pub size: usize,
+    pub align: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct RecordLayout {
+    pub name: String,
+    pub kind: String,
+    pub sizeof_bytes: usize,
+    pub alignof_bytes: usize,
+    pub fields: Vec<FieldLayout>,
+    pub padding_bytes: usize,
+    pub cache_lines: usize,
+    pub optimal_sizeof: usize,
+    pub savings_bytes: usize,
+    pub optimal_order: Vec<String>,
+    pub from_cache: bool,
+}
+
+impl RecordLayout {
+    pub fn format_hover(&self) -> String {
+        let mut s = format!(
+            "**ABI Layout:** `sizeof = {} B`, `alignof = {} B`, `{} cache line(s)`, `{} B padding`",
+            self.sizeof_bytes, self.alignof_bytes, self.cache_lines, self.padding_bytes
+        );
+        if self.savings_bytes > 0 {
+            s.push_str(&format!(
+                "\n\n**Optimal Packing:** Reordering fields saves **{} B** (`{} -> {} B`): `{}`",
+                self.savings_bytes,
+                self.sizeof_bytes,
+                self.optimal_sizeof,
+                self.optimal_order.join(", ")
+            ));
+        }
+        if !self.fields.is_empty() {
+            let summary: Vec<String> = self
+                .fields
+                .iter()
+                .take(12)
+                .map(|f| format!("+{} {}", f.offset, f.name))
+                .collect();
+            s.push_str(&format!("\n\n**Offsets:** `{}`", summary.join(", ")));
+        }
+        s
+    }
+}
+
+fn estimate_scalar_size_align(ty: &str, max_span: usize, record_align: usize) -> (usize, usize) {
+    let t = ty.trim();
+    if t.ends_with('*') || t.contains("(*") {
+        return (8, 8);
+    }
+    let (sz, al) = match t {
+        "bool" | "char" | "signed char" | "unsigned char" | "int8_t" | "uint8_t" | "std::byte" => (1, 1),
+        "short" | "unsigned short" | "int16_t" | "uint16_t" | "char16_t" => (2, 2),
+        "int" | "unsigned int" | "float" | "int32_t" | "uint32_t" | "char32_t" => (4, 4),
+        "long long" | "unsigned long long" | "double" | "int64_t" | "uint64_t" | "size_t" | "ptrdiff_t" => (8, 8),
+        "long" | "unsigned long" => {
+            let s = max_span.min(8);
+            if s >= 8 { (8, 8) } else { (4, 4) }
+        }
+        _ => {
+            let sz = max_span.max(1);
+            let al = if sz >= 16 && record_align >= 16 {
+                16
+            } else if sz >= 8 && record_align >= 8 {
+                8
+            } else if sz >= 4 && record_align >= 4 {
+                4
+            } else if sz >= 2 && record_align >= 2 {
+                2
+            } else {
+                1
+            };
+            (sz, al)
+        }
+    };
+    (sz.min(max_span.max(1)), al.min(record_align.max(1)))
+}
+
+fn collect_top_level_record_names(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut brace_depth = 0usize;
+    let mut prev_template = false;
+    for raw in text.lines() {
+        let t = raw.trim();
+        if t.starts_with("template") {
+            prev_template = true;
+        }
+        if brace_depth == 0
+            && !prev_template
+            && (t.starts_with("struct ") || t.starts_with("class "))
+            && t.contains('{')
+        {
+            let rest = t.split_once(' ').map(|x| x.1).unwrap_or("").trim();
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !name.is_empty() && !out.contains(&name) {
+                out.push(name);
+            }
+        }
+        if !t.starts_with("template") && !t.is_empty() && !t.starts_with("//") {
+            prev_template = false;
+        }
+        for b in t.bytes() {
+            if b == b'{' {
+                brace_depth += 1;
+            } else if b == b'}' {
+                brace_depth = brace_depth.saturating_sub(1);
+            }
+        }
+    }
+    out
+}
+
+/// Queries Clang's exact target-ABI record layouts (`-Xclang -fdump-record-layouts`) for all
+/// structs/classes in `file_path` (cached in KCAS v3).
+pub fn query_record_layouts(ws: &CppWorkspaceIndex, file_path: &str, text: &str) -> Vec<RecordLayout> {
+    let tc = ClangToolchain::discover();
+    let Some(clang_pp) = tc.clang_pp.as_ref() else {
+        return Vec::new();
+    };
+    let (_, args, cwd, _) = build_clang_args(ws, file_path);
+    let key = cache_key_for(ws, tc, file_path, text, &args, "layout-v1");
+    if let Some(cached) = sema_cache_get(&ws.root, "layout", key) {
+        return parse_clang_record_layouts(&cached, true);
+    }
+
+    let mut probed = text.to_string();
+    let names = collect_top_level_record_names(text);
+    if !names.is_empty() {
+        probed.push_str("\nnamespace __kaon_abi_probe {\n");
+        for (idx, n) in names.iter().enumerate() {
+            probed.push_str(&format!("constexpr unsigned long long _p_{idx} = sizeof({n});\n"));
+        }
+        probed.push_str("}\n");
+    }
+
+    let mut cmd = Command::new(clang_pp);
+    cmd.args(["-x", "c++", "-fsyntax-only", "-Xclang", "-fdump-record-layouts"]);
+    if !args.iter().any(|a| a.starts_with("-std=")) {
+        cmd.arg("-std=c++23");
+    }
+    for a in &args {
+        if !a.starts_with("-o") && a != "-c" && a != file_path {
+            cmd.arg(a);
+        }
+    }
+    let parent = dirname(file_path);
+    if !parent.is_empty() {
+        cmd.arg(format!("-I{parent}"));
+    }
+    cmd.arg("-");
+    if !cwd.is_empty() {
+        cmd.current_dir(&cwd);
+    }
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let Ok(mut child) = cmd.spawn() else { return Vec::new(); };
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write;
+        let _ = stdin.write_all(probed.as_bytes());
+    }
+    let Ok(out) = child.wait_with_output() else { return Vec::new(); };
+    let dump = String::from_utf8_lossy(&out.stdout).into_owned();
+    if !dump.contains("Dumping AST Record Layout") {
+        return Vec::new();
+    }
+    sema_cache_put(&ws.root, "layout", key, &dump);
+    parse_clang_record_layouts(&dump, false)
+}
+
+fn parse_clang_record_layouts(dump: &str, from_cache: bool) -> Vec<RecordLayout> {
+    let mut layouts = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let lines: Vec<&str> = dump.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        if !lines[i].contains("*** Dumping AST Record Layout") {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let Some(hdr_line) = lines.get(i) else { break };
+        let Some((_, rhs)) = hdr_line.split_once('|') else { i += 1; continue; };
+        let rhs_t = rhs.trim();
+        let (kind, name) = if let Some(n) = rhs_t.strip_prefix("struct ") {
+            ("struct", n.trim())
+        } else if let Some(n) = rhs_t.strip_prefix("class ") {
+            ("class", n.trim())
+        } else {
+            i += 1;
+            continue;
+        };
+        let short_name = name.rsplit("::").next().unwrap_or(name).to_string();
+        i += 1;
+
+        let mut raw_fields: Vec<(usize, String, String)> = Vec::new();
+        let mut sizeof_bytes = 0usize;
+        let mut alignof_bytes = 1usize;
+        while i < lines.len() && !lines[i].contains("*** Dumping AST Record Layout") {
+            let l = lines[i];
+            if let Some((lhs, rhs)) = l.split_once('|') {
+                let lt = lhs.trim();
+                let rt = rhs.trim();
+                if rt.starts_with("[sizeof=") {
+                    if let Some(sz) = rt
+                        .strip_prefix("[sizeof=")
+                        .and_then(|r| r.split(',').next())
+                        .and_then(|n| n.trim().parse::<usize>().ok())
+                    {
+                        sizeof_bytes = sz;
+                    }
+                    if let Some(al_part) = rt.split("align=").nth(1) {
+                        if let Some(al) = al_part
+                            .split([',', ']'])
+                            .next()
+                            .and_then(|n| n.trim().parse::<usize>().ok())
+                        {
+                            alignof_bytes = al.max(1);
+                        }
+                    }
+                } else if !lt.is_empty() && !lt.contains(':') && rhs.starts_with("   ") {
+                    if !rt.starts_with('(') && !rt.contains("(base)") && !rt.contains("(primary base)") {
+                        if let Ok(off) = lt.parse::<usize>() {
+                            if let Some((ty, fname)) = rt.rsplit_once(' ') {
+                                let clean_name = fname.trim_end_matches(';').to_string();
+                                if !clean_name.is_empty()
+                                    && clean_name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                                {
+                                    raw_fields.push((off, ty.trim().to_string(), clean_name));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        if sizeof_bytes == 0 || short_name.starts_with("__") || !seen.insert(short_name.clone()) {
+            continue;
+        }
+
+        let mut fields = Vec::with_capacity(raw_fields.len());
+        for idx in 0..raw_fields.len() {
+            let (off, ref ty, ref fname) = raw_fields[idx];
+            let next_off = raw_fields.get(idx + 1).map(|x| x.0).unwrap_or(sizeof_bytes);
+            let max_span = next_off.saturating_sub(off);
+            let (size, align) = estimate_scalar_size_align(ty, max_span, alignof_bytes);
+            fields.push(FieldLayout {
+                offset: off,
+                ty: ty.clone(),
+                name: fname.clone(),
+                size,
+                align,
+            });
+        }
+        let payload: usize = fields.iter().map(|f| f.size).sum();
+        let padding_bytes = sizeof_bytes.saturating_sub(payload);
+        let cache_lines = sizeof_bytes.div_ceil(64);
+
+        let mut packed = fields.clone();
+        packed.sort_by(|a, b| b.align.cmp(&a.align).then_with(|| b.size.cmp(&a.size)));
+        let mut cur_off = 0usize;
+        for f in &packed {
+            let a = f.align.max(1);
+            cur_off = cur_off.div_ceil(a) * a;
+            cur_off += f.size;
+        }
+        let optimal_sizeof = if packed.is_empty() {
+            sizeof_bytes
+        } else {
+            let a = alignof_bytes.max(1);
+            (cur_off.div_ceil(a) * a).max(1)
+        };
+        let savings_bytes = sizeof_bytes.saturating_sub(optimal_sizeof);
+        let optimal_order = packed.into_iter().map(|f| f.name).collect();
+
+        layouts.push(RecordLayout {
+            name: short_name,
+            kind: kind.to_string(),
+            sizeof_bytes,
+            alignof_bytes,
+            fields,
+            padding_bytes,
+            cache_lines,
+            optimal_sizeof,
+            savings_bytes,
+            optimal_order,
+            from_cache,
+        });
+    }
+    layouts
+}
+
+// ---------------------------------------------------------------------------
+// 6. Transitive `#include` Bloat & Fanout Analyzer (`clang++ -H`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct IncludeBloatEntry {
+    pub header: String,
+    pub transitive_count: usize,
+    pub max_depth: usize,
+}
+
+/// Runs `clang++ -H -fsyntax-only -std=c++23` (cached in KCAS v3) to rank every direct `#include`
+/// by its exact transitive header fanout and depth.
+pub fn query_include_bloat(ws: &CppWorkspaceIndex, file_path: &str) -> Vec<IncludeBloatEntry> {
+    let tc = ClangToolchain::discover();
+    let Some(clang_pp) = tc.clang_pp.as_ref() else {
+        return Vec::new();
+    };
+    let Ok(text) = fs::read_to_string(file_path) else { return Vec::new(); };
+    let (_, args, cwd, _) = build_clang_args(ws, file_path);
+    let key = cache_key_for(ws, tc, file_path, &text, &args, "inc-bloat-v1");
+    if let Some(cached) = sema_cache_get(&ws.root, "incbloat", key) {
+        return parse_clang_h_output(&cached);
+    }
+
+    let mut cmd = Command::new(clang_pp);
+    cmd.args(["-H", "-fsyntax-only"]);
+    if !args.iter().any(|a| a.starts_with("-std=")) {
+        cmd.arg("-std=c++23");
+    }
+    for a in &args {
+        if !a.starts_with("-o") && a != "-c" && a != file_path {
+            cmd.arg(a);
+        }
+    }
+    cmd.arg(file_path);
+    if !cwd.is_empty() {
+        cmd.current_dir(&cwd);
+    }
+    let Ok(out) = cmd.output() else { return Vec::new(); };
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    sema_cache_put(&ws.root, "incbloat", key, &stderr);
+    parse_clang_h_output(&stderr)
+}
+
+fn parse_clang_h_output(stderr: &str) -> Vec<IncludeBloatEntry> {
+    let mut entries: Vec<IncludeBloatEntry> = Vec::new();
+    for line in stderr.lines() {
+        let dots = line.bytes().take_while(|&b| b == b'.').count();
+        if dots == 0 || !line[dots..].starts_with(' ') {
+            continue;
+        }
+        let hdr = normalize(&slashes(line[dots..].trim()));
+        if dots == 1 {
+            entries.push(IncludeBloatEntry {
+                header: hdr,
+                transitive_count: 0,
+                max_depth: 1,
+            });
+        } else if let Some(cur) = entries.last_mut() {
+            cur.transitive_count += 1;
+            if dots > cur.max_depth {
+                cur.max_depth = dots;
+            }
+        }
+    }
+    entries.sort_by(|a, b| b.transitive_count.cmp(&a.transitive_count).then_with(|| a.header.cmp(&b.header)));
+    entries
+}
+
 /// Summary of discovered Clang/LLVM-MinGW tools as a `BTreeMap` for `kaon inspect toolchain` / JSON.
 pub fn toolchain_summary() -> BTreeMap<String, String> {
     let tc = ClangToolchain::discover();
@@ -1101,6 +1476,26 @@ int main() {
             let rule = run_clang_scan_deps(&ws, &mod_path).expect("clang-scan-deps P1689");
             assert!(rule.provides.iter().any(|m| m == "kaon.math"), "provides: {:?}", rule.provides);
         }
+
+        // 5. Clang ABI record layout, padding, cache-line & optimal packing analyzer
+        let abi_path = join(&dir, "packet.hpp");
+        let abi_src = "struct Packet { unsigned char tag; unsigned long long id; unsigned char flags; int count; };\n";
+        fs::write(&abi_path, abi_src).unwrap();
+        let layouts = query_record_layouts(&ws, &abi_path, abi_src);
+        let pkt = layouts.iter().find(|l| l.name == "Packet").expect("Packet ABI layout");
+        assert_eq!(pkt.sizeof_bytes, 24);
+        assert_eq!(pkt.alignof_bytes, 8);
+        assert_eq!(pkt.optimal_sizeof, 16);
+        assert_eq!(pkt.savings_bytes, 8);
+        assert_eq!(pkt.cache_lines, 1);
+
+        // 6. Transitive `#include` bloat analyzer (`clang++ -H`)
+        let inc_path = join(&dir, "inc_test.cpp");
+        let inc_hdr = join(&dir, "leaf.hpp");
+        fs::write(&inc_hdr, "inline int leaf_val() { return 7; }\n").unwrap();
+        fs::write(&inc_path, "#include \"leaf.hpp\"\nint main() { return leaf_val(); }\n").unwrap();
+        let bloat = query_include_bloat(&ws, &inc_path);
+        assert!(bloat.iter().any(|e| e.header.ends_with("leaf.hpp")), "bloat: {:?}", bloat);
 
         let _ = fs::remove_dir_all(&dir);
     }

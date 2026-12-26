@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// Finds workspace root by walking upward for `kaon.toml`, `clice.toml`, `kaon.build`,
-/// `meson.build`, `compile_commands.json`, or `.git`.
+/// `compile_commands.json`, or `.git`.
 pub fn detect_workspace(explicit: Option<&str>) -> String {
     if let Some(w) = explicit {
         return normalize(&slashes(&absolute(w)));
@@ -42,7 +42,7 @@ pub fn detect_workspace(explicit: Option<&str>) -> String {
     let mut cur = Path::new(&cwd);
     loop {
         let s = normalize(&slashes(&cur.to_string_lossy()));
-        for marker in ["kaon.toml", "clice.toml", "kaon.build", "meson.build", "compile_commands.json", ".git"] {
+        for marker in ["kaon.toml", "clice.toml", "kaon.build", "compile_commands.json", ".git"] {
             if Path::new(&join(&s, marker)).exists() {
                 return s;
             }
@@ -433,11 +433,13 @@ pub fn refactor_cmd(args: &[String]) -> Result<u8, String> {
             | "implement-overrides"
             | "deducing-this"
             | "range-for"
+            | "pack-struct"
+            | "godot-bind"
     ) {
         return refactor_ast_cmd(op, &args[1..]);
     }
     if op != "rename" || args.len() < 3 {
-        return Err("usage: kaon refactor <rename OLD NEW [SOURCE_DIR] | extract-var FILE SL:SC-EL:EC [--name X] | extract-fn FILE SL:SC-EL:EC [--name F] | inline-var FILE LINE:COL | gen-def FILE LINE | pragma-once FILE | implement-overrides FILE LINE | deducing-this FILE LINE | range-for FILE LINE> [--workspace DIR] [--verify] [--apply|--dry-run] [--json]".into());
+        return Err("usage: kaon refactor <rename OLD NEW [SOURCE_DIR] | extract-var FILE SL:SC-EL:EC [--name X] | extract-fn FILE SL:SC-EL:EC [--name F] | inline-var FILE LINE:COL | gen-def FILE LINE | pragma-once FILE | implement-overrides FILE LINE | deducing-this FILE LINE | range-for FILE LINE | pack-struct FILE LINE | godot-bind FILE LINE> [--workspace DIR] [--verify] [--apply|--dry-run] [--json]".into());
     }
     let old_name = &args[1];
     let new_name = &args[2];
@@ -613,6 +615,14 @@ fn refactor_ast_cmd(op: &str, args: &[String]) -> Result<u8, String> {
         "range-for" => {
             let (ln, _) = parse_pos_pair(pos_arg)?;
             crate::refactor::modernize_range_for(&file, &text, ln)
+        }
+        "pack-struct" => {
+            let (ln, _) = parse_pos_pair(pos_arg)?;
+            crate::refactor::pack_struct_fields(&ws, &file, &text, ln)
+        }
+        "godot-bind" => {
+            let (ln, _) = parse_pos_pair(pos_arg)?;
+            crate::refactor::generate_godot_bind_methods(&file, &text, ln)
         }
         _ => None,
     }
@@ -914,7 +924,7 @@ pub fn modularize_cmd(args: &[String]) -> Result<u8, String> {
 pub fn inspect_cmd(args: &[String]) -> Result<u8, String> {
     if args.len() < 2 {
         return Err(
-            "usage: kaon inspect <hover|symbols|references|tokens|inlay|links|modules> <FILE> [LINE:COL] [--workspace DIR]"
+            "usage: kaon inspect <hover|symbols|references|tokens|inlay|links|modules|sema|macros|tidy|layout|includes|toolchain> <FILE> [LINE:COL] [--workspace DIR]"
                 .into(),
         );
     }
@@ -1032,6 +1042,38 @@ pub fn inspect_cmd(args: &[String]) -> Result<u8, String> {
             }),
             None => json!({"error": "clang++ unavailable"}),
         },
+        "layout" => {
+            let layouts = crate::clang_sema::query_record_layouts(&ws, &file, &text);
+            Json::Array(
+                layouts
+                    .into_iter()
+                    .map(|l| {
+                        json!({
+                            "name": l.name,
+                            "kind": l.kind,
+                            "sizeof": l.sizeof_bytes,
+                            "alignof": l.alignof_bytes,
+                            "padding_bytes": l.padding_bytes,
+                            "cache_lines": l.cache_lines,
+                            "optimal_sizeof": l.optimal_sizeof,
+                            "savings_bytes": l.savings_bytes,
+                            "optimal_order": l.optimal_order,
+                            "from_cache": l.from_cache,
+                            "fields": l.fields.iter().map(|f| json!({"offset": f.offset, "type": f.ty, "name": f.name, "size": f.size, "align": f.align})).collect::<Vec<_>>()
+                        })
+                    })
+                    .collect(),
+            )
+        }
+        "includes" => {
+            let bloat = crate::clang_sema::query_include_bloat(&ws, &file);
+            Json::Array(
+                bloat
+                    .into_iter()
+                    .map(|e| json!({"header": e.header, "transitive_count": e.transitive_count, "max_depth": e.max_depth}))
+                    .collect(),
+            )
+        }
         "tidy" => match crate::clang_sema::run_clang_tidy(&ws, &file, None) {
             Some(r) => json!({
                 "from_cache": r.from_cache,

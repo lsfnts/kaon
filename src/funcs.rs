@@ -384,7 +384,7 @@ impl Interp {
                 let old = std::mem::take(&mut self.subdir);
                 self.subdir = join(&old, &d);
                 if build_file(&join(&self.src, &self.subdir)).is_none() {
-                    bail!("the folder `{}` has no kaon.build or meson.build", self.subdir);
+                    bail!("the folder `{}` has no kaon.build", self.subdir);
                 }
                 mkdir(&join(&self.build, &self.subdir))?;
                 self.run_file()?;
@@ -659,15 +659,10 @@ impl Interp {
         self.project_license = license;
 
         let dir = join(&self.src, &self.project_dir);
-        // A project can have files for both. This one is read by Kaon only.
-        let own = self.in_kaon_file().then_some("kaon.options");
-        for f in own.into_iter().chain(["meson.options", "meson_options.txt"]) {
-            let path = join(&dir, f);
-            if is_file(&path) {
-                self.regen.push(path.clone());
-                self.read_options(&path)?;
-                break;
-            }
+        let opts_path = join(&dir, "kaon.options");
+        if is_file(&opts_path) {
+            self.regen.push(opts_path.clone());
+            self.read_options(&opts_path)?;
         }
         if self.subproject.is_empty() {
             // Those for subprojects apply when they are read.
