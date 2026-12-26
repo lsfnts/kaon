@@ -409,8 +409,12 @@ pub fn query_cmd(args: &[String]) -> Result<u8, String> {
 // ---------------------------------------------------------------------------
 
 pub fn refactor_cmd(args: &[String]) -> Result<u8, String> {
-    if args.first().map(String::as_str) != Some("rename") || args.len() < 3 {
-        return Err("usage: kaon refactor rename <OLD> <NEW> [--workspace DIR] [--dry-run] [--json]".into());
+    let op = args.first().map(String::as_str).unwrap_or("");
+    if matches!(op, "extract-var" | "extract-fn" | "inline-var" | "gen-def") {
+        return refactor_ast_cmd(op, &args[1..]);
+    }
+    if op != "rename" || args.len() < 3 {
+        return Err("usage: kaon refactor <rename OLD NEW | extract-var FILE SL:SC-EL:EC [--name X] | extract-fn FILE SL:SC-EL:EC [--name F] | inline-var FILE LINE:COL | gen-def FILE LINE> [--workspace DIR] [--apply|--dry-run] [--json]".into());
     }
     let old_name = &args[1];
     let new_name = &args[2];
@@ -489,6 +493,114 @@ pub fn refactor_cmd(args: &[String]) -> Result<u8, String> {
             paint("OK:", 32),
             touched_files.len()
         );
+    }
+    Ok(0)
+}
+
+fn parse_pos_pair(s: &str) -> Result<(usize, usize), String> {
+    if let Some((l, c)) = s.split_once(':') {
+        let ln: usize = l.parse().map_err(|_| format!("invalid line `{l}`"))?;
+        let col: usize = c.parse().map_err(|_| format!("invalid col `{c}`"))?;
+        Ok((ln.saturating_sub(1), col.saturating_sub(1)))
+    } else {
+        let ln: usize = s.parse().map_err(|_| format!("invalid line `{s}`"))?;
+        Ok((ln.saturating_sub(1), 0))
+    }
+}
+
+fn refactor_ast_cmd(op: &str, args: &[String]) -> Result<u8, String> {
+    if args.len() < 2 {
+        return Err(format!("usage: kaon refactor {op} <FILE> <RANGE_OR_POS> [--name IDENT] [--apply] [--json]"));
+    }
+    let file = normalize(&slashes(&absolute(&args[0])));
+    let pos_arg = &args[1];
+    let mut name_override: Option<String> = None;
+    let mut workspace_arg: Option<String> = None;
+    let mut apply = false;
+    let mut as_json = false;
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--apply" => apply = true,
+            "--dry-run" => apply = false,
+            "--json" => as_json = true,
+            "--name" => {
+                i += 1;
+                name_override = Some(args.get(i).ok_or("--name needs an identifier")?.clone());
+            }
+            "--workspace" | "-C" => {
+                i += 1;
+                workspace_arg = Some(args.get(i).ok_or("--workspace needs a path")?.clone());
+            }
+            other => return Err(format!("unknown refactor option `{other}`")),
+        }
+        i += 1;
+    }
+
+    let text = fs::read_to_string(&file).map_err(|e| format!("cannot read `{file}`: {e}"))?;
+    let root = detect_workspace(workspace_arg.as_deref());
+    let (ws, _) = load_workspace(&root, false);
+
+    let action = match op {
+        "extract-var" => {
+            let (s, e) = pos_arg.split_once('-').ok_or("extract-var requires SL:SC-EL:EC range (1-indexed)")?;
+            let (sl, sc) = parse_pos_pair(s)?;
+            let (el, ec) = parse_pos_pair(e)?;
+            let vname = name_override.as_deref().unwrap_or("extracted");
+            crate::refactor::extract_variable(&file, &text, sl, sc, el, ec, vname)
+        }
+        "extract-fn" => {
+            let (s, e) = pos_arg.split_once('-').ok_or("extract-fn requires SL:SC-EL:EC range (1-indexed)")?;
+            let (sl, sc) = parse_pos_pair(s)?;
+            let (el, ec) = parse_pos_pair(e)?;
+            let fname = name_override.as_deref().unwrap_or("extracted_helper");
+            crate::refactor::extract_function(&ws, &file, &text, sl, sc, el, ec, fname, true)
+        }
+        "inline-var" => {
+            let (ln, col) = parse_pos_pair(pos_arg)?;
+            crate::refactor::inline_variable(&file, &text, ln, col)
+        }
+        "gen-def" => {
+            let (ln, _) = parse_pos_pair(pos_arg)?;
+            crate::refactor::generate_definition(&ws, &file, &text, ln)
+        }
+        _ => None,
+    }
+    .ok_or_else(|| format!("refactoring `{op}` is not applicable at `{pos_arg}`"))?;
+
+    let mut by_file: BTreeMap<String, Vec<crate::refactor::TextEdit>> = BTreeMap::new();
+    for e in &action.edits {
+        by_file.entry(e.file.clone()).or_default().push(e.clone());
+    }
+    if apply {
+        for (f, edits) in &by_file {
+            let cur = fs::read_to_string(f).unwrap_or_default();
+            let updated = crate::refactor::apply_text_edits(&cur, edits);
+            fs::write(f, updated).map_err(|e| format!("cannot write `{f}`: {e}"))?;
+        }
+    }
+
+    if as_json {
+        let j = json!({
+            "title": action.title,
+            "kind": action.kind,
+            "applied": apply,
+            "edits": action.edits.iter().map(|e| json!({
+                "file": e.file,
+                "start_line": e.start_line + 1,
+                "start_col": e.start_col + 1,
+                "end_line": e.end_line + 1,
+                "end_col": e.end_col + 1,
+                "new_text": e.new_text
+            })).collect::<Vec<_>>()
+        });
+        println!("{j:#}");
+    } else {
+        let mode = if apply { "applied" } else { "dry-run; pass --apply to write" };
+        println!("{} {} ({mode})", paint("OK:", 32), action.title);
+        for (f, edits) in &by_file {
+            println!("  {f}: {} edit(s)", edits.len());
+        }
     }
     Ok(0)
 }

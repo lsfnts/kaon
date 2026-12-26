@@ -1,0 +1,11 @@
+id = "kaon"
+name = "Kaon C/C++23 & Build"
+version = "0.1.0"
+schema_version = 1
+authors = ["lsfnts <lsfnts96@gmail.com>"]
+description = "Zero-dependency C/C++23 & Kaon/Meson build LSP 3.18 extension backed by Kaon's resident multi-client daemon, KCAS v3 index, Clang Sema AST, clang-tidy quick-fixes, and interactive refactorings."
+repository = "https://github.com/lsfnts/kaon"
+
+[language_servers.kaon-lsp]
+name = "Kaon LSP"
+languages = ["C", "C++", "Kaon", "Meson"]

@@ -19,6 +19,7 @@ mod machine_file;
 mod options;
 mod parse;
 mod project;
+mod refactor;
 mod runner;
 mod rustc;
 mod simd;

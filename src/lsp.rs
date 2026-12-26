@@ -807,7 +807,14 @@ pub fn handle_message(
                         "typeHierarchyProvider": true,
                         "renameProvider": {"prepareProvider": true},
                         "codeActionProvider": {
-                            "codeActionKinds": ["source.organizeImports", "source.formatDocument"]
+                            "codeActionKinds": [
+                                "quickfix",
+                                "refactor.extract",
+                                "refactor.inline",
+                                "refactor.rewrite",
+                                "source.organizeImports",
+                                "source.formatDocument"
+                            ]
                         },
                         "documentFormattingProvider": true,
                         "documentRangeFormattingProvider": true,
@@ -1802,6 +1809,35 @@ pub fn handle_message(
                         }));
                     }
                     let h = hub.read().unwrap();
+                    let wk = h.workspace_key_for(&path, &session.roots);
+                    if let Some(ws) = h.workspaces.get(&wk) {
+                        let sl = msg["params"]["range"]["start"]["line"].as_u64().unwrap_or(0) as usize;
+                        let sc = msg["params"]["range"]["start"]["character"].as_u64().unwrap_or(0) as usize;
+                        let el = msg["params"]["range"]["end"]["line"].as_u64().unwrap_or(sl as u64) as usize;
+                        let ec = msg["params"]["range"]["end"]["character"].as_u64().unwrap_or(sc as u64) as usize;
+                        for act in crate::refactor::collect_refactor_actions(ws, &path, t, sl, sc, el, ec, h.enable_compiler_diag) {
+                            let mut by_uri: HashMap<String, Vec<Json>> = HashMap::new();
+                            for e in act.edits {
+                                let u = if e.file == path { uri.to_string() } else { path_to_uri(&e.file) };
+                                by_uri.entry(u).or_default().push(json!({
+                                    "range": {
+                                        "start": {"line": e.start_line, "character": e.start_col},
+                                        "end": {"line": e.end_line, "character": e.end_col}
+                                    },
+                                    "newText": e.new_text
+                                }));
+                            }
+                            let mut ch = json::Map::new();
+                            for (u, edits) in by_uri {
+                                ch.insert(u, Json::Array(edits));
+                            }
+                            actions.push(json!({
+                                "title": act.title,
+                                "kind": act.kind,
+                                "edit": {"changes": Json::Object(ch)}
+                            }));
+                        }
+                    }
                     if h.enable_compiler_diag {
                         let wk = h.workspace_key_for(&path, &session.roots);
                         if let Some(ws) = h.workspaces.get(&wk) {
