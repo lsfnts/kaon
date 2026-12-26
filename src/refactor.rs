@@ -1154,7 +1154,8 @@ const STL_HEADERS: &[(&str, &str)] = &[
     ("integral", "<concepts>"), ("invocable", "<concepts>"), ("sqrt", "<cmath>"), ("abs", "<cmath>"),
 ];
 
-/// Emits one-click `Add #include <header>` quick-fixes for undeclared C++23 STL symbols in diagnostics.
+/// Emits deterministic, sorted `Add #include <header>` quick-fixes for undeclared C++23 STL
+/// symbols in diagnostics, using the exact same `crate::fmt::compare_includes` total order as `format_cpp`.
 pub fn auto_include_for_diagnostics(file: &str, text: &str, diag_messages: &[String]) -> Vec<RefactorAction> {
     let mut needed: Vec<&'static str> = Vec::new();
     let mut seen = HashSet::new();
@@ -1179,29 +1180,86 @@ pub fn auto_include_for_diagnostics(file: &str, text: &str, diag_messages: &[Str
     if needed.is_empty() {
         return Vec::new();
     }
-    // Insert right after the last `#include` or `#pragma once` line (or line 0)
-    let mut insert_line = 0usize;
-    for (i, l) in text.lines().enumerate() {
-        let t = l.trim();
-        if t.starts_with("#include ") || t.starts_with("#pragma once") {
-            insert_line = i + 1;
+    needed.sort_by(|a, b| crate::fmt::compare_includes(&format!("#include {a}"), &format!("#include {b}")));
+
+    let lines: Vec<&str> = text.lines().map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
+    // Locate the last contiguous `#include` block so new headers merge in canonical sorted order.
+    let mut last_inc_end: Option<usize> = None;
+    let mut pragma_once_end: Option<usize> = None;
+    for (i, l) in lines.iter().enumerate() {
+        if crate::fmt::is_sortable_include(l) {
+            last_inc_end = Some(i + 1);
+        } else if l.trim().starts_with("#pragma once") {
+            pragma_once_end = Some(i + 1);
         }
     }
-    needed
-        .into_iter()
-        .map(|hdr| RefactorAction {
-            title: format!("Kaon: Add `#include {hdr}`"),
-            kind: "quickfix",
-            edits: vec![TextEdit {
+    let inc_block: Option<(usize, usize)> = last_inc_end.map(|end| {
+        let mut start = end - 1;
+        while start > 0 && crate::fmt::is_sortable_include(lines[start - 1]) {
+            start -= 1;
+        }
+        (start, end)
+    });
+
+    let build_edit = |hdrs: &[&'static str]| -> TextEdit {
+        if let Some((start, end)) = inc_block {
+            let mut merged: Vec<String> = lines[start..end]
+                .iter()
+                .map(|l| {
+                    let t = l.trim();
+                    format!("#{}", t.strip_prefix('#').unwrap_or(t).trim_start())
+                })
+                .collect();
+            for h in hdrs {
+                merged.push(format!("#include {h}"));
+            }
+            merged.sort_by(|a, b| crate::fmt::compare_includes(a, b));
+            merged.dedup();
+            let mut new_text = merged.join("\n");
+            new_text.push('\n');
+            TextEdit {
+                file: file.to_string(),
+                start_line: start,
+                start_col: 0,
+                end_line: end,
+                end_col: 0,
+                new_text,
+            }
+        } else {
+            let insert_line = pragma_once_end.unwrap_or(0);
+            let mut new_text = String::new();
+            for h in hdrs {
+                new_text.push_str("#include ");
+                new_text.push_str(h);
+                new_text.push('\n');
+            }
+            TextEdit {
                 file: file.to_string(),
                 start_line: insert_line,
                 start_col: 0,
                 end_line: insert_line,
                 end_col: 0,
-                new_text: format!("#include {hdr}\n"),
-            }],
-        })
-        .collect()
+                new_text,
+            }
+        }
+    };
+
+    let mut actions = Vec::new();
+    if needed.len() > 1 {
+        actions.push(RefactorAction {
+            title: format!("Kaon: Add all {} missing `#include`s (sorted)", needed.len()),
+            kind: "quickfix",
+            edits: vec![build_edit(&needed)],
+        });
+    }
+    for hdr in needed {
+        actions.push(RefactorAction {
+            title: format!("Kaon: Add `#include {hdr}`"),
+            kind: "quickfix",
+            edits: vec![build_edit(&[hdr])],
+        });
+    }
+    actions
 }
 
 /// Collects all applicable interactive refactoring actions for an LSP `codeAction` range.
@@ -1347,11 +1405,21 @@ int compute(int scale) {
         assert!(out_lp.contains("for (auto&& item : vec) {"), "out:\n{out_lp}");
         assert!(out_lp.contains("item += 1;"), "out:\n{out_lp}");
 
-        // 5. Auto-include C++23 STL header quick-fix
-        let missing = "int main() { std::expected<int, int> e = 1; return *e; }\n";
-        let ai = auto_include_for_diagnostics("e.cpp", missing, &["no template named 'expected' in namespace 'std'".into()]);
-        assert_eq!(ai.len(), 1);
-        assert!(apply_text_edits(missing, &ai[0].edits).starts_with("#include <expected>\n"));
+        // 5. Auto-include C++23 STL header quick-fix (deterministic sorted order matching format_cpp)
+        let missing = "#include \"local.hpp\"\n#include <vector>\n\nint main() {\n  return 0;\n}\n";
+        let diags_a = vec![
+            "no template named 'expected' in namespace 'std'".to_string(),
+            "no member named 'sort' in namespace 'std'".to_string(),
+        ];
+        let diags_b = vec![diags_a[1].clone(), diags_a[0].clone()];
+        let ai_a = auto_include_for_diagnostics("e.cpp", missing, &diags_a);
+        let ai_b = auto_include_for_diagnostics("e.cpp", missing, &diags_b);
+        assert_eq!(ai_a.len(), 3); // combined sorted + 2 individual
+        let applied_a = apply_text_edits(missing, &ai_a[0].edits);
+        let applied_b = apply_text_edits(missing, &ai_b[0].edits);
+        assert_eq!(applied_a, applied_b, "auto-include must be permutation-invariant");
+        assert!(applied_a.starts_with("#include \"local.hpp\"\n#include <algorithm>\n#include <expected>\n#include <vector>\n"));
+        assert_eq!(crate::fmt::format_cpp(&applied_a), applied_a, "auto-include output must already match format_cpp");
 
         // 6. Speculative Clang 23 verification guarantees zero regressions on refactored code
         if crate::clang_sema::ClangToolchain::discover().clang_pp.is_some() {

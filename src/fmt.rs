@@ -1,49 +1,17 @@
-//! Zero-dependency polyglot formatter for Kaon/Meson build files AND C/C++/ObjC/Headers.
+//! Zero-dependency, zero-config opinionated polyglot formatter for Kaon/Meson build files AND C/C++/ObjC/Headers.
 //!
 //! Supported files:
 //! - Build files: `kaon.build`, `meson.build`, `kaon.options`, `meson.options`, `meson_options.txt`
 //! - C/C++/ObjC: `.c`, `.cc`, `.cpp`, `.cxx`, `.h`, `.hpp`, `.hh`, `.hxx`, `.ixx`, `.cppm`, `.m`, `.mm`
 //!
-//! Built-in C/C++ styles (`--style=google|llvm|webkit|allman`) and `--sort-includes`.
+//! Canonical SOTA C++23 style (no style flags, strictly deterministic & idempotent):
+//! - 2-space indentation, flat namespaces, attached K&R/1TBS braces, outdented access/switch labels
+//! - Always-on deterministic `#include` sorting (quoted `"..."` then angled `<...>`, case-insensitive with byte tie-break, deduplicated)
+//! - Verbatim raw string literals (`R"d(...)d"`), preserved comments and macro continuations, LF endings.
 
 use crate::paint;
 use crate::parse;
 use crate::util::{absolute, is_dir, is_file, join, slashes, write_if_changed};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CppStyle {
-    Google,
-    Llvm,
-    WebKit,
-    Allman,
-}
-
-impl CppStyle {
-    pub fn parse(s: &str) -> Result<Self, String> {
-        match s.to_ascii_lowercase().as_str() {
-            "google" => Ok(Self::Google),
-            "llvm" => Ok(Self::Llvm),
-            "webkit" => Ok(Self::WebKit),
-            "allman" => Ok(Self::Allman),
-            other => Err(format!("fmt: unknown style `{other}` (expected google, llvm, webkit, or allman)")),
-        }
-    }
-
-    pub fn indent_str(self) -> &'static str {
-        match self {
-            Self::Google | Self::Llvm => "  ",
-            Self::WebKit | Self::Allman => "    ",
-        }
-    }
-
-    pub fn indent_namespaces(self) -> bool {
-        matches!(self, Self::WebKit | Self::Allman)
-    }
-
-    pub fn break_before_braces(self) -> bool {
-        matches!(self, Self::Allman)
-    }
-}
 
 pub fn is_build_file(path: &str) -> bool {
     let name = slashes(path);
@@ -267,22 +235,19 @@ enum BraceKind {
     Class,
 }
 
-/// Formats C/C++/ObjC source or header text cleanly and idempotently.
-/// Preserves raw strings (`R"d(...)d"`), normal strings, char literals, `//` and `/* ... */`
-/// comments, and preprocessor macro continuations verbatim.
-pub fn format_cpp(src: &str, style: CppStyle, sort_includes: bool) -> String {
+/// Formats C/C++/ObjC source or header text in Kaon's single canonical SOTA C++23 style.
+/// Strictly deterministic and idempotent: always sorts & deduplicates contiguous `#include` blocks,
+/// uses 2-space indentation with flat namespaces and attached braces, and preserves raw strings
+/// (`R"d(...)d"`), normal strings, char literals, comments, and preprocessor continuations verbatim.
+pub fn format_cpp(src: &str) -> String {
     let raw_lines: Vec<&str> = src
         .lines()
         .map(|l| l.strip_suffix('\r').unwrap_or(l))
         .collect();
 
-    let lines: Vec<String> = if sort_includes {
-        sort_include_blocks(&raw_lines)
-    } else {
-        raw_lines.iter().map(|s| (*s).to_string()).collect()
-    };
+    let lines: Vec<String> = sort_include_blocks(&raw_lines);
 
-    let indent_unit = style.indent_str();
+    const INDENT: &str = "  ";
     let mut out = String::with_capacity(src.len() + 64);
     let mut brace_stack: Vec<BraceKind> = Vec::new();
     let mut paren_depth: usize = 0;
@@ -318,12 +283,12 @@ pub fn format_cpp(src: &str, style: CppStyle, sort_includes: bool) -> String {
 
         // Inside a multi-line `/* ... */` comment.
         if in_block_comment {
-            let level = effective_indent(&brace_stack, style);
+            let level = effective_indent(&brace_stack);
             if trimmed.is_empty() {
                 out.push('\n');
             } else {
                 for _ in 0..level {
-                    out.push_str(indent_unit);
+                    out.push_str(INDENT);
                 }
                 if trimmed.starts_with('*') {
                     out.push(' ');
@@ -364,7 +329,7 @@ pub fn format_cpp(src: &str, style: CppStyle, sort_includes: bool) -> String {
         let lead_close_parens = trimmed.bytes().take_while(|&b| b == b')' || b == b']').count();
 
         // Compute base indent level.
-        let mut level = effective_indent(&brace_stack, style)
+        let mut level = effective_indent(&brace_stack)
             + paren_depth.saturating_sub(lead_close_parens);
 
         // Outdent access specifiers (`public:`, `protected:`, `private:`) and `case:`/`default:` labels.
@@ -389,32 +354,11 @@ pub fn format_cpp(src: &str, style: CppStyle, sort_includes: bool) -> String {
         // Normalize C++ spacing outside strings/comments.
         let formatted_line = normalize_cpp_line(trimmed, &mut in_block_comment, &mut raw_str_delim);
 
-        // Allman brace-breaking: if line ends with ` {` (not empty `{}` and not a comment/init list).
-        if style.break_before_braces()
-            && formatted_line.ends_with(" {")
-            && !formatted_line.starts_with('{')
-            && !formatted_line.contains("//")
-            && !formatted_line.contains("/*")
-            && !formatted_line.contains("= {")
-            && !formatted_line.contains("return {")
-        {
-            let head = formatted_line[..formatted_line.len() - 2].trim_end();
-            for _ in 0..level {
-                out.push_str(indent_unit);
-            }
-            out.push_str(head);
-            out.push('\n');
-            for _ in 0..level {
-                out.push_str(indent_unit);
-            }
-            out.push_str("{\n");
-        } else {
-            for _ in 0..level {
-                out.push_str(indent_unit);
-            }
-            out.push_str(&formatted_line);
-            out.push('\n');
+        for _ in 0..level {
+            out.push_str(INDENT);
         }
+        out.push_str(&formatted_line);
+        out.push('\n');
 
         // Update brace stack and paren depth from the rest of the line (after leading `}`).
         let rest = &trimmed[lead_close_braces..];
@@ -441,11 +385,8 @@ pub fn format_cpp(src: &str, style: CppStyle, sort_includes: bool) -> String {
     out
 }
 
-fn effective_indent(stack: &[BraceKind], style: CppStyle) -> usize {
-    stack
-        .iter()
-        .filter(|&&k| style.indent_namespaces() || k != BraceKind::Namespace)
-        .count()
+fn effective_indent(stack: &[BraceKind]) -> usize {
+    stack.iter().filter(|&&k| k != BraceKind::Namespace).count()
 }
 
 fn detect_scope_kind(trimmed: &str) -> Option<BraceKind> {
@@ -477,8 +418,21 @@ fn normalize_preproc(trimmed: &str) -> String {
     }
 }
 
-/// Sorts contiguous `#include` blocks: quoted `"..."` headers first (alphabetical),
-/// then angled `<...>` headers (alphabetical), preserving blank lines and `#if` boundaries.
+/// Strictly total, deterministic comparator for `#include` directives:
+/// 1. Quoted `"..."` project headers before angled `<...>` system headers
+/// 2. Case-insensitive lexicographical order
+/// 3. Exact byte-order tie-breaker (guarantees strict total order regardless of input order)
+pub fn compare_includes(a: &str, b: &str) -> std::cmp::Ordering {
+    let a_sys = a.contains('<');
+    let b_sys = b.contains('<');
+    a_sys
+        .cmp(&b_sys)
+        .then_with(|| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()))
+        .then_with(|| a.cmp(b))
+}
+
+/// Sorts contiguous `#include` blocks using `compare_includes` and deduplicates identical directives,
+/// preserving blank lines and `#if`/`#pragma` boundaries.
 fn sort_include_blocks(lines: &[&str]) -> Vec<String> {
     let mut out = Vec::with_capacity(lines.len());
     let mut i = 0;
@@ -489,11 +443,7 @@ fn sort_include_blocks(lines: &[&str]) -> Vec<String> {
                 i += 1;
             }
             let mut block: Vec<String> = lines[start..i].iter().map(|l| normalize_preproc(l.trim())).collect();
-            block.sort_by(|a, b| {
-                let a_sys = a.contains('<');
-                let b_sys = b.contains('<');
-                a_sys.cmp(&b_sys).then_with(|| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()))
-            });
+            block.sort_by(|a, b| compare_includes(a, b));
             block.dedup();
             out.extend(block);
         } else {
@@ -504,7 +454,7 @@ fn sort_include_blocks(lines: &[&str]) -> Vec<String> {
     out
 }
 
-fn is_sortable_include(line: &str) -> bool {
+pub fn is_sortable_include(line: &str) -> bool {
     let t = line.trim();
     if !t.starts_with('#') {
         return false;
@@ -617,10 +567,19 @@ fn normalize_cpp_line(s: &str, in_block_comment: &mut bool, raw_str_delim: &mut 
             i += 1;
             continue;
         }
-        // Ensure space before `{` after `)` or identifier/keyword (e.g. `if (x){` -> `if (x) {`, `struct Foo{` -> `struct Foo {`)
+        // Ensure space before `{` after `)` / `]` or type/control headers (e.g. `if (x){` -> `if (x) {`, `class Widget{` -> `class Widget {`)
         if c == b'{' && !out.is_empty() {
             let prev = out.as_bytes()[out.len() - 1];
-            if prev == b')' || prev == b']' {
+            let header_brace = (prev.is_ascii_alphanumeric() || prev == b'_')
+                && (is_leading_keyword(s, "class")
+                    || is_leading_keyword(s, "struct")
+                    || is_leading_keyword(s, "union")
+                    || is_leading_keyword(s, "enum")
+                    || is_leading_keyword(s, "namespace")
+                    || is_leading_keyword(s, "else")
+                    || is_leading_keyword(s, "try")
+                    || is_leading_keyword(s, "do"));
+            if prev == b')' || prev == b']' || header_brace {
                 out.push(' ');
             }
             out.push('{');
@@ -731,35 +690,22 @@ fn collect_files(dir: &str, include_cpp: bool, out: &mut Vec<String>) {
     }
 }
 
-/// `kaon fmt [--check] [--style=google|llvm|webkit|allman] [--sort-includes] [--build-only] [FILE_OR_DIR...]`
+/// `kaon fmt [--check] [--build-only] [FILE_OR_DIR...]`
 pub fn fmt_cmd(args: &[String]) -> Result<u8, String> {
     let mut check = false;
-    let mut style = CppStyle::Google;
-    let mut sort_includes = false;
     let mut include_cpp = true;
     let mut inputs = Vec::new();
 
-    let mut i = 0;
-    while i < args.len() {
-        let a = &args[i];
+    for a in args {
         if a == "--check" {
             check = true;
-        } else if a == "--sort-includes" {
-            sort_includes = true;
         } else if a == "--build-only" {
             include_cpp = false;
-        } else if a == "--style" {
-            i += 1;
-            let v = args.get(i).ok_or("fmt: --style needs a value")?;
-            style = CppStyle::parse(v)?;
-        } else if let Some(v) = a.strip_prefix("--style=") {
-            style = CppStyle::parse(v)?;
         } else if a.starts_with('-') {
             return Err(format!("fmt: unknown option {a}"));
         } else {
             inputs.push(absolute(a));
         }
-        i += 1;
     }
     if inputs.is_empty() {
         inputs.push(absolute("."));
@@ -782,7 +728,7 @@ pub fn fmt_cmd(args: &[String]) -> Result<u8, String> {
     for f in &files {
         let orig = std::fs::read_to_string(f).map_err(|e| format!("can't read {f}: {e}"))?;
         let formatted = if is_cpp_file(f) {
-            format_cpp(&orig, style, sort_includes)
+            format_cpp(&orig)
         } else {
             format_source(&orig).map_err(|e| format!("{f}: {e}"))?
         };
@@ -827,12 +773,13 @@ endif
     }
 
     #[test]
-    fn formats_cpp_google_style_and_sorts_includes_idempotently() {
+    fn formats_cpp_canonical_style_and_sorts_includes_deterministically() {
         let messy = "\
 #include <vector>
 #include \"zeta.hpp\"
 #include <algorithm>
 #include \"alpha.hpp\"
+#include <vector>
 
 namespace demo {
 class Widget{
@@ -850,40 +797,22 @@ int x_ = 0;
 };
 }
 ";
-        let got = format_cpp(messy, CppStyle::Google, true);
+        let got = format_cpp(messy);
         let expected = "\
-#include \"alpha.hpp\"
-#include \"zeta.hpp\"
-#include <algorithm>
-#include <vector>
-
-namespace demo {
-class Widget{
-public:
-  int compute(int a, int b) {
-    if (a>b) {
-      for (int i=0; i<a; ++i) {
-        b+=i;
-      }
-    }
-    return b;
-  }
-private:
-  int x_ = 0;
-};
-}
-";
+#include \"alpha.hpp\"\n#include \"zeta.hpp\"\n#include <algorithm>\n#include <vector>\n\nnamespace demo {\nclass Widget {\npublic:\n  int compute(int a, int b) {\n    if (a>b) {\n      for (int i=0; i<a; ++i) {\n        b+=i;\n      }\n    }\n    return b;\n  }\nprivate:\n  int x_ = 0;\n};\n}\n";
         assert_eq!(got, expected);
         // Strictly idempotent
-        assert_eq!(format_cpp(&got, CppStyle::Google, true), got);
+        assert_eq!(format_cpp(&got), got);
     }
 
     #[test]
-    fn formats_cpp_allman_and_preserves_raw_strings() {
-        let src = "int f() {\nconst char* s = R\"raw(\n  keep   spaces\n)raw\";\nreturn 0;\n}\n";
-        let got = format_cpp(src, CppStyle::Allman, false);
-        assert!(got.contains("int f()\n{\n"));
-        assert!(got.contains("  keep   spaces\n"));
-        assert_eq!(format_cpp(&got, CppStyle::Allman, false), got);
+    fn preserves_raw_strings_and_strict_include_tiebreak() {
+        let src = "#include \"b.hpp\"\n#include \"B.hpp\"\nint f() {\nconst char* s = R\"raw(\n  keep   spaces\n)raw\";\nreturn 0;\n}\n";
+        let rev = "#include \"B.hpp\"\n#include \"b.hpp\"\nint f() {\nconst char* s = R\"raw(\n  keep   spaces\n)raw\";\nreturn 0;\n}\n";
+        let got1 = format_cpp(src);
+        let got2 = format_cpp(rev);
+        assert_eq!(got1, got2, "include sort must be permutation-invariant");
+        assert!(got1.contains("  keep   spaces\n"));
+        assert_eq!(format_cpp(&got1), got1);
     }
 }

@@ -20,7 +20,7 @@ use crate::cpp_index::{
     SYM_ENUM, SYM_FUNCTION, SYM_METHOD, SYM_NAMESPACE, SYM_STRUCT, compute_folding_ranges,
     compute_selection_ranges,
 };
-use crate::fmt::{CppStyle, format_cpp, format_source, is_cpp_file};
+use crate::fmt::{format_cpp, format_source, is_cpp_file};
 use crate::json;
 use crate::json::Value as Json;
 use crate::parse::{self, Expr, ExprKind, Stmt};
@@ -1795,7 +1795,7 @@ pub fn handle_message(
             if let Some(t) = session.docs.get(uri) {
                 let line_count = t.lines().count() + 1;
                 if is_cpp_file(&path) {
-                    let sorted = format_cpp(t, CppStyle::Google, true);
+                    let sorted = format_cpp(t);
                     if sorted != *t {
                         let mut ch = json::Map::new();
                         ch.insert(
@@ -1916,7 +1916,7 @@ pub fn handle_message(
             let path = uri_to_path(uri);
             let edits = session.docs.get(uri).and_then(|t| {
                 let formatted = if is_cpp_file(&path) {
-                    format_cpp(t, CppStyle::Google, false)
+                    format_cpp(t)
                 } else {
                     format_source(t).ok()?
                 };

@@ -64,7 +64,7 @@ With build folders of your own:
        kaon clean [-C BUILD_FOLDER] [--dry-run]
        kaon watch [-C BUILD_FOLDER] [--test] [--affected] [--poll] [--interval MS] [--once]
        kaon ide [-C BUILD_FOLDER]
-       kaon fmt [--check] [--style=google|llvm|webkit|allman] [--sort-includes] [FILE_OR_DIR...]
+       kaon fmt [--check] [--build-only] [FILE_OR_DIR...]
        kaon cache [stats [--json] | explain CMD... | gc | clear | -- CMD...]
        kaon lsif [SOURCE_DIR] [-o dump.lsif | --stdout]
        kaon lsp [--listen HOST:PORT | --connect HOST:PORT | --daemon [--port PORT]]
