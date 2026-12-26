@@ -6,6 +6,8 @@
 //!
 //! Canonical SOTA C++23 style (no style flags, strictly deterministic & idempotent):
 //! - 2-space indentation, flat namespaces, attached K&R/1TBS braces, outdented access/switch labels
+//! - Knuth-Plass optimal dynamic-programming line-breaking (100-col target, quadratic raggedness
+//!   balance, semantic precedence & nesting-depth penalties, orphan avoidance, rhythm alignment)
 //! - Always-on deterministic `#include` sorting (quoted `"..."` then angled `<...>`, case-insensitive with byte tie-break, deduplicated)
 //! - Verbatim raw string literals (`R"d(...)d"`), preserved comments and macro continuations, LF endings.
 
@@ -81,12 +83,11 @@ pub fn format_source(src: &str) -> Result<String, String> {
         let eff_bracket = bracket_depth.saturating_sub(leading_close);
         let indent_level = block_indent + eff_bracket;
 
-        for _ in 0..indent_level {
-            out.push_str("  ");
-        }
         let normalized = normalize_line_spacing(trimmed);
-        out.push_str(&normalized);
-        out.push('\n');
+        for wrapped in knuth_plass_wrap_build(&normalized, indent_level) {
+            out.push_str(&wrapped);
+            out.push('\n');
+        }
 
         if count_triple_quotes(trimmed) % 2 == 1 {
             in_multiline_str = true;
@@ -256,6 +257,7 @@ pub fn format_cpp(src: &str) -> String {
     let mut in_preproc_cont = false;
     let mut prev_blank = false;
     let mut pending_kind: Option<BraceKind> = None;
+    let mut prev_code_line = String::new();
 
     for line in &lines {
         // Inside a multi-line raw string literal: emit completely verbatim.
@@ -308,6 +310,7 @@ pub fn format_cpp(src: &str) -> String {
                 out.push('\n');
                 prev_blank = true;
             }
+            prev_code_line.clear();
             continue;
         }
         prev_blank = false;
@@ -318,6 +321,7 @@ pub fn format_cpp(src: &str) -> String {
             out.push_str(&normalized);
             out.push('\n');
             in_preproc_cont = normalized.ends_with('\\');
+            prev_code_line.clear();
             continue;
         }
 
@@ -344,6 +348,13 @@ pub fn format_cpp(src: &str) -> String {
             level = level.saturating_sub(1);
         } else if is_switch_label && matches!(brace_stack.last(), Some(BraceKind::Switch)) {
             level = level.saturating_sub(1);
+        } else if paren_depth == 0
+            && lead_close_braces == 0
+            && !is_access
+            && !is_switch_label
+            && is_cpp_continuation(&prev_code_line, trimmed)
+        {
+            level += 2;
         }
 
         // Detect scope kind hints for `{` on this or the next line.
@@ -354,11 +365,22 @@ pub fn format_cpp(src: &str) -> String {
         // Normalize C++ spacing outside strings/comments.
         let formatted_line = normalize_cpp_line(trimmed, &mut in_block_comment, &mut raw_str_delim);
 
-        for _ in 0..level {
-            out.push_str(INDENT);
+        // Knuth-Plass optimal line-breaking for lines exceeding MAX_COL.
+        let wrapped_lines = if !in_block_comment && raw_str_delim.is_none() {
+            knuth_plass_wrap_cpp(&formatted_line, level, paren_depth)
+        } else {
+            vec![format!("{}{formatted_line}", INDENT.repeat(level))]
+        };
+        for wl in &wrapped_lines {
+            out.push_str(wl);
+            out.push('\n');
         }
-        out.push_str(&formatted_line);
-        out.push('\n');
+        if !trimmed.starts_with("//") && !trimmed.starts_with("/*") {
+            prev_code_line = wrapped_lines
+                .last()
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+        }
 
         // Update brace stack and paren depth from the rest of the line (after leading `}`).
         let rest = &trimmed[lead_close_braces..];
@@ -675,6 +697,391 @@ fn scan_cpp_delimiters(s: &str) -> (usize, usize, isize) {
     (b_open, b_close, p_delta)
 }
 
+// ---------------------------------------------------------------------------
+// Knuth-Plass Optimal Line-Breaking + Precedence-Weighted Code Layout Engine
+// ---------------------------------------------------------------------------
+
+const MAX_COL: usize = 100;
+
+fn is_cpp_continuation(prev: &str, curr: &str) -> bool {
+    if prev.is_empty() || curr.starts_with("//") || curr.starts_with("/*") {
+        return false;
+    }
+    if prev.ends_with(';') || prev.ends_with('{') || prev.ends_with('}') {
+        return false;
+    }
+    let starts_cont = curr.starts_with("&&")
+        || curr.starts_with("||")
+        || curr.starts_with("<<")
+        || curr.starts_with(">>")
+        || curr.starts_with("->")
+        || curr.starts_with('.')
+        || curr.starts_with("? ")
+        || curr.starts_with(": ")
+        || curr.starts_with("+ ")
+        || curr.starts_with("- ")
+        || curr.starts_with("==")
+        || curr.starts_with("!=")
+        || curr.starts_with("<=")
+        || curr.starts_with(">=")
+        || curr.starts_with("<=>")
+        || is_leading_keyword(curr, "requires");
+    if starts_cont {
+        return true;
+    }
+    prev.ends_with('=')
+        || prev.ends_with(',')
+        || prev.ends_with("&&")
+        || prev.ends_with("||")
+        || prev.ends_with("<<")
+        || prev.ends_with(">>")
+        || prev.ends_with('+')
+        || prev.ends_with('-')
+        || prev.ends_with('?')
+}
+
+struct FmtToken<'a> {
+    text: &'a str,
+    space_before: bool,
+    /// Relative paren/bracket depth right AFTER this token.
+    depth_after: usize,
+    /// Penalty for breaking right BEFORE this token (`None` = unbreakable).
+    break_penalty: Option<u64>,
+}
+
+fn has_unquoted_line_comment_or_raw_str(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0;
+    let mut in_str = false;
+    let mut in_char = false;
+    while i < b.len() {
+        let c = b[i];
+        if in_str {
+            if c == b'\\' && i + 1 < b.len() { i += 2; continue; }
+            if c == b'"' { in_str = false; }
+            i += 1; continue;
+        }
+        if in_char {
+            if c == b'\\' && i + 1 < b.len() { i += 2; continue; }
+            if c == b'\'' { in_char = false; }
+            i += 1; continue;
+        }
+        if c == b'R' && i + 1 < b.len() && b[i + 1] == b'"' { return true; }
+        if c == b'/' && i + 1 < b.len() && b[i + 1] == b'/' { return true; }
+        if c == b'"' { in_str = true; }
+        else if c == b'\'' { in_char = true; }
+        i += 1;
+    }
+    false
+}
+
+fn tokenize_cpp_for_wrap(s: &str) -> Vec<FmtToken<'_>> {
+    let b = s.as_bytes();
+    let mut toks: Vec<FmtToken<'_>> = Vec::new();
+    let mut i = 0;
+    let mut depth = 0usize;
+    let mut pending_space = false;
+
+    while i < b.len() {
+        if b[i] == b' ' || b[i] == b'\t' {
+            pending_space = true;
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let c = b[i];
+        if c == b'"' || c == b'\'' {
+            let q = c;
+            i += 1;
+            while i < b.len() {
+                if b[i] == b'\\' && i + 1 < b.len() { i += 2; continue; }
+                if b[i] == q { i += 1; break; }
+                i += 1;
+            }
+        } else if c == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+            if let Some(off) = s[i + 2..].find("*/") {
+                i += 2 + off + 2;
+            } else {
+                i = b.len();
+            }
+        } else if c.is_ascii_alphanumeric() || c == b'_' {
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+        } else {
+            // Multi-char C++23 operators
+            let rem = &s[i..];
+            let op_len = if rem.starts_with("<=>") || rem.starts_with("<<=") || rem.starts_with(">>=") {
+                3
+            } else if [
+                "::", "->", "&&", "||", "<<", ">>", "==", "!=", "<=", ">=", "+=", "-=", "*=",
+                "/=", "%=", "^=", "|=", "&=", "++", "--",
+            ]
+            .iter()
+            .any(|op| rem.starts_with(op))
+            {
+                2
+            } else {
+                1
+            };
+            i += op_len;
+        }
+        let text = &s[start..i];
+        if text == "(" || text == "[" {
+            depth += 1;
+        } else if text == ")" || text == "]" {
+            depth = depth.saturating_sub(1);
+        }
+        toks.push(FmtToken {
+            text,
+            space_before: pending_space && !toks.is_empty(),
+            depth_after: depth,
+            break_penalty: None,
+        });
+        pending_space = false;
+    }
+
+    // Classify semantic break opportunities between token[k-1] and token[k].
+    for k in 1..toks.len() {
+        let prev = toks[k - 1].text;
+        let curr = toks[k].text;
+        let d = toks[k - 1].depth_after as u64;
+        let sp = toks[k].space_before;
+        // Never break directly before punctuation that attaches left.
+        if matches!(curr, "," | ";" | ")" | "]" | "::" | "++" | "--") {
+            continue;
+        }
+        let pen = if prev == "," {
+            Some(35 + 45 * d)
+        } else if sp && (curr == "||" || curr == "&&") {
+            Some(25 + 45 * d)
+        } else if sp && (curr == "?" || curr == ":") {
+            Some(45 + 45 * d)
+        } else if sp && (curr == "<<" || curr == ">>") {
+            Some(50 + 45 * d)
+        } else if curr == "." || curr == "->" {
+            Some(55 + 45 * d)
+        } else if curr == "requires" && sp {
+            Some(40 + 45 * d)
+        } else if prev == "(" || prev == "[" {
+            Some(65 + 45 * d)
+        } else if matches!(prev, "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "|=" | "&=" | "^=" | "<<=" | ">>=") {
+            Some(70 + 45 * d)
+        } else if sp && matches!(curr, "==" | "!=" | "<=>" | "<=" | ">=") {
+            Some(85 + 45 * d)
+        } else if sp && (curr == "+" || curr == "-") {
+            Some(95 + 45 * d)
+        } else if sp {
+            Some(160 + 55 * d)
+        } else {
+            None
+        };
+        toks[k].break_penalty = pen;
+    }
+    toks
+}
+
+/// Solves global minimum-demerit line breaking via Knuth-Plass dynamic programming.
+/// Combines quadratic raggedness balance, hard 100-column quadratic overflow avoidance,
+/// semantic operator-precedence & nesting-depth penalties, same-depth rhythm bonus,
+/// and final-line orphan avoidance.
+fn knuth_plass_wrap_cpp(line: &str, base_level: usize, start_paren_depth: usize) -> Vec<String> {
+    let base_cols = base_level * 2;
+    if base_cols + line.len() <= MAX_COL
+        || line.starts_with("//")
+        || line.starts_with("/*")
+        || has_unquoted_line_comment_or_raw_str(line)
+    {
+        return vec![format!("{}{line}", "  ".repeat(base_level))];
+    }
+
+    let toks = tokenize_cpp_for_wrap(line);
+    let n = toks.len();
+    if n <= 1 {
+        return vec![format!("{}{line}", "  ".repeat(base_level))];
+    }
+
+    // Prefix rendered lengths so any segment [j..i] width is O(1).
+    let mut pref_len = vec![0usize; n + 1];
+    for k in 0..n {
+        let sp = if k > 0 && toks[k].space_before { 1 } else { 0 };
+        pref_len[k + 1] = pref_len[k] + sp + toks[k].text.len();
+    }
+    let seg_len = |j: usize, i: usize| -> usize {
+        let raw = pref_len[i] - pref_len[j];
+        if j > 0 && toks[j].space_before {
+            raw.saturating_sub(1)
+        } else {
+            raw
+        }
+    };
+    let indent_levels_at = |j: usize| -> usize {
+        if j == 0 {
+            base_level
+        } else {
+            let d = start_paren_depth + toks[j - 1].depth_after;
+            if d > 0 {
+                base_level + d
+            } else {
+                base_level + 2
+            }
+        }
+    };
+
+    const INF: u64 = u64::MAX / 4;
+    let mut dp = vec![INF; n + 1];
+    let mut prev_idx = vec![0usize; n + 1];
+    dp[0] = 0;
+
+    for i in 1..=n {
+        if i < n && toks[i].break_penalty.is_none() {
+            continue;
+        }
+        let mut best_cost = INF;
+        let mut best_j = 0usize;
+        for j in (0..i).rev() {
+            if dp[j] >= INF {
+                continue;
+            }
+            let ind_cols = indent_levels_at(j) * 2;
+            let slen = seg_len(j, i);
+            let w = ind_cols + slen;
+            // Bounded lookahead: once far beyond MAX_COL and we already have a feasible split, stop.
+            if w > MAX_COL + 40 && best_cost < INF {
+                break;
+            }
+            let overflow = if w > MAX_COL {
+                let over = (w - MAX_COL) as u64;
+                over * over * 120 + 8_000
+            } else {
+                0
+            };
+            // Knuth-Plass quadratic raggedness/balance demerit on non-final lines.
+            let ragged = if i < n {
+                let slack = MAX_COL.saturating_sub(w) as u64;
+                (slack * slack) / 14
+            } else {
+                0
+            };
+            // Final-line orphan avoidance.
+            let orphan = if i == n && j > 0 && slen < 10 { 320 } else { 0 };
+            // Semantic break penalty at i (0 at end-of-line).
+            let mut brk = if i < n { toks[i].break_penalty.unwrap_or(0) } else { 0 };
+            // Same-depth rhythm bonus for sibling breaks.
+            if j > 0 && i < n && toks[j - 1].depth_after == toks[i - 1].depth_after {
+                brk = brk.saturating_sub(15);
+            }
+            let cost = dp[j].saturating_add(overflow + ragged + orphan + brk);
+            if cost < best_cost {
+                best_cost = cost;
+                best_j = j;
+            }
+        }
+        dp[i] = best_cost;
+        prev_idx[i] = best_j;
+    }
+
+    // Backtrack optimal break points.
+    let mut spans = Vec::new();
+    let mut cur = n;
+    while cur > 0 {
+        let p = prev_idx[cur];
+        spans.push((p, cur));
+        cur = p;
+    }
+    spans.reverse();
+
+    let mut out = Vec::with_capacity(spans.len());
+    for (j, i) in spans {
+        let mut s = "  ".repeat(indent_levels_at(j));
+        for k in j..i {
+            if k > j && toks[k].space_before {
+                s.push(' ');
+            }
+            s.push_str(toks[k].text);
+        }
+        out.push(s);
+    }
+    out
+}
+
+/// Knuth-Plass optimal comma-boundary line wrapper for `kaon.build` / `meson.build` lines > MAX_COL.
+fn knuth_plass_wrap_build(line: &str, indent_level: usize) -> Vec<String> {
+    let base_cols = indent_level * 2;
+    if base_cols + line.len() <= MAX_COL || line.starts_with('#') || line.contains("'''") {
+        return vec![format!("{}{line}", "  ".repeat(indent_level))];
+    }
+    // Find comma break positions outside single-quoted strings and comments.
+    let b = line.as_bytes();
+    let mut breaks = vec![0usize];
+    let mut in_str = false;
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if in_str {
+            if c == b'\\' && i + 1 < b.len() { i += 2; continue; }
+            if c == b'\'' { in_str = false; }
+            i += 1; continue;
+        }
+        if c == b'#' { return vec![format!("{}{line}", "  ".repeat(indent_level))]; }
+        if c == b'\'' { in_str = true; i += 1; continue; }
+        if c == b',' {
+            let mut next = i + 1;
+            while next < b.len() && b[next] == b' ' { next += 1; }
+            if next < b.len() {
+                breaks.push(next);
+            }
+        }
+        i += 1;
+    }
+    breaks.push(b.len());
+    if breaks.len() <= 2 {
+        return vec![format!("{}{line}", "  ".repeat(indent_level))];
+    }
+
+    let m = breaks.len() - 1;
+    const INF: u64 = u64::MAX / 4;
+    let mut dp = vec![INF; m + 1];
+    let mut prev = vec![0usize; m + 1];
+    dp[0] = 0;
+    for bi in 1..=m {
+        for bj in 0..bi {
+            if dp[bj] >= INF { continue; }
+            let seg = line[breaks[bj]..breaks[bi]].trim();
+            let ind = if bj == 0 { indent_level * 2 } else { (indent_level + 1) * 2 };
+            let w = ind + seg.len();
+            let overflow = if w > MAX_COL {
+                let o = (w - MAX_COL) as u64;
+                o * o * 120 + 8_000
+            } else { 0 };
+            let ragged = if bi < m {
+                let slack = MAX_COL.saturating_sub(w) as u64;
+                (slack * slack) / 14
+            } else { 0 };
+            let cost = dp[bj].saturating_add(overflow + ragged + 35);
+            if cost < dp[bi] {
+                dp[bi] = cost;
+                prev[bi] = bj;
+            }
+        }
+    }
+    let mut spans = Vec::new();
+    let mut cur = m;
+    while cur > 0 {
+        let p = prev[cur];
+        spans.push((p, cur));
+        cur = p;
+    }
+    spans.reverse();
+    spans
+        .into_iter()
+        .map(|(bj, bi)| {
+            let ind = if bj == 0 { indent_level } else { indent_level + 1 };
+            format!("{}{}", "  ".repeat(ind), line[breaks[bj]..breaks[bi]].trim())
+        })
+        .collect()
+}
+
 fn collect_files(dir: &str, include_cpp: bool, out: &mut Vec<String>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for e in entries.flatten() {
@@ -814,5 +1221,28 @@ int x_ = 0;
         assert_eq!(got1, got2, "include sort must be permutation-invariant");
         assert!(got1.contains("  keep   spaces\n"));
         assert_eq!(format_cpp(&got1), got1);
+    }
+
+    #[test]
+    fn knuth_plass_wraps_cpp23_and_build_files_optimally_and_idempotently() {
+        // 1. Long boolean condition breaks cleanly before `&&` with balanced lines (<= 100 cols).
+        let long_bool = "bool check(int alpha_count, int beta_count, int gamma_count, int delta_count) {\n  return alpha_count > 10 && beta_count > 20 && gamma_count > 30 && delta_count > 40 && alpha_count < 999;\n}\n";
+        let got_bool = format_cpp(long_bool);
+        assert!(got_bool.lines().all(|l| l.len() <= MAX_COL), "overflowed MAX_COL:\n{got_bool}");
+        assert!(got_bool.contains("\n      && "), "expected break before && with 4-space continuation:\n{got_bool}");
+        assert_eq!(format_cpp(&got_bool), got_bool, "boolean wrap must be strictly idempotent");
+
+        // 2. Long function call wraps at outer commas, never stranding an orphan, and is idempotent.
+        let long_call = "void run() {\n  dispatch_render_pipeline(primary_viewport_handle, secondary_shadow_atlas, ambient_occlusion_buffer, final_color_target);\n}\n";
+        let got_call = format_cpp(long_call);
+        assert!(got_call.lines().all(|l| l.len() <= MAX_COL), "overflowed MAX_COL:\n{got_call}");
+        assert!(got_call.lines().count() >= 4, "expected multi-line wrap:\n{got_call}");
+        assert_eq!(format_cpp(&got_call), got_call, "call wrap must be strictly idempotent");
+
+        // 3. Long kaon.build call wraps cleanly at commas under MAX_COL and is idempotent.
+        let long_build = "executable('kaon_engine', 'src/core_renderer.cpp', 'src/shadow_pipeline.cpp', 'src/virtual_geometry.cpp', 'src/audio_mixer.cpp')\n";
+        let got_build = format_source(long_build).unwrap();
+        assert!(got_build.lines().all(|l| l.len() <= MAX_COL), "build overflowed MAX_COL:\n{got_build}");
+        assert_eq!(format_source(&got_build).unwrap(), got_build, "build wrap must be strictly idempotent");
     }
 }
