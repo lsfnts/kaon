@@ -208,6 +208,8 @@ pub struct Backend<'a> {
     all: Vec<String>,
     objects: HashMap<*const Target, Rc<Vec<String>>>,
     outputs: HashSet<String>,
+    /// Sources of targets with C++ modules. What they import decides the arguments, so a change configures again.
+    module_sources: Vec<String>,
 }
 
 /// Longer commands go through a response file.
@@ -228,6 +230,7 @@ pub fn write(i: &Interp, kaon: &str) -> R<()> {
         all: vec![],
         objects: HashMap::new(),
         outputs: HashSet::new(),
+        module_sources: vec![],
     };
     b.compile_db.push('[');
     b.rules(kaon)?;
@@ -289,7 +292,9 @@ impl Backend<'_> {
                 "rule {l}_COMPILER\n  command = {cmd} $ARGS -MD -MQ $out -MF $out.d -o $out -c $in\n  deps = gcc\n  \
                  depfile = $out.d\n  description = Compiling {name} object $out\n\n\
                  rule {l}_PCH\n  command = {cmd} $ARGS -MD -MQ $out -MF $out.d -o $out -c $in\n  deps = gcc\n  \
-                 depfile = $out.d\n  description = Precompiling header $in\n\n"
+                 depfile = $out.d\n  description = Precompiling header $in\n\n\
+                 rule {l}_BMI\n  command = {cmd} $ARGS -MD -MQ $out -MF $out.d -o $out $in\n  deps = gcc\n  \
+                 depfile = $out.d\n  description = Precompiling module $in\n\n"
             )
             .unwrap();
             let link = escape(&command(&c.link_cmd));
@@ -671,19 +676,31 @@ impl Backend<'_> {
     }
 
     /// Groups C/C++/ObjC sources into unity translation units when `unity` is active for this target.
-    fn apply_unity(&self, t: &Target, files: Vec<File>) -> R<Vec<File>> {
+    /// In `smart` mode, git-dirty files stay standalone for instant incremental rebuilds while cold
+    /// files are LPT bin-packed by historical `.kaon_log` compile durations.
+    fn apply_unity(&self, t: &Target, files: Vec<File>, module_files: &HashSet<String>) -> R<Vec<File>> {
         if t.rust.is_some() {
             return Ok(files);
         }
         let mode = self.opt(t, "unity");
-        let enabled = mode == "on" || (mode == "subprojects" && !t.subproject.is_empty());
+        let is_smart = mode == "smart";
+        let enabled = mode == "on" || is_smart || (mode == "subprojects" && !t.subproject.is_empty());
         if !enabled {
             return Ok(files);
         }
         let chunk_size: usize = self.opt(t, "unity_size").parse().unwrap_or(4).max(1);
+        let dirty_set: HashSet<String> = if is_smart { git_dirty_files(&self.i.src).unwrap_or_default() } else { HashSet::new() };
+        let build_log = if is_smart { crate::exec::load_build_log(&self.i.build) } else { HashMap::new() };
+
         let mut by_lang: Vec<(&'static str, Vec<File>)> = Vec::new();
         let mut passthrough: Vec<File> = Vec::new();
         for f in files {
+            // Never fold C++20/23 module units or actively edited (smart mode) files into unity blobs.
+            let full = self.i.full_path(&f);
+            if module_files.contains(&f.path) || (is_smart && dirty_set.contains(&normalize(&slashes(&full)))) {
+                passthrough.push(f);
+                continue;
+            }
             match lang_of(&f.path) {
                 Some(l @ ("c" | "cpp" | "objc" | "objcpp")) => {
                     if let Some((_, list)) = by_lang.iter_mut().find(|(k, _)| *k == l) {
@@ -710,7 +727,37 @@ impl Backend<'_> {
                 _ => "mm",
             };
             mkdir(&join(&self.i.build, &unity_dir))?;
-            for chunk in list.chunks(chunk_size) {
+            let buckets: Vec<Vec<File>> = if is_smart {
+                // Cost-balanced Longest-Processing-Time-First (LPT) bin packing.
+                let n_bins = list.len().div_ceil(chunk_size);
+                let mut weighted: Vec<(u64, File)> = list
+                    .into_iter()
+                    .map(|f| {
+                        let base = basename(&f.path);
+                        let ms = build_log
+                            .iter()
+                            .find(|(k, _)| k.contains(base))
+                            .map(|(_, v)| v.duration_ms().max(10))
+                            .unwrap_or_else(|| {
+                                std::fs::metadata(self.i.full_path(&f)).map_or(50, |m| (m.len() / 256).max(10))
+                            });
+                        (ms, f)
+                    })
+                    .collect();
+                weighted.sort_by(|a, b| b.0.cmp(&a.0));
+                let mut bins: Vec<(u64, Vec<File>)> = (0..n_bins).map(|_| (0, Vec::new())).collect();
+                for (cost, f) in weighted {
+                    if let Some(best) = bins.iter_mut().filter(|(_, v)| v.len() < chunk_size).min_by_key(|(c, _)| *c) {
+                        best.0 += cost;
+                        best.1.push(f);
+                    }
+                }
+                bins.into_iter().map(|(_, v)| v).filter(|v| !v.is_empty()).collect()
+            } else {
+                list.chunks(chunk_size).map(|c| c.to_vec()).collect()
+            };
+
+            for chunk in buckets {
                 if chunk.len() == 1 {
                     out.push(chunk[0].clone());
                     continue;
@@ -718,7 +765,7 @@ impl Backend<'_> {
                 let rel = format!("{unity_dir}/{}-unity{idx}.{ext}", t.name);
                 idx += 1;
                 let mut body = String::from("/* Generated by Kaon unity build. */\n");
-                for src in chunk {
+                for src in &chunk {
                     let full = self.i.full_path(src);
                     writeln!(body, "#include \"{}\"", full.replace('\\', "/")).unwrap();
                 }
@@ -781,8 +828,51 @@ impl Backend<'_> {
             }
         }
         files.extend(t.sources.iter().cloned());
-        files = self.apply_unity(t, files)?;
+        // Scan C++20/23 module units when present.
+        let cpp_pairs: Vec<(String, String)> = files
+            .iter()
+            .filter(|f| lang_of(&f.path) == Some("cpp") && !f.built)
+            .map(|f| (f.path.clone(), self.i.full_path(f)))
+            .collect();
+        let mod_graph = if cpp_pairs.iter().any(|(k, _)| crate::cpp_modules::is_module_interface_ext(k)) {
+            self.module_sources.extend(cpp_pairs.iter().map(|(_, full)| full.clone()));
+            crate::cpp_modules::analyze_target_modules(&cpp_pairs).map_err(|e| crate::interp::Error { msg: e, at: None })?
+        } else {
+            crate::cpp_modules::ModuleGraph::default()
+        };
+        let module_files: HashSet<String> = mod_graph.scans.keys().cloned().collect();
+        files = self.apply_unity(t, files, &module_files)?;
         let mut pch_done = HashSet::new();
+        let mut bmi_by_mod: HashMap<String, String> = HashMap::new();
+        // Precompile C++20/23 module interfaces into BMIs (`.pcm`) in topological order.
+        if !mod_graph.topo_interfaces.is_empty() {
+            for iface_key in &mod_graph.topo_interfaces {
+                if let Some(f) = files.iter().find(|f| &f.path == iface_key) {
+                    let c = self.compiler(t, "cpp", &f.path)?;
+                    let Some(mod_name) = mod_graph.scans.get(iface_key).and_then(|s| s.provides.as_ref()) else { continue };
+                    let safe = mod_name.replace([':', '.'], "_");
+                    let pcm = format!("{}/{safe}.pcm", t.private_dir());
+                    let mut a = self.compile_args(t, &c, false);
+                    if c.id == "clang" {
+                        a.extend(["-x".into(), "c++-module".into(), "--precompile".into()]);
+                    }
+                    let (flags, imp_pcms) = module_inputs(&mod_graph, &bmi_by_mod, iface_key, c.id == "clang");
+                    a.extend(flags);
+                    let src = self.i.from_build(f);
+                    let imp = if imp_pcms.is_empty() { String::new() } else { format!(" |{}", paths(imp_pcms.iter())) };
+                    let rule = self.rule(t, c.lang);
+                    write!(
+                        self.out,
+                        "build {}: {rule}_BMI {}{imp}{order}\n  ARGS = {}\n\n",
+                        path(&pcm),
+                        path(&src),
+                        escape(&command(&a))
+                    )
+                    .unwrap();
+                    bmi_by_mod.insert(mod_name.clone(), pcm);
+                }
+            }
+        }
         for f in &files {
             let Some(lang) = lang_of(&f.path).filter(|l| *l != "rust") else { continue };
             let c = self.compiler(t, lang, &f.path)?;
@@ -794,7 +884,8 @@ impl Backend<'_> {
                 args.insert(lang, (name, format!("{} {text}", command(&c.cmd))));
                 langs.push(c.lang);
             }
-            let mut deps = String::new();
+            let mut extra_imps: Vec<String> = Vec::new();
+            let mut extra_flags: Vec<String> = Vec::new();
             if use_pch && lang != "asm" && let Some(h) = t.pch.get(c.lang) {
                 let out = format!("{}/{}.{}", t.private_dir(), basename(h), if c.id == "clang" { "pch" } else { "gch" });
                 if pch_done.insert(c.lang) {
@@ -810,8 +901,12 @@ impl Backend<'_> {
                     let rule = self.rule(t, c.lang);
                     write!(self.out, "build {}: {rule}_PCH {src}{order}\n  ARGS = {a}\n\n", path(&out)).unwrap();
                 }
-                deps = format!(" | {}", path(&out));
+                extra_imps.push(out);
             }
+            let (flags, pcms) = module_inputs(&mod_graph, &bmi_by_mod, &f.path, c.id == "clang");
+            extra_flags.extend(flags);
+            extra_imps.extend(pcms);
+            let deps = if extra_imps.is_empty() { String::new() } else { format!(" |{}", paths(extra_imps.iter())) };
             let src = self.i.from_build(f);
             let obj = format!("{}/{}", t.private_dir(), self.object_name(t, f, suffix));
             if !self.outputs.insert(obj.clone()) {
@@ -819,15 +914,20 @@ impl Backend<'_> {
             }
             let (name, start) = &args[lang];
             let rule = self.rule(t, c.lang);
+            let extra_arg_str = if extra_flags.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", escape(&command(&extra_flags)))
+            };
             write!(
                 self.out,
-                "build {}: {rule}_COMPILER {}{deps}{order}\n  ARGS = ${name}\n\n",
+                "build {}: {rule}_COMPILER {}{deps}{order}\n  ARGS = ${name}{extra_arg_str}\n\n",
                 path(&obj),
                 path(&src)
             )
             .unwrap();
             let (o, dep) = (quote(&obj), quote(&format!("{obj}.d")));
-            let full = format!("{start} -MD -MQ {o} -MF {dep} -o {o} -c {}", quote(&src));
+            let full = format!("{start}{extra_arg_str} -MD -MQ {o} -MF {dep} -o {o} -c {}", quote(&src));
             self.push_compile_db(&full, &src, &obj);
             objects.push(obj);
         }
@@ -1303,7 +1403,7 @@ impl Backend<'_> {
         )
         .unwrap();
         let mut regen: Vec<String> = Vec::new();
-        for f in i.regen.iter().chain([&kaon.to_string()]) {
+        for f in i.regen.iter().chain(&self.module_sources).chain([&kaon.to_string()]) {
             let f = normalize(f);
             let f = relative(&f, &i.build).filter(|_| !is_abs(&i.to_src)).unwrap_or(f);
             if !regen.contains(&f) {
@@ -1411,6 +1511,69 @@ fn wrap(
     out.push("--".into());
     out.extend(cmd);
     out
+}
+
+fn git(src_dir: &str, args: &[&str]) -> Result<String, String> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(src_dir)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("can't run git: {e}"))?;
+    if !out.status.success() {
+        let why = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("git {} failed in {src_dir}: {}", args[0], why.lines().next().unwrap_or_default()));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The top of the repository, which the paths that git prints are relative to. `src_dir` may be a folder inside.
+fn git_root(src_dir: &str) -> Result<String, String> {
+    let up = git(src_dir, &["rev-parse", "--show-cdup"])?;
+    Ok(normalize(&slashes(&join(src_dir, up.trim()))))
+}
+
+/// The arguments with which a source finds its modules, and the files of these.
+fn module_inputs(
+    graph: &crate::cpp_modules::ModuleGraph,
+    pcms: &HashMap<String, String>,
+    source: &str,
+    is_clang: bool,
+) -> (Vec<String>, Vec<String>) {
+    let found: Vec<(String, String)> =
+        graph.all_requires(source).into_iter().filter_map(|m| Some((m.clone(), pcms.get(&m)?.clone()))).collect();
+    let mut flags: Vec<String> = Vec::new();
+    if is_clang && !found.is_empty() {
+        flags.extend(found.iter().map(|(m, pcm)| format!("-fmodule-file={m}={pcm}")));
+        // The depfile has those that were read.
+        flags.push("-fmodule-file-deps".into());
+    }
+    (flags, found.into_iter().map(|(_, pcm)| pcm).collect())
+}
+
+/// Normalized absolute paths of modified and untracked files in the repository that `src_dir` is in.
+pub fn git_dirty_files(src_dir: &str) -> Result<HashSet<String>, String> {
+    let root = git_root(src_dir)?;
+    let mut set = HashSet::new();
+    // With -z, names aren't quoted, and what a file was renamed from follows as an entry of its own.
+    let out = git(src_dir, &["status", "--porcelain", "-z", "-uall"])?;
+    let mut entries = out.split('\0');
+    while let Some(e) = entries.next() {
+        let (Some(state), Some(path)) = (e.get(..2), e.get(3..)) else { continue };
+        set.insert(normalize(&slashes(&join(&root, path))));
+        if state.contains(['R', 'C']) && let Some(old) = entries.next() {
+            set.insert(normalize(&slashes(&join(&root, old))));
+        }
+    }
+    Ok(set)
+}
+
+/// Normalized absolute paths of files that differ from those of a commit.
+pub fn git_changed_since(src_dir: &str, commit: &str) -> Result<HashSet<String>, String> {
+    let root = git_root(src_dir)?;
+    let out = git(src_dir, &["diff", "--name-only", "--no-relative", "-z", commit, "--"])?;
+    Ok(out.split('\0').filter(|p| !p.is_empty()).map(|p| normalize(&slashes(&join(&root, p)))).collect())
 }
 
 #[cfg(test)]

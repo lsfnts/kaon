@@ -1,4 +1,4 @@
-//! Build options: the built-in ones, and those of `meson.options`.
+//! Build options: the built-in ones, and those of `kaon.options` or `meson.options`.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -50,8 +50,8 @@ impl Opt {
         Ok(match &self.kind {
             OptKind::Str => OptValue::Str(text.to_string()),
             OptKind::Bool => match text.to_ascii_lowercase().as_str() {
-                "true" => OptValue::Bool(true),
-                "false" => OptValue::Bool(false),
+                "true" | "yes" | "on" => OptValue::Bool(true),
+                "false" | "no" | "off" => OptValue::Bool(false),
                 _ => return Err(bad("true or false")),
             },
             OptKind::Int(min, max) => {
@@ -69,6 +69,8 @@ impl Opt {
             }
             OptKind::Feature => match text {
                 "enabled" | "disabled" | "auto" => OptValue::Feature(text.to_string()),
+                "true" | "yes" | "on" => OptValue::Feature("enabled".into()),
+                "false" | "no" | "off" => OptValue::Feature("disabled".into()),
                 _ => return Err(bad("enabled, disabled or auto")),
             },
             OptKind::Array(choices) => {
@@ -96,6 +98,11 @@ pub struct Options {
     /// Values given on the command line or in machine files, and by `default_options`.
     pub given: HashMap<String, String>,
     pub defaults: HashMap<String, String>,
+}
+
+/// A build type sets these, so their values from before it was given don't count any more.
+pub fn replaced_by(buildtype: Option<&String>) -> &'static [&'static str] {
+    if buildtype.is_some_and(|b| b != "custom") { &["debug", "optimization"] } else { &[] }
 }
 
 fn combo(choices: &[&str]) -> OptKind {
@@ -174,7 +181,7 @@ impl Options {
         }
         add("cpp_eh", (combo(&["none", "default"]), text("default")), "C++ exceptions");
         add("cpp_rtti", flag(true), "C++ run-time type information");
-        add("unity", (combo(&["on", "off", "subprojects"]), text("off")), "Unity build");
+        add("unity", (combo(&["on", "off", "subprojects", "smart"]), text("off")), "Unity build (smart = PGBO git-aware)");
         add("unity_size", (OptKind::Int(Some(1), None), OptValue::Int(4)), "Unity block size");
         o
     }
@@ -209,6 +216,14 @@ impl Options {
         Ok(())
     }
 
+    /// Adds values that count more than those given before.
+    pub fn give(&mut self, new: HashMap<String, String>) {
+        for k in replaced_by(new.get("buildtype")) {
+            self.given.remove(*k);
+        }
+        self.given.extend(new);
+    }
+
     pub fn text(&self, name: &str) -> String {
         self.all.get(name).map(|o| o.value.to_text()).unwrap_or_default()
     }
@@ -235,5 +250,25 @@ mod tests {
         assert_eq!(o.list("b_sanitize"), ["address", "undefined"]);
         assert!(o.set("optimization", "9").is_err());
         assert!(o.set("nope", "1").is_err());
+    }
+
+    #[test]
+    fn a_later_build_type_counts() {
+        let mut o = Options::new();
+        let map = |v: &[(&str, &str)]| v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<HashMap<_, _>>();
+        for (new, expected) in [
+            (&[("optimization", "0"), ("debug", "true")][..], ("0", "true")),
+            (&[("buildtype", "release")], ("3", "false")),
+            (&[("debug", "true")], ("3", "true")),
+            (&[("buildtype", "custom")], ("3", "true")),
+            (&[("buildtype", "minsize"), ("debug", "false")], ("s", "false")),
+        ] {
+            o.give(map(new));
+            let mut now = Options::new();
+            // `custom` keeps what was there.
+            now.set_all(&map(&[("buildtype", "release")]), |_| true).unwrap();
+            now.set_all(&o.given, |_| true).unwrap();
+            assert_eq!((now.text("optimization").as_str(), now.text("debug").as_str()), expected, "{new:?}");
+        }
     }
 }

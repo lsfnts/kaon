@@ -10,30 +10,18 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-fn find_shuriken() -> Result<String, String> {
-    if let Ok(s) = std::env::var("SHURIKEN") {
-        return which(&s).ok_or_else(|| format!("the program {s} in the variable SHURIKEN doesn't exist"));
-    }
-    which("shuriken").ok_or_else(|| {
-        "shuriken isn't in PATH. Get it from https://github.com/lsfnts/shuriken, or set the variable SHURIKEN".into()
-    })
-}
-
+/// Builds with the Shuriken that is part of Kaon.
 pub fn shuriken(build: &str, args: &[String]) -> Result<u8, String> {
     if !is_file(&join(build, "build.shuriken")) {
         return Err(format!("{build} isn't a build folder of Kaon"));
     }
-    let status = Command::new(find_shuriken()?).arg("-C").arg(build).args(args).status();
-    let code = status.map_err(|e| format!("can't run shuriken: {e}"))?.code().unwrap_or(1);
-    Ok(u8::try_from(code).unwrap_or(1))
+    crate::exec::run_build(build, args)
 }
 
 /// Housekeeping, which the build works without.
 pub fn shuriken_quiet(build: &str, args: &[&str]) {
-    if let Ok(s) = find_shuriken() {
-        let null = Stdio::null;
-        let _ = Command::new(s).arg("-C").arg(build).args(args).stdout(null()).stderr(null()).status();
-    }
+    let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+    let _ = crate::exec::run_build(build, &owned);
 }
 
 /// `kaon exec [--env K=V]... [--capture FILE] [--feed FILE] -- COMMAND...`
@@ -198,7 +186,8 @@ pub fn test(args: &[String]) -> Result<u8, String> {
     let mut build = absolute(".");
     let (mut suites, mut no_suites, mut names) = (Vec::new(), Vec::new(), Vec::new());
     let (mut list, mut rebuild, mut verbose, mut errors) = (false, true, false, false);
-    let (mut benchmark, mut failfast, mut as_json) = (false, false, false);
+    let (mut benchmark, mut failfast, mut as_json, mut affected) = (false, false, false, false);
+    let mut since_ref: Option<String> = None;
     let mut setup_name: Option<String> = None;
     let mut junit_path: Option<String> = None;
     let mut repeat: usize = 1;
@@ -216,6 +205,9 @@ pub fn test(args: &[String]) -> Result<u8, String> {
             setup_name = Some(v);
         } else if let Some(v) = value_of(args, &mut i, "--junit")? {
             junit_path = Some(v);
+        } else if let Some(v) = value_of(args, &mut i, "--since")? {
+            affected = true;
+            since_ref = Some(v);
         } else if let Some(v) = value_of(args, &mut i, "--repeat")? {
             repeat = v.parse().ok().filter(|n| *n > 0).ok_or_else(|| format!("--repeat {v}: not a positive number"))?;
         } else if let Some(v) =
@@ -235,6 +227,7 @@ pub fn test(args: &[String]) -> Result<u8, String> {
                 "--benchmark" => benchmark = true,
                 "--failfast" | "-x" => failfast = true,
                 "--json" => as_json = true,
+                "--affected" => affected = true,
                 a if a.starts_with('-') => return Err(format!("test: unknown option {a}")),
                 a => names.push(a.to_string()),
             }
@@ -322,6 +315,25 @@ pub fn test(args: &[String]) -> Result<u8, String> {
             && (suites.is_empty() || suites.iter().any(|s| in_suite(t, s)))
             && !no_suites.iter().any(|s| in_suite(t, s))
     });
+    if affected {
+        let total_before = tests.len();
+        let impacted = compute_affected_outputs(&build, since_ref.as_deref())
+            .map_err(|e| format!("can't tell which tests are affected: {e}"))?;
+        if !impacted.is_empty() {
+            tests.retain(|t| {
+                t.cmd.iter().any(|arg| {
+                    let norm = normalize(&slashes(arg));
+                    impacted.contains(&norm)
+                        || impacted.iter().any(|out| norm.ends_with(out) || out.ends_with(&norm))
+                })
+            });
+        } else {
+            tests.clear();
+        }
+        if !as_json {
+            println!("{} {} of {total_before} test(s) impacted by local changes", paint("Affected:", 36), tests.len());
+        }
+    }
     tests.sort_by_key(|t| -t.priority);
     if list {
         for t in &tests {
@@ -472,10 +484,108 @@ pub fn test(args: &[String]) -> Result<u8, String> {
     Ok(u8::from(!failed.is_empty()))
 }
 
-/// `kaon watch [-C BUILD_FOLDER | BUILD_FOLDER] [--test] [--interval MS] [--once]`
+/// Computes the set of build outputs transitively affected by git/working-tree edits using `.kaon_deps` + DAG.
+/// Without an answer from git, this is an error: no tests at all would look as if they passed.
+fn compute_affected_outputs(build: &str, since_ref: Option<&str>) -> Result<std::collections::HashSet<String>, String> {
+    use std::collections::{HashMap, HashSet};
+    let state = crate::State::load(build)?;
+    let mut changed = crate::backend::git_dirty_files(&state.src)?;
+    if let Some(git_ref) = since_ref {
+        changed.extend(crate::backend::git_changed_since(&state.src, git_ref)?);
+    }
+    if changed.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let graph = crate::exec::load_graph(build)?;
+    let deps_db = crate::exec::load_deps_db(build);
+
+    let matches_changed = |p: &str| -> bool {
+        let abs = if is_abs(p) { normalize(&slashes(p)) } else { normalize(&slashes(&join(build, p))) };
+        changed.contains(&abs)
+    };
+
+    let mut dependents: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut dirty_edges: HashSet<usize> = HashSet::new();
+    let mut queue: Vec<usize> = Vec::new();
+
+    for (eid, e) in graph.edges.iter().enumerate() {
+        for inp in e.all_inputs() {
+            if let Some(&dep_eid) = graph.out_to_edge.get(inp) {
+                dependents.entry(dep_eid).or_default().push(eid);
+            }
+        }
+        let direct_hit = e.non_order_inputs().any(|inp| matches_changed(inp));
+        let header_hit = e.outputs.first().and_then(|o| deps_db.get(o)).is_some_and(|de| {
+            de.deps.iter().any(|h| matches_changed(h))
+        });
+        if direct_hit || header_hit {
+            if dirty_edges.insert(eid) {
+                queue.push(eid);
+            }
+        }
+    }
+    while let Some(u) = queue.pop() {
+        if let Some(cs) = dependents.get(&u) {
+            for &v in cs {
+                if dirty_edges.insert(v) {
+                    queue.push(v);
+                }
+            }
+        }
+    }
+    let mut impacted = HashSet::new();
+    for eid in dirty_edges {
+        for o in graph.edges[eid].all_outputs() {
+            impacted.insert(normalize(&slashes(&join(build, o))));
+            impacted.insert(o.clone());
+        }
+    }
+    Ok(impacted)
+}
+
+/// `kaon ide [-C BUILD_FOLDER | BUILD_FOLDER]` — syncs `compile_commands.json` and `rust-project.json` to project root.
+pub fn ide(args: &[String]) -> Result<u8, String> {
+    let mut build = String::new();
+    let mut i = 0;
+    while i < args.len() {
+        if let Some(v) = value_of(args, &mut i, "-C")? {
+            build = absolute(&v);
+        } else if args[i].starts_with('-') {
+            return Err(format!("ide: unknown option {}", args[i]));
+        } else if build.is_empty() {
+            build = absolute(&args[i]);
+        } else {
+            return Err(format!("ide: unexpected argument {}", args[i]));
+        }
+        i += 1;
+    }
+    if build.is_empty() {
+        build = absolute(".");
+    }
+    let state = crate::State::load(&build)?;
+    let mut synced = 0usize;
+    for fname in ["compile_commands.json", "rust-project.json"] {
+        let src_file = join(&build, fname);
+        if is_file(&src_file) {
+            let dst_file = join(&state.src, fname);
+            let data = std::fs::read_to_string(&src_file).map_err(|e| format!("can't read {src_file}: {e}"))?;
+            write_if_changed(&dst_file, &data)?;
+            println!("{} {dst_file} <- {src_file}", paint("Synced", 32));
+            synced += 1;
+        }
+    }
+    if synced == 0 {
+        return Err(format!("no compile_commands.json or rust-project.json found in {build}"));
+    }
+    Ok(0)
+}
+
+/// `kaon watch [-C BUILD_FOLDER | BUILD_FOLDER] [--test] [--affected] [--poll] [--interval MS] [--once]`
 pub fn watch(args: &[String]) -> Result<u8, String> {
     let mut build = String::new();
     let mut run_tests = false;
+    let mut affected_only = false;
+    let mut force_poll = false;
     let mut once = false;
     let mut interval_ms: u64 = 250;
     let mut i = 0;
@@ -487,6 +597,11 @@ pub fn watch(args: &[String]) -> Result<u8, String> {
         } else {
             match args[i].as_str() {
                 "--test" | "-t" => run_tests = true,
+                "--affected" => {
+                    run_tests = true;
+                    affected_only = true;
+                }
+                "--poll" => force_poll = true,
                 "--once" => once = true,
                 a if a.starts_with('-') => return Err(format!("watch: unknown option {a}")),
                 a if build.is_empty() => build = absolute(a),
@@ -498,6 +613,7 @@ pub fn watch(args: &[String]) -> Result<u8, String> {
     if build.is_empty() {
         build = absolute(".");
     }
+    let state = crate::State::load(&build)?;
 
     let collect_files = |build: &str| -> Result<(Vec<String>, Vec<String>), String> {
         let p = join(build, "kaon-private/introspect.json");
@@ -524,36 +640,69 @@ pub fn watch(args: &[String]) -> Result<u8, String> {
         Ok((buildsys, sources))
     };
 
+    let (mut buildsys, mut sources) = collect_files(&build)?;
+    let use_native = !force_poll && crate::watch_os::native_watch_supported();
+    let mode_label = if use_native { "native OS events".to_string() } else { format!("poll {interval_ms}ms") };
+    println!(
+        "{} {} buildsystem file(s) and {} source file(s) in {build} ({mode_label}{})",
+        paint("Watching", 32),
+        buildsys.len(),
+        sources.len(),
+        if run_tests { if affected_only { ", +test --affected" } else { ", +test" } } else { "" }
+    );
+    if once {
+        return Ok(0);
+    }
+
     let mtime_of = |path: &str| -> Option<std::time::SystemTime> {
         std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
     };
     let snapshot = |files: &[String]| -> Vec<(String, Option<std::time::SystemTime>)> {
         files.iter().map(|f| (f.clone(), mtime_of(f))).collect()
     };
-
-    let (mut buildsys, mut sources) = collect_files(&build)?;
-    println!(
-        "{} {} buildsystem file(s) and {} source file(s) in {build} (poll {}ms{})",
-        paint("Watching", 32),
-        buildsys.len(),
-        sources.len(),
-        interval_ms,
-        if run_tests { ", +test" } else { "" }
-    );
-    if once {
-        return Ok(0);
-    }
-
     let mut snap_bs = snapshot(&buildsys);
     let mut snap_src = snapshot(&sources);
     let me = std::env::current_exe().map_err(|e| format!("can't locate kaon executable: {e}"))?;
 
     loop {
-        std::thread::sleep(Duration::from_millis(interval_ms));
-        let next_bs = snapshot(&buildsys);
-        let next_src = snapshot(&sources);
-        let bs_changed = next_bs != snap_bs;
-        let src_changed = next_src != snap_src;
+        let (bs_changed, src_changed) = if use_native {
+            match crate::watch_os::wait_for_change(&state.src, 80) {
+                Ok(events) => {
+                    let relevant: Vec<&String> = events
+                        .iter()
+                        .filter(|p| !p.starts_with(&build) && !p.contains("/.git/"))
+                        .collect();
+                    if relevant.is_empty() {
+                        continue;
+                    }
+                    let bs = relevant.iter().any(|p| {
+                        buildsys.iter().any(|b| b == *p)
+                            || p.ends_with("kaon.build")
+                            || p.ends_with("meson.build")
+                            || p.ends_with("kaon.options")
+                            || p.ends_with("meson.options")
+                    });
+                    (bs, !bs)
+                }
+                Err(_) => {
+                    std::thread::sleep(Duration::from_millis(interval_ms));
+                    let next_bs = snapshot(&buildsys);
+                    let next_src = snapshot(&sources);
+                    let res = (next_bs != snap_bs, next_src != snap_src);
+                    snap_bs = next_bs;
+                    snap_src = next_src;
+                    res
+                }
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(interval_ms));
+            let next_bs = snapshot(&buildsys);
+            let next_src = snapshot(&sources);
+            let res = (next_bs != snap_bs, next_src != snap_src);
+            snap_bs = next_bs;
+            snap_src = next_src;
+            res
+        };
         if !bs_changed && !src_changed {
             continue;
         }
@@ -562,8 +711,6 @@ pub fn watch(args: &[String]) -> Result<u8, String> {
             let st = Command::new(&me).args(["regenerate", &build]).status().map_err(|e| format!("regenerate: {e}"))?;
             if !st.success() {
                 eprintln!("{} reconfigure failed", paint("[watch]", 31));
-                snap_bs = next_bs;
-                snap_src = next_src;
                 continue;
             }
             if let Ok((new_bs, new_src)) = collect_files(&build) {
@@ -571,27 +718,27 @@ pub fn watch(args: &[String]) -> Result<u8, String> {
                 sources = new_src;
             }
         } else {
-            println!("\n{} source change detected, rebuilding...", paint("[watch]", 36));
+            println!("\n{} source change detected, rebuilding in-process...", paint("[watch]", 36));
         }
 
         let mut build_ok = true;
-        if find_shuriken().is_ok() {
-            match shuriken(&build, &[]) {
-                Ok(0) => {}
-                Ok(code) => {
-                    eprintln!("{} build failed (exit {code})", paint("[watch]", 31));
-                    build_ok = false;
-                }
-                Err(e) => {
-                    eprintln!("{} {e}", paint("[watch]", 31));
-                    build_ok = false;
-                }
+        match shuriken(&build, &[]) {
+            Ok(0) => {}
+            Ok(code) => {
+                eprintln!("{} build failed (exit {code})", paint("[watch]", 31));
+                build_ok = false;
+            }
+            Err(e) => {
+                eprintln!("{} {e}", paint("[watch]", 31));
+                build_ok = false;
             }
         }
         if build_ok && run_tests {
-            let _ = test(&["-C".into(), build.clone(), "--no-rebuild".into()]);
+            let mut targs = vec!["-C".into(), build.clone(), "--no-rebuild".into()];
+            if affected_only {
+                targs.push("--affected".into());
+            }
+            let _ = test(&targs);
         }
-        snap_bs = snapshot(&buildsys);
-        snap_src = snapshot(&sources);
     }
 }

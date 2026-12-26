@@ -1,0 +1,24 @@
+id = "kaon"
+name = "Kaon C/C++23 & Build"
+version = "0.3.0"
+schema_version = 1
+authors = ["lsfnts <lsfnts96@gmail.com>"]
+description = "Zero-dependency C/C++23 & Kaon/Meson build LSP 3.18 extension backed by Kaon's resident multi-client daemon, KCAS v3 index, Clang Sema AST + constexpr eval, clang-tidy quick-fixes, speculative Clang-verified refactorings, and Zed Assistant slash commands."
+repository = "https://github.com/lsfnts/kaon"
+
+[language_servers.kaon-lsp]
+name = "Kaon LSP"
+languages = ["C", "C++", "Kaon", "Meson"]
+
+[[capabilities]]
+kind = "process:exec"
+command = "kaon"
+args = ["index", "**"]
+
+[grammars.meson]
+repository = "https://github.com/Decodetalkers/tree-sitter-meson"
+rev = "3c4304db4aca0498c5c6e238b5e1c0050bd986da"
+
+[slash_commands.kaon-index]
+description = "Summarize workspace C/C++23 symbols, modules, and KCAS v3 index stats"
+requires_argument = false

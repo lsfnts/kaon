@@ -1,4 +1,4 @@
-//! Runs `meson.build` files: statements, expressions, and the methods of values.
+//! Runs `kaon.build` and `meson.build` files: statements, expressions, and the methods of values.
 
 use crate::options::{OptKind, OptValue, Options};
 use crate::parse::{self, Args, BinOp, Expr, ExprKind, Stmt};
@@ -207,9 +207,17 @@ impl Interp {
         println!("{} {}", crate::paint("WARNING:", 33), s.as_ref());
     }
 
-    /// Runs the `meson.build` of the current folder.
+    /// Whether the file that runs is a `kaon.build`, whose language doesn't have to be that of Meson.
+    pub fn in_kaon_file(&self) -> bool {
+        self.files_read.last().is_some_and(|f| basename(f) == "kaon.build")
+    }
+
+    /// Runs the build file of the current folder.
     pub fn run_file(&mut self) -> R<()> {
-        let rel = join(&self.subdir, "meson.build");
+        let Some(name) = build_file(&join(&self.src, &self.subdir)) else {
+            bail!("the folder `{}` has no kaon.build or meson.build", self.subdir);
+        };
+        let rel = join(&self.subdir, name);
         let path = join(&self.src, &rel);
         let text = read(&path)?;
         self.regen.push(path);
@@ -254,7 +262,9 @@ impl Interp {
                 if let Value::Void = v {
                     return self.locate(e.line, Err("this has no value to assign".into()));
                 }
-                if ["meson", "host_machine", "build_machine", "target_machine"].contains(&name.as_str()) {
+                if ["meson", "host_machine", "build_machine", "target_machine"].contains(&name.as_str())
+                    || name == "kaon" && self.in_kaon_file()
+                {
                     return self.locate(e.line, Err(format!("`{name}` can't be assigned").into()));
                 }
                 // Configuration data is copied, as the variables are independent of each other.
@@ -406,7 +416,7 @@ impl Interp {
                 if let Value::Disabler = obj {
                     return Ok(if name == "found" { Value::Bool(false) } else { Value::Disabler });
                 }
-                if pos.iter().any(Value::has_disabler) && !matches!(obj, Value::Meson) {
+                if pos.iter().any(Value::has_disabler) && !matches!(obj, Value::Meson | Value::Kaon) {
                     return Ok(Value::Disabler);
                 }
                 self.method(&obj, name, pos, kw)?
@@ -447,6 +457,7 @@ impl Interp {
             return Ok(v.clone());
         }
         Ok(match name {
+            "kaon" if self.in_kaon_file() => Value::Kaon,
             "meson" => Value::Meson,
             "host_machine" | "target_machine" => Value::Machine(self.machine.clone()),
             "build_machine" => Value::Machine(self.build_machine.clone()),
@@ -488,7 +499,8 @@ impl Interp {
         };
         let v = match obj {
             Value::Str(s) => return string_method(s, name, &args),
-            Value::Meson => return self.meson_method(name, args, kw),
+            Value::Kaon if name == "version" => return Ok(env!("CARGO_PKG_VERSION").into()),
+            Value::Meson | Value::Kaon => return self.meson_method(name, args, kw),
             Value::Compiler(c) => return self.compiler_method(&c.clone(), name, args, kw),
             Value::Rustc(r) => return self.rustc_method(&r.clone(), name, args, kw),
             Value::Module(m) => return self.module_method(m, name, args, kw),

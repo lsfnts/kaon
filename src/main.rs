@@ -1,19 +1,34 @@
-//! Kaon: configures projects with `meson.build` files, and builds them with Shuriken.
+//! Kaon: configures projects with `kaon.build` or `meson.build` files, and builds them with Shuriken.
 
 mod backend;
+mod cas;
+mod clang_sema;
+mod clice_cli;
+mod cpp_index;
+mod cpp_modules;
+mod exec;
+mod fmt;
 mod funcs;
 mod interp;
 mod introspect;
 mod json;
+mod lithify;
+mod lsif;
+mod lsp;
 mod machine_file;
 mod options;
 mod parse;
+mod profile;
+mod project;
+mod refactor;
 mod runner;
 mod rustc;
+mod shadow;
 mod simd;
 mod toolchain;
 mod util;
 mod value;
+mod watch_os;
 
 use interp::Interp;
 use json::Value as Json;
@@ -25,21 +40,50 @@ use toolchain::{Cache, Machine};
 use util::*;
 
 const USAGE: &str = "\
-usage: kaon setup [options] BUILD_FOLDER [SOURCE_FOLDER]
-       kaon compile [-C BUILD_FOLDER] [-j N] [-v] [TARGET...]
-       kaon test [-C BUILD_FOLDER] [options] [TEST...]
+usage: kaon [OPTION=VALUE...] [profile=NAME] [-j N] [-v] [-c] [TARGET...]
+
+From the folder of a project, this builds it. The build folder is build/default, or one named after the options, and is
+set up when needed. Options are not remembered: keep those you always want in custom.ini, and sets of them in
+profiles/NAME.ini. The commands below that work on a build folder take OPTION=VALUE as well, to say which one.
+
+  kaon                          build with the usual options
+  kaon profile=release          the same with a set of options, in a folder of its own
+  kaon unity=on                 with another option, also in its own folder
+  kaon -c profile=release       remove what that built
+  kaon test profile=sanitize    build it, and run its tests
+  kaon profiles                 list the profiles
+  kaon configure                list the options
+
+With build folders of your own:
+       kaon setup [options] BUILD_FOLDER [SOURCE_FOLDER]
+       kaon compile [-C BUILD_FOLDER] [-j N] [-v] [--cas] [--mem-limit MB] [--trace FILE] [-t TOOL] [TARGET...]
+       kaon test [-C BUILD_FOLDER] [--affected] [--since REF] [options] [TEST...]
        kaon configure [BUILD_FOLDER] [-Doption=value...]
        kaon introspect [-C BUILD_FOLDER] [--targets|--buildoptions|--tests|--benchmarks|--projectinfo|--dependencies|--compilers|--buildsystem-files|--all]
        kaon graph [-C BUILD_FOLDER] [--format dot|mermaid|json] [--target NAME]
        kaon analyze [-C BUILD_FOLDER] [--json]
        kaon diff BUILD_A BUILD_B [--json]
-       kaon doctor [-C BUILD_FOLDER] [--strict] [--json]
+       kaon doctor [-C BUILD_FOLDER] [--strict] [--hygiene] [--repro] [--json]
        kaon clean [-C BUILD_FOLDER] [--dry-run]
-       kaon watch [-C BUILD_FOLDER] [--test] [--interval MS] [--once]
+       kaon watch [-C BUILD_FOLDER] [--test] [--affected] [--poll] [--interval MS] [--once]
+       kaon ide [-C BUILD_FOLDER]
+       kaon fmt [--check] [--build-only] [--no-sort-includes] [FILE_OR_DIR...]
+       kaon cache [stats [--json] | explain CMD... | gc | clear | -- CMD...]
+       kaon lsif [SOURCE_DIR] [-o dump.lsif | --stdout]
+       kaon lsp [--listen HOST:PORT | --connect HOST:PORT | --daemon [--port PORT]]
+       kaon index [SOURCE_DIR] [--stats] [--no-persist] [--json]
+       kaon query <symbols|defs|refs|includers|modules> [ARG] [SOURCE_DIR] [--json]
+       kaon refactor rename <OLD> <NEW> [SOURCE_DIR] [--apply]
+       kaon lint [FILE_OR_DIR...] [--json]
+       kaon modularize [SOURCE_DIR] [--json]
+       kaon inspect <FILE> [--json]
+       kaon command [FILE | --configs | --switch NAME] [SOURCE_DIR] [--json]
+       kaon scan [SOURCE_DIR] [--json]
 
 setup options:
   -Doption=value         set an option of the project, or a built-in one
   --buildtype TYPE       the same as -Dbuildtype=TYPE
+  --profile NAME         a set of options, see `kaon profiles`. Those given with -D count more
   --native-file FILE     compilers and options for this machine
   --cross-file FILE      compilers and options for another machine
   --wipe                 forget the earlier options and results of checks
@@ -82,6 +126,19 @@ fn main() -> ExitCode {
 }
 
 fn dispatch(args: &[String]) -> Result<u8, String> {
+    // These don't work on a build folder that could be found here.
+    let others = ["setup", "diff", "fmt", "cache", "lsif", "lsp", "index", "query", "refactor", "lint", "modularize", "inspect", "command", "scan", "profiles", "regenerate", "exec", "copy", "--version", "-V", "--help", "-h", "help"];
+    if args.first().is_some_and(|a| others.contains(&a.as_str())) {
+        return command(args);
+    }
+    match project::resolve(args)? {
+        project::Meaning::Run(args) => command(&args),
+        project::Meaning::Done => Ok(0),
+        project::Meaning::AsWritten => command(args),
+    }
+}
+
+fn command(args: &[String]) -> Result<u8, String> {
     match args.first().map(String::as_str) {
         Some("setup") => setup(&args[1..]),
         Some("compile") => compile(&args[1..]),
@@ -94,6 +151,20 @@ fn dispatch(args: &[String]) -> Result<u8, String> {
         Some("doctor") => introspect::doctor(&args[1..]),
         Some("clean") => introspect::clean(&args[1..]),
         Some("watch") => runner::watch(&args[1..]),
+        Some("ide") => runner::ide(&args[1..]),
+        Some("fmt") => fmt::fmt_cmd(&args[1..]),
+        Some("cache") => lithify::cache_cmd(&args[1..]),
+        Some("lsif") => lsif::lsif_cmd(&args[1..]),
+        Some("lsp") => lsp::run_lsp_cmd(&args[1..]),
+        Some("index") => clice_cli::index_cmd(&args[1..]),
+        Some("query") => clice_cli::query_cmd(&args[1..]),
+        Some("refactor") => clice_cli::refactor_cmd(&args[1..]),
+        Some("lint") => clice_cli::lint_cmd(&args[1..]),
+        Some("modularize") => clice_cli::modularize_cmd(&args[1..]),
+        Some("inspect") => clice_cli::inspect_cmd(&args[1..]),
+        Some("command") => clice_cli::command_cmd(&args[1..]),
+        Some("scan") => clice_cli::scan_cmd(&args[1..]),
+        Some("profiles") => profile::list(&args[1..]),
         Some("regenerate") if args.len() == 2 => {
             let build = absolute(&args[1]);
             generate(&State::load(&build)?, &build, false, false)?;
@@ -113,17 +184,20 @@ fn dispatch(args: &[String]) -> Result<u8, String> {
             print!("{USAGE}");
             Ok(0)
         }
-        Some(c) => Err(format!("unknown command `{c}`\n\n{USAGE}")),
+        Some(c) => Err(format!("unknown command `{c}`, and there is no project here to build\n\n{USAGE}")),
     }
 }
 
 /// How a build folder was set up.
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 pub struct State {
     pub src: String,
     pub options: BTreeMap<String, String>,
     pub native: Vec<String>,
     pub cross: Vec<String>,
+    pub profile: Option<String>,
+    /// What the profile was made of. It is something else once the project has a file of that name.
+    pub layers: Vec<String>,
 }
 
 impl State {
@@ -145,11 +219,17 @@ impl State {
                 .unwrap_or_default(),
             native: list("native_files"),
             cross: list("cross_files"),
+            profile: j["profile"].as_str().filter(|p| !p.is_empty()).map(String::from),
+            layers: list("profile_layers"),
         })
     }
 
     fn save(&self, build: &str) -> Result<(), String> {
-        let j = json!({"source": self.src, "options": self.options, "native_files": self.native, "cross_files": self.cross});
+        let j = json!({
+            "source": self.src, "options": self.options, "native_files": self.native, "cross_files": self.cross,
+            "profile": self.profile.clone().unwrap_or_default(),
+            "profile_layers": profile::layer_names(&self.src, self.profile.as_ref()),
+        });
         write_if_changed(&Self::path(build), &format!("{j:#}\n")).map(drop)
     }
 }
@@ -162,6 +242,14 @@ pub fn value_of(args: &[String], i: &mut usize, name: &str) -> Result<Option<Str
         return args.get(*i).cloned().map(Some).ok_or_else(|| format!("{name} needs a value"));
     }
     Ok(a.strip_prefix(name).and_then(|r| r.strip_prefix('=')).map(String::from))
+}
+
+/// Adds options to those that a build folder has.
+fn change_options(state: &mut State, new: BTreeMap<String, String>) {
+    for k in options::replaced_by(new.get("buildtype")) {
+        state.options.remove(*k);
+    }
+    state.options.extend(new);
 }
 
 fn define(state: &mut State, text: &str) -> Result<(), String> {
@@ -183,6 +271,8 @@ fn setup(args: &[String]) -> Result<u8, String> {
             new.cross.push(absolute(&v));
         } else if let Some(v) = value_of(args, &mut i, "--buildtype")? {
             new.options.insert("buildtype".into(), v);
+        } else if let Some(v) = value_of(args, &mut i, "--profile")? {
+            new.profile = Some(v);
         } else if a == "-D" {
             i += 1;
             define(&mut new, args.get(i).ok_or("-D needs an option")?)?;
@@ -208,14 +298,14 @@ fn setup(args: &[String]) -> Result<u8, String> {
         [a, b] => (a.clone(), b.clone()),
         _ => return Err("setup takes at most two folders".into()),
     };
-    // They may be given in either order: the source folder is the one with a meson.build.
-    let has = |d: &str| is_file(&join(d, "meson.build"));
+    // They may be given in either order: the source folder is the one with a build file.
+    let has = |d: &str| build_file(d).is_some();
     let (build, src) = if !has(&b) && has(&a) { (b, a) } else { (a, b) };
     let old = State::load(&build).ok();
     let src = match &old {
         Some(o) if !has(&src) => o.src.clone(),
         _ if has(&src) => src,
-        _ => return Err(format!("{src} has no meson.build")),
+        _ => return Err(format!("{src} has no kaon.build or meson.build")),
     };
     if build == src {
         return Err("the build folder can't be the source folder".into());
@@ -225,7 +315,10 @@ fn setup(args: &[String]) -> Result<u8, String> {
         _ => State::default(),
     };
     state.src = src;
-    state.options.extend(new.options);
+    change_options(&mut state, new.options);
+    if new.profile.is_some() {
+        state.profile = new.profile;
+    }
     if !new.native.is_empty() {
         state.native = new.native;
     }
@@ -269,7 +362,7 @@ fn configure(args: &[String]) -> Result<u8, String> {
         }
         return Ok(0);
     }
-    state.options.extend(changes.options);
+    change_options(&mut state, changes.options);
     generate(&state, &build, false, true)?;
     Ok(0)
 }
@@ -294,6 +387,7 @@ fn compile(args: &[String]) -> Result<u8, String> {
 /// Reads the project and writes the build files.
 fn generate(state: &State, build: &str, clear: bool, by_hand: bool) -> Result<(), String> {
     let start = std::time::Instant::now();
+    let layers = state.profile.as_ref().map(|p| profile::layers(&state.src, p)).transpose()?.unwrap_or_default();
     let private = format!("{build}/kaon-private");
     mkdir(&private)?;
     let cache = Rc::new(Cache::load(&private));
@@ -347,7 +441,10 @@ fn generate(state: &State, build: &str, clear: bool, by_hand: bool) -> Result<()
     };
     println!("{}", paint(&format!("Kaon {}", env!("CARGO_PKG_VERSION")), 1));
     println!("Source folder: {}\nBuild folder: {build}", i.src);
-    // Options of variables such as CFLAGS come first, then machine files, then the command line.
+    if let Some(p) = &state.profile {
+        println!("Profile: {p}");
+    }
+    // Options of variables such as CFLAGS come first, then machine files, then the profile, then the command line.
     if !i.cross {
         for (var, opts) in [
             ("CPPFLAGS", &["c_args", "cpp_args", "objc_args", "objcpp_args"][..]),
@@ -372,7 +469,7 @@ fn generate(state: &State, build: &str, clear: bool, by_hand: bool) -> Result<()
     }
     let given = i.opts.given.clone();
     for f in &state.native {
-        machine_file::load(&mut i, f)?;
+        machine_file::load(&mut i, f, false)?;
     }
     if !state.cross.is_empty() {
         // Only the programs are of use then.
@@ -380,10 +477,13 @@ fn generate(state: &State, build: &str, clear: bool, by_hand: bool) -> Result<()
         i.properties.clear();
         i.opts.given = given;
         for f in &state.cross {
-            machine_file::load(&mut i, f)?;
+            machine_file::load(&mut i, f, false)?;
         }
     }
-    i.opts.given.extend(state.options.iter().map(|(k, v)| (k.clone(), v.clone())));
+    for l in &layers {
+        l.apply(&mut i)?;
+    }
+    i.opts.give(state.options.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
 
     let result = i.run_file();
     cache.save();
@@ -393,7 +493,7 @@ fn generate(state: &State, build: &str, clear: bool, by_hand: bool) -> Result<()
         None => e.msg,
     })?;
     if i.project_name.is_empty() {
-        return Err("meson.build doesn't call project()".into());
+        return Err(format!("{} doesn't call project()", build_file(&i.src).unwrap_or("kaon.build")));
     }
     for n in state.options.keys() {
         if !i.opts.all.contains_key(n) {
@@ -428,11 +528,11 @@ fn generate(state: &State, build: &str, clear: bool, by_hand: bool) -> Result<()
             return Err(format!("the script {} failed with exit code {}", p.cmd.join(" "), o.code));
         }
     }
-    if by_hand && is_file(&format!("{build}/.shuriken_log")) {
-        // Shuriken has to know that this file is new, or it would configure again. Not so for other files, as Meson does:
-        // those from a compiler cache, or that a step left as they were, have old time stamps, and would be made again.
+    // Refresh binary `.kaon_graph` snapshot immediately for zero-parse next build.
+    let _ = std::fs::remove_file(format!("{build}/.kaon_graph"));
+    let _ = exec::load_graph(build);
+    if by_hand && is_file(&format!("{build}/.kaon_log")) {
         runner::shuriken_quiet(build, &["-t", "restat", "build.shuriken"]);
-        // Outputs that nothing makes any more are deleted. When Shuriken runs this itself, it has its logs open.
         runner::shuriken_quiet(build, &["-t", "cleandead"]);
     }
 

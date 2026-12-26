@@ -34,15 +34,12 @@ fn text(v: &Value) -> String {
     }
 }
 
-pub fn load(i: &mut Interp, path: &str) -> Result<(), String> {
-    let content = read(path)?;
-    i.regen.push(path.to_string());
-    let mut consts: HashMap<String, Value> = HashMap::new();
-    consts.insert("DIRNAME".into(), dirname(path).into());
-    consts.insert("GLOBAL_SOURCE_ROOT".into(), i.src.as_str().into());
-    // Constants first, as they may come after what uses them.
-    let mut sections: Vec<(String, Vec<(u32, String, String)>)> = Vec::new();
-    for (n, line) in content.lines().enumerate() {
+/// A name, and the lines with values: their number, name and text.
+type Section = (String, Vec<(u32, String, String)>);
+
+fn sections(path: &str) -> Result<Vec<Section>, String> {
+    let mut sections: Vec<Section> = Vec::new();
+    for (n, line) in read(path)?.lines().enumerate() {
         let (n, line) = (n as u32 + 1, line.trim());
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
             continue;
@@ -55,6 +52,34 @@ pub fn load(i: &mut Interp, path: &str) -> Result<(), String> {
             return Err(format!("{path}:{n}: expected `name = value` in a [section]"));
         }
     }
+    Ok(sections)
+}
+
+/// The profile that this one starts from: `inherits` in its section `[profile]`.
+pub fn inherits(path: &str) -> Result<Option<String>, String> {
+    let mut found = None;
+    for (n, k, v) in sections(path)?.into_iter().filter(|(s, _)| s == "profile").flat_map(|(_, rows)| rows) {
+        if k != "inherits" {
+            return Err(format!("{path}:{n}: [profile] only has `inherits`, not `{k}`"));
+        }
+        let v = parse::parse_expr(&v).map_err(|e| e.msg).and_then(|e| eval(&e, &HashMap::new()));
+        match v.map_err(|e| format!("{path}:{n}: {e}"))? {
+            Value::Str(s) => found = Some(s.to_string()),
+            _ => return Err(format!("{path}:{n}: `inherits` is the name of one profile, in quotes")),
+        }
+    }
+    Ok(found)
+}
+
+/// What the file sets counts more than what was given before.
+pub fn load(i: &mut Interp, path: &str, is_profile: bool) -> Result<(), String> {
+    let mut sections = sections(path)?;
+    i.regen.push(path.to_string());
+    let mut consts: HashMap<String, Value> = HashMap::new();
+    consts.insert("DIRNAME".into(), dirname(path).into());
+    consts.insert("GLOBAL_SOURCE_ROOT".into(), i.src.as_str().into());
+    let mut options = HashMap::new();
+    // Constants first, as they may come after what uses them.
     sections.sort_by_key(|(s, _)| s != "constants");
     for (section, rows) in sections {
         for (n, k, v) in rows {
@@ -75,7 +100,7 @@ pub fn load(i: &mut Interp, path: &str) -> Result<(), String> {
                     i.properties.insert(k, v);
                 }
                 "built-in options" | "project options" => {
-                    i.opts.given.insert(k, text(&v));
+                    options.insert(k, text(&v));
                 }
                 "host_machine" => {
                     let mut m: Machine = (*i.machine).clone();
@@ -91,13 +116,16 @@ pub fn load(i: &mut Interp, path: &str) -> Result<(), String> {
                 }
                 s if s.ends_with(":project options") => {
                     let sub = s.trim_end_matches(":project options");
-                    i.opts.given.insert(format!("{sub}:{k}"), text(&v));
+                    options.insert(format!("{sub}:{k}"), text(&v));
                 }
                 // The machine a compiler builds for only matters for compilers.
                 "target_machine" | "paths" | "cmake" => {}
+                "profile" if is_profile => {}
+                "profile" => return Err(format!("{path}:{n}: only profiles have a section [profile]")),
                 s => return Err(format!("{path}: Kaon doesn't know the section [{s}]")),
             }
         }
     }
+    i.opts.give(options);
     Ok(())
 }

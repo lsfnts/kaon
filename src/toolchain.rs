@@ -8,7 +8,17 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 pub const LANGS: &[&str] = &["c", "cpp", "objc", "objcpp"];
-const LAUNCHERS: &[&str] = &["ccache", "sccache", "kache", "lithify"];
+const LAUNCHERS: &[&str] = &["sccache", "ccache", "kache"];
+/// Those that Kaon uses by itself without its own cache if they are in `PATH`, the best one first.
+const DEFAULT_LAUNCHERS: &[&str] = &["sccache", "ccache"];
+
+/// Lithify is part of Kaon, so a compiler that was given with it in front, as in `lithify clang`, is used directly.
+pub fn without_lithify(mut cmd: Vec<String>) -> Vec<String> {
+    if cmd.len() > 1 && stem(&slashes(&cmd[0])) == "lithify" {
+        cmd.remove(0);
+    }
+    cmd
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Machine {
@@ -95,13 +105,29 @@ impl Cache {
         if !self.changed.replace(false) {
             return;
         }
-        // A cache that can't be written only costs time.
-        let put = |p: &str, m: &Map<String, Json>| {
-            let _ = write_if_changed(p, &Json::Object(m.clone()).to_string());
+        // Atomic PID-suffixed merge-on-write so parallel Kaon runs across repos never corrupt shared checks.json.
+        let put = |p: &str, m: &Map<String, Json>, merge: bool| {
+            let mut final_map = if merge {
+                read(p).ok().and_then(|t| json::from_str::<Map<String, Json>>(&t).ok()).unwrap_or_default()
+            } else {
+                Map::new()
+            };
+            for (k, v) in m {
+                final_map.insert(k.clone(), v.clone());
+            }
+            let parent = dirname(p);
+            if !parent.is_empty() {
+                let _ = mkdir(parent);
+            }
+            let tmp = format!("{p}.tmp.{}", std::process::id());
+            if std::fs::write(&tmp, Json::Object(final_map).to_string()).is_ok() {
+                let _ = std::fs::rename(&tmp, p);
+                let _ = std::fs::remove_file(&tmp);
+            }
         };
-        put(&self.local_path, &self.local.borrow());
+        put(&self.local_path, &self.local.borrow(), false);
         if let Some(p) = &self.shared_path {
-            put(p, &self.shared.borrow());
+            put(p, &self.shared.borrow(), true);
         }
     }
 
@@ -178,7 +204,7 @@ pub fn lang_name(l: &str) -> &'static str {
 pub fn lang_of(file: &str) -> Option<&'static str> {
     Some(match ext(file) {
         "c" => "c",
-        "cpp" | "cc" | "cxx" | "c++" | "C" | "cppm" | "ixx" => "cpp",
+        "cpp" | "cc" | "cxx" | "c++" | "C" | "cppm" | "ixx" | "ccm" | "cxxm" | "mxx" => "cpp",
         "m" => "objc",
         "mm" => "objcpp",
         "rs" => "rust",
@@ -240,7 +266,9 @@ impl Compiler {
                 ("c" | "objc", false) => &["cc", "gcc", "clang"],
                 (_, false) => &["c++", "g++", "clang++"],
             };
-            let launcher = ["sccache", "ccache"].iter().find(|l| which(l).is_some());
+            let embedded_disabled = std::env::var("LITHIFY_DISABLE").ok().as_deref() == Some("1")
+                || std::env::var("KAON_NO_CACHE").ok().as_deref() == Some("1");
+            let launcher = DEFAULT_LAUNCHERS.iter().find(|l| embedded_disabled && which(l).is_some());
             names
                 .iter()
                 .filter(|n| which(n).is_some())
@@ -261,6 +289,7 @@ impl Compiler {
     }
 
     fn probe(lang: &'static str, cmd: Vec<String>, host: &Machine, cache: &Rc<Cache>) -> Result<Compiler, String> {
+        let cmd = without_lithify(cmd);
         let has_launcher = cmd.len() > 1 && LAUNCHERS.contains(&stem(&slashes(&cmd[0])));
         let link_cmd = cmd[usize::from(has_launcher)..].to_vec();
         if which(&link_cmd[0]).is_none() {

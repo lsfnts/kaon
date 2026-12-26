@@ -68,6 +68,11 @@ pub fn relative(path: &str, base: &str) -> Option<String> {
     Some(if out.is_empty() { ".".into() } else { out.join("/") })
 }
 
+/// The name of the build file in a folder: `kaon.build`, or that of Meson, which only counts without it.
+pub fn build_file(dir: &str) -> Option<&'static str> {
+    ["kaon.build", "meson.build"].into_iter().find(|f| is_file(&join(dir, f)))
+}
+
 pub fn dirname(p: &str) -> &str {
     p.rfind('/').map_or("", |i| &p[..i])
 }
@@ -275,14 +280,33 @@ pub fn which(name: &str) -> Option<String> {
 }
 
 #[cfg(unix)]
-fn is_executable(p: &str) -> bool {
+pub fn is_executable(p: &str) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(p).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
 }
 
 #[cfg(not(unix))]
-fn is_executable(_: &str) -> bool {
+pub fn is_executable(_: &str) -> bool {
     true
+}
+
+/// Lets those run a file that can read it, or nobody.
+#[cfg(unix)]
+pub fn set_executable(p: &str, yes: bool) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut permissions = std::fs::metadata(p)?.permissions();
+    let mode = permissions.mode();
+    let new = if yes { mode | (mode & 0o444) >> 2 } else { mode & !0o111 };
+    if new == mode {
+        return Ok(());
+    }
+    permissions.set_mode(new);
+    std::fs::set_permissions(p, permissions)
+}
+
+#[cfg(not(unix))]
+pub fn set_executable(_: &str, _: bool) -> std::io::Result<()> {
+    Ok(())
 }
 
 #[derive(Clone, Debug, Default)]

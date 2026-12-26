@@ -644,7 +644,7 @@ pub fn analyze(args: &[String]) -> Result<u8, String> {
     if unity_saved > 0 {
         let pct = (unity_saved as f64 / total_unity_src.max(1) as f64) * 100.0;
         println!(
-            "\n{}: enabling `-Dunity=on` (unity_size=4) would cut C/C++ compile steps from {total_unity_src} to {unity_units_est} (-{unity_saved}, -{pct:.0}%).",
+            "\n{}: enabling `-Dunity=smart` (PGBO git-aware) or `-Dunity=on` would cut C/C++ compile steps from {total_unity_src} to {unity_units_est} (-{unity_saved}, -{pct:.0}%).",
             paint("Unity build opportunity", 32)
         );
     }
@@ -652,6 +652,44 @@ pub fn analyze(args: &[String]) -> Result<u8, String> {
         println!("\n{}:", paint("Heaviest targets", 1));
         for (name, o, inc) in &heaviest {
             println!("  {name:<32} {o:>5} objects   {inc:>3} include dirs");
+        }
+    }
+    // Closed-loop PGBO telemetry from `.kaon_log` and `.kaon_deps`
+    let build_log = crate::exec::load_build_log(&build);
+    if !build_log.is_empty() {
+        let mut slowest: Vec<(&String, u64)> = build_log.iter().map(|(k, v)| (k, v.duration_ms())).collect();
+        slowest.sort_by(|a, b| b.1.cmp(&a.1));
+        let total_cpu_ms: u64 = slowest.iter().map(|(_, ms)| *ms).sum();
+        println!(
+            "\n{} ({} logged outputs, {:.2}s aggregate CPU time):",
+            paint("Profile-guided build telemetry", 36),
+            slowest.len(),
+            total_cpu_ms as f64 / 1000.0
+        );
+        for (out, ms) in slowest.iter().take(5) {
+            println!("  {:>6} ms  {out}", ms);
+        }
+    }
+    let deps_db = crate::exec::load_deps_db(&build);
+    if !deps_db.is_empty() {
+        let mut hdr_cost: HashMap<String, (usize, u64)> = HashMap::new();
+        for (obj, entry) in &deps_db {
+            let tu_ms = build_log.get(obj).map_or(50, |l| l.duration_ms().max(1));
+            for h in &entry.deps {
+                if matches!(ext(h), "h" | "hpp" | "hh" | "hxx" | "inl") {
+                    let e = hdr_cost.entry(h.clone()).or_insert((0, 0));
+                    e.0 += 1;
+                    e.1 += tu_ms;
+                }
+            }
+        }
+        let mut ranked: Vec<(String, usize, u64)> = hdr_cost.into_iter().map(|(h, (c, ms))| (h, c, ms)).collect();
+        ranked.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1)));
+        if !ranked.is_empty() {
+            println!("\n{} (top PCH candidates):", paint("Header parse-cost hotspots", 33));
+            for (h, cnt, ms) in ranked.iter().take(5) {
+                println!("  {cnt:>4} TUs   {:>6.2}s aggregate   {}", *ms as f64 / 1000.0, basename(h));
+            }
         }
     }
     if !unreferenced.is_empty() {
@@ -917,10 +955,12 @@ pub fn diff(args: &[String]) -> Result<u8, String> {
     Ok(0)
 }
 
-/// `kaon doctor [-C BUILD_FOLDER | BUILD_FOLDER] [--strict] [--json]`
+/// `kaon doctor [-C BUILD_FOLDER | BUILD_FOLDER] [--strict] [--hygiene] [--repro] [--json]`
 pub fn doctor(args: &[String]) -> Result<u8, String> {
     let mut build = String::new();
     let mut strict = false;
+    let mut hygiene = false;
+    let mut repro = false;
     let mut as_json = false;
     let mut i = 0;
     while i < args.len() {
@@ -929,6 +969,8 @@ pub fn doctor(args: &[String]) -> Result<u8, String> {
         } else {
             match args[i].as_str() {
                 "--strict" => strict = true,
+                "--hygiene" => hygiene = true,
+                "--repro" => repro = true,
                 "--json" => as_json = true,
                 a if a.starts_with('-') => return Err(format!("doctor: unknown option {a}")),
                 a if build.is_empty() => build = absolute(a),
@@ -1014,9 +1056,6 @@ pub fn doctor(args: &[String]) -> Result<u8, String> {
             findings.push(("error", "toolchain".into(), format!("{lang} compiler `{exe}` is not found on PATH")));
         }
     }
-    if std::env::var("SHURIKEN").ok().and_then(|s| which(&s)).is_none() && which("shuriken").is_none() {
-        findings.push(("info", "toolchain".into(), "`shuriken` not found on PATH (needed for `kaon compile`)".into()));
-    }
 
     // 5. Test hygiene: duplicate test names (from kaon-private/tests.json)
     let tests_json = load_tests_json(&build);
@@ -1026,6 +1065,40 @@ pub fn doctor(args: &[String]) -> Result<u8, String> {
             && !seen_tests.insert(n.to_string())
         {
             findings.push(("warn", "tests".into(), format!("duplicate test name `{n}`")));
+        }
+    }
+
+    // 6. Depfile header hygiene (`--hygiene`)
+    if hygiene {
+        let deps_db = crate::exec::load_deps_db(&build);
+        if deps_db.is_empty() {
+            findings.push(("info", "hygiene".into(), "no .kaon_deps database yet — run `kaon compile` once to enable header fan-in analysis".into()));
+        } else {
+            let mut fan_in: HashMap<String, usize> = HashMap::new();
+            for entry in deps_db.values() {
+                for h in &entry.deps {
+                    if matches!(ext(h), "h" | "hpp" | "hh" | "hxx") {
+                        *fan_in.entry(h.clone()).or_insert(0) += 1;
+                    }
+                }
+            }
+            let mut heavy: Vec<(String, usize)> = fan_in.into_iter().filter(|(_, c)| *c >= 15).collect();
+            heavy.sort_by(|a, b| b.1.cmp(&a.1));
+            for (h, c) in heavy.into_iter().take(5) {
+                findings.push(("info", "hygiene".into(), format!("header `{}` is included by {c} TUs (strong PCH or forward-declaration candidate)", basename(&h))));
+            }
+        }
+    }
+
+    // 7. Reproducibility audit (`--repro`)
+    if repro {
+        if let Ok(cc_text) = read(&join(&build, "compile_commands.json")) {
+            if !cc_text.contains("-ffile-prefix-map=") && !cc_text.contains("-fdebug-prefix-map=") {
+                findings.push(("warn", "repro".into(), "compile flags lack `-ffile-prefix-map=` / `-fdebug-prefix-map=`; absolute paths may leak into binaries and reduce CAS hit rates".into()));
+            }
+            if cc_text.contains("__DATE__") || cc_text.contains("__TIME__") {
+                findings.push(("warn", "repro".into(), "build flags reference __DATE__ or __TIME__, breaking deterministic caching".into()));
+            }
         }
     }
 

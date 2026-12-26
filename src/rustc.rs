@@ -1,6 +1,6 @@
 //! The Rust compiler: which target it builds for, and what it says about itself.
 
-use crate::toolchain::{Cache, Compiler};
+use crate::toolchain::{Cache, Compiler, without_lithify};
 use crate::util::*;
 use std::rc::Rc;
 
@@ -22,7 +22,8 @@ impl Rustc {
     pub fn detect(given: Option<Vec<String>>, c: Option<&Compiler>, cross: bool, cache: &Rc<Cache>) -> Result<Self, String> {
         let env = std::env::var("RUSTC").ok().filter(|v| !v.trim().is_empty() && !cross);
         let env = env.map(|v| v.split_whitespace().map(str::to_string).collect());
-        let mut cmd = given.or(env).unwrap_or_else(|| vec!["rustc".into()]);
+        let given = given.or(env);
+        let mut cmd = without_lithify(given.unwrap_or_else(|| vec!["rustc".into()]));
         if which(&cmd[0]).is_none() {
             return Err(format!("no Rust compiler found: {} isn't in PATH", cmd[0]));
         }
@@ -70,10 +71,16 @@ impl Rustc {
             sysroot: String::new(),
             cache: cache.clone(),
         };
-        let paths = r.cached(&["--print", "sysroot", "--print", "target-libdir"], "")?;
+        // Not from the cache either: the same version can be somewhere else now.
+        let ask = ["--print", "sysroot", "--print", "target-libdir"].map(String::from);
+        let paths = run_readonly(&[r.cmd.as_slice(), &ask].concat(), "", &[], None)?;
+        if paths.code != 0 {
+            return Err(format!("{} doesn't say where its libraries are:\n{}", r.cmd[0], paths.err));
+        }
         let mut lines = paths.out.lines().map(|l| slashes(l.trim()));
         r.sysroot = lines.next().unwrap_or_default();
         r.lib_dir = lines.next().unwrap_or_default();
+        r.stamp.push_str(&r.sysroot);
         Ok(r)
     }
 
