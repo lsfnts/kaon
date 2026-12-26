@@ -802,6 +802,408 @@ pub fn generate_definition(
     })
 }
 
+// ---------------------------------------------------------------------------
+// 5. Speculative Clang-Verified Refactoring (Zero-Regression Guard)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct VerifyResult {
+    pub passed: bool,
+    pub before_errors: usize,
+    pub after_errors: usize,
+    pub new_messages: Vec<String>,
+}
+
+/// Runs `clang++ -fsyntax-only -std=c++23` speculatively on `original` vs `refactored`
+/// and verifies the refactoring introduces ZERO new compiler errors.
+pub fn verify_refactor_with_clang(
+    ws: &CppWorkspaceIndex,
+    file: &str,
+    original: &str,
+    refactored: &str,
+) -> VerifyResult {
+    let before = crate::lsp::run_cpp_diagnostics(file, original, ws);
+    let after = crate::lsp::run_cpp_diagnostics(file, refactored, ws);
+    let before_errs: HashSet<String> = before
+        .iter()
+        .filter(|d| d["severity"].as_u64() == Some(1))
+        .filter_map(|d| d["message"].as_str().map(String::from))
+        .collect();
+    let mut new_messages = Vec::new();
+    let mut after_errors = 0usize;
+    for d in &after {
+        if d["severity"].as_u64() == Some(1) {
+            after_errors += 1;
+            if let Some(m) = d["message"].as_str() {
+                if !before_errs.contains(m) {
+                    new_messages.push(m.to_string());
+                }
+            }
+        }
+    }
+    VerifyResult {
+        passed: after_errors <= before_errs.len() && new_messages.is_empty(),
+        before_errors: before_errs.len(),
+        after_errors,
+        new_messages,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Modernize Legacy `#ifndef` Header Guard -> `#pragma once`
+// ---------------------------------------------------------------------------
+
+pub fn modernize_header_guard(file: &str, text: &str) -> Option<RefactorAction> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut ifndef_ln = None;
+    let mut guard = String::new();
+    for (i, l) in lines.iter().enumerate() {
+        let t = l.trim();
+        if t.is_empty() || t.starts_with("//") {
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("#ifndef ") {
+            let g = rest.trim();
+            if !g.is_empty() && g.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                ifndef_ln = Some(i);
+                guard = g.to_string();
+            }
+        }
+        break;
+    }
+    let ifndef_i = ifndef_ln?;
+    let define_i = ifndef_i + 1;
+    let def_line = lines.get(define_i)?.trim();
+    if def_line != format!("#define {guard}") {
+        return None;
+    }
+    let mut endif_i = None;
+    for i in (define_i + 1..lines.len()).rev() {
+        let t = lines[i].trim();
+        if t.is_empty() || t.starts_with("//") {
+            continue;
+        }
+        if t.starts_with("#endif") {
+            endif_i = Some(i);
+        }
+        break;
+    }
+    let endif_i = endif_i?;
+    Some(RefactorAction {
+        title: format!("Kaon: Modernize header guard `{guard}` to `#pragma once`"),
+        kind: "refactor.rewrite.pragma_once",
+        edits: vec![
+            TextEdit {
+                file: file.to_string(),
+                start_line: ifndef_i,
+                start_col: 0,
+                end_line: define_i + 1,
+                end_col: 0,
+                new_text: "#pragma once\n".into(),
+            },
+            TextEdit {
+                file: file.to_string(),
+                start_line: endif_i,
+                start_col: 0,
+                end_line: (endif_i + 1).min(lines.len()),
+                end_col: 0,
+                new_text: String::new(),
+            },
+        ],
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 7. Implement Missing Pure-Virtual (`= 0`) Overrides from Base Classes
+// ---------------------------------------------------------------------------
+
+pub fn implement_pure_virtuals(
+    ws: &CppWorkspaceIndex,
+    file: &str,
+    text: &str,
+    line: usize,
+) -> Option<RefactorAction> {
+    let lines: Vec<&str> = text.lines().collect();
+    let header = lines.get(line)?.trim();
+    if (!header.starts_with("class ") && !header.starts_with("struct ")) || !header.contains(':') {
+        return None;
+    }
+    let (_, after_colon) = header.split_once(':')?;
+    let base_part = after_colon.split('{').next().unwrap_or(after_colon);
+    let mut bases = Vec::new();
+    for seg in base_part.split(',') {
+        let cleaned = seg
+            .replace("public", "")
+            .replace("protected", "")
+            .replace("private", "")
+            .replace("virtual", "");
+        let bname = cleaned.trim().rsplit("::").next().unwrap_or("").trim();
+        if !bname.is_empty() && bname.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            bases.push(bname.to_string());
+        }
+    }
+    if bases.is_empty() {
+        return None;
+    }
+
+    let (_, close_ln) = find_enclosing_block(&lines, line)?;
+    let derived_body = lines[line..=close_ln].join("\n");
+
+    let mut stubs = Vec::new();
+    for base in &bases {
+        // Scan both current text and indexed workspace files for `class/struct <base>` pure virtuals
+        let mut sources: Vec<String> = vec![text.to_string()];
+        for sym in ws.find_definitions(base, file) {
+            if sym.file != file {
+                if let Ok(s) = std::fs::read_to_string(&sym.file) {
+                    sources.push(s);
+                }
+            }
+        }
+        for src in sources {
+            let slines: Vec<&str> = src.lines().collect();
+            for (i, l) in slines.iter().enumerate() {
+                let lt = l.trim();
+                if (lt.starts_with(&format!("class {base}")) || lt.starts_with(&format!("struct {base}")))
+                    && !lt.ends_with(';')
+                {
+                    if let Some((_, bend)) = find_enclosing_block(&slines, i) {
+                        for bl in &slines[(i + 1)..bend] {
+                            let bt = bl.trim();
+                            if bt.starts_with("virtual ") && bt.contains("= 0;") && bt.contains('(') {
+                                let no_virt = bt.strip_prefix("virtual ").unwrap().trim();
+                                let sig = no_virt
+                                    .trim_end_matches(';')
+                                    .trim()
+                                    .trim_end_matches('0')
+                                    .trim()
+                                    .trim_end_matches('=')
+                                    .trim();
+                                let mname = sig
+                                    .split('(')
+                                    .next()
+                                    .and_then(|p| p.split_whitespace().last())
+                                    .unwrap_or("");
+                                if !mname.is_empty() && !derived_body.contains(&format!("{mname}(")) {
+                                    stubs.push(format!("  {sig} override {{\n    // TODO: implement\n  }}\n"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if stubs.is_empty() {
+        return None;
+    }
+    let count = stubs.len();
+    Some(RefactorAction {
+        title: format!("Kaon: Implement {count} missing pure-virtual override(s)"),
+        kind: "refactor.rewrite.implement_overrides",
+        edits: vec![TextEdit {
+            file: file.to_string(),
+            start_line: close_ln,
+            start_col: 0,
+            end_line: close_ln,
+            end_col: 0,
+            new_text: stubs.concat(),
+        }],
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 8. C++23 `deducing this` Member Modernization
+// ---------------------------------------------------------------------------
+
+pub fn modernize_deducing_this(file: &str, text: &str, line: usize) -> Option<RefactorAction> {
+    let lines: Vec<&str> = text.lines().collect();
+    let raw = *lines.get(line)?;
+    let trimmed = raw.trim();
+    if trimmed.contains("this ") || trimmed.starts_with("static ") || !trimmed.contains('(') || !trimmed.contains(") const") {
+        return None;
+    }
+    let paren_open = raw.find('(')?;
+    let paren_close = raw.find(") const")?;
+    if paren_close <= paren_open {
+        return None;
+    }
+    let inner_params = raw[(paren_open + 1)..paren_close].trim();
+    let new_params = if inner_params.is_empty() {
+        "this auto&& self".to_string()
+    } else {
+        format!("this auto&& self, {inner_params}")
+    };
+    let mut updated = format!("{}{}){}", &raw[..=paren_open], new_params, &raw[(paren_close + 7)..]);
+    // Replace `const` qualification with clean `deducing this` signature
+    if updated == raw {
+        return None;
+    }
+    if !updated.ends_with('\n') && line + 1 < lines.len() {
+        updated.push('\n');
+    }
+    let end_line = if line + 1 < lines.len() { line + 1 } else { line };
+    let end_col = if line + 1 < lines.len() { 0 } else { raw.len() };
+    Some(RefactorAction {
+        title: "Kaon: Modernize to C++23 `deducing this` (`this auto&& self`)".into(),
+        kind: "refactor.rewrite.deducing_this",
+        edits: vec![TextEdit {
+            file: file.to_string(),
+            start_line: line,
+            start_col: 0,
+            end_line,
+            end_col,
+            new_text: updated,
+        }],
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 9. Modernize Indexed Loop -> C++23 Range-Based `for (auto&& item : vec)`
+// ---------------------------------------------------------------------------
+
+pub fn modernize_range_for(file: &str, text: &str, line: usize) -> Option<RefactorAction> {
+    let lines: Vec<&str> = text.lines().collect();
+    let raw = *lines.get(line)?;
+    let trimmed = raw.trim();
+    if !trimmed.starts_with("for") || !trimmed.contains(".size()") {
+        return None;
+    }
+    let open = trimmed.find('(')?;
+    let close = trimmed.rfind(')')?;
+    let parts: Vec<&str> = trimmed[(open + 1)..close].split(';').map(str::trim).collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    // Parse `size_t i = 0; i < vec.size(); ++i`
+    let (lhs, init_val) = parts[0].split_once('=')?;
+    if init_val.trim() != "0" {
+        return None;
+    }
+    let idx_var = lhs.split_whitespace().last()?.trim();
+    let (cond_lhs, cond_rhs) = parts[1].split_once('<')?;
+    if cond_lhs.trim() != idx_var {
+        return None;
+    }
+    let container = cond_rhs.trim().strip_suffix(".size()")?.trim();
+    let inc = parts[2].trim();
+    if inc != format!("++{idx_var}") && inc != format!("{idx_var}++") {
+        return None;
+    }
+    let (_, block_end) = find_enclosing_block(&lines, line)?;
+    let body = lines[(line + 1)..block_end].join("\n");
+    let indexed_pat = format!("{container}[{idx_var}]");
+    if !body.contains(&indexed_pat) {
+        return None;
+    }
+    // Ensure `idx_var` isn't used outside `container[idx_var]`
+    let stripped = body.replace(&indexed_pat, "");
+    if scan_identifiers(&stripped).iter().any(|(w, _, _)| w == idx_var) {
+        return None;
+    }
+    let indent = leading_indent(raw);
+    let new_body = body.replace(&indexed_pat, "item");
+    let suffix = if trimmed.ends_with('{') { " {" } else { "" };
+    let mut replacement = format!("{indent}for (auto&& item : {container}){suffix}\n");
+    if !new_body.is_empty() {
+        replacement.push_str(&new_body);
+        replacement.push('\n');
+    }
+    Some(RefactorAction {
+        title: format!("Kaon: Convert index loop to C++23 range-for (`for (auto&& item : {container})`)"),
+        kind: "refactor.rewrite.range_for",
+        edits: vec![TextEdit {
+            file: file.to_string(),
+            start_line: line,
+            start_col: 0,
+            end_line: block_end,
+            end_col: 0,
+            new_text: replacement,
+        }],
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 10. Auto-Include Missing C++23 Standard Library Header Quick-Fix
+// ---------------------------------------------------------------------------
+
+const STL_HEADERS: &[(&str, &str)] = &[
+    ("vector", "<vector>"), ("string", "<string>"), ("string_view", "<string_view>"),
+    ("span", "<span>"), ("mdspan", "<mdspan>"), ("array", "<array>"), ("deque", "<deque>"),
+    ("list", "<list>"), ("map", "<map>"), ("unordered_map", "<unordered_map>"),
+    ("set", "<set>"), ("unordered_set", "<unordered_set>"), ("flat_map", "<flat_map>"),
+    ("flat_set", "<flat_set>"), ("optional", "<optional>"), ("variant", "<variant>"),
+    ("expected", "<expected>"), ("unexpected", "<expected>"), ("any", "<any>"),
+    ("tuple", "<tuple>"), ("pair", "<utility>"), ("move", "<utility>"), ("forward", "<utility>"),
+    ("unreachable", "<utility>"), ("unique_ptr", "<memory>"), ("shared_ptr", "<memory>"),
+    ("make_unique", "<memory>"), ("make_shared", "<memory>"), ("weak_ptr", "<memory>"),
+    ("function", "<functional>"), ("move_only_function", "<functional>"), ("bind_front", "<functional>"),
+    ("sort", "<algorithm>"), ("find", "<algorithm>"), ("ranges", "<ranges>"), ("views", "<ranges>"),
+    ("format", "<format>"), ("print", "<print>"), ("println", "<print>"), ("cout", "<iostream>"),
+    ("cerr", "<iostream>"), ("cin", "<iostream>"), ("ifstream", "<fstream>"), ("ofstream", "<fstream>"),
+    ("stringstream", "<sstream>"), ("filesystem", "<filesystem>"), ("path", "<filesystem>"),
+    ("thread", "<thread>"), ("jthread", "<thread>"), ("mutex", "<mutex>"), ("scoped_lock", "<mutex>"),
+    ("unique_lock", "<mutex>"), ("atomic", "<atomic>"), ("condition_variable", "<condition_variable>"),
+    ("future", "<future>"), ("async", "<future>"), ("chrono", "<chrono>"), ("duration", "<chrono>"),
+    ("bit_cast", "<bit>"), ("popcount", "<bit>"), ("countl_zero", "<bit>"),
+    ("source_location", "<source_location>"), ("generator", "<generator>"),
+    ("int8_t", "<cstdint>"), ("int16_t", "<cstdint>"), ("int32_t", "<cstdint>"), ("int64_t", "<cstdint>"),
+    ("uint8_t", "<cstdint>"), ("uint16_t", "<cstdint>"), ("uint32_t", "<cstdint>"), ("uint64_t", "<cstdint>"),
+    ("size_t", "<cstddef>"), ("byte", "<cstddef>"), ("numeric_limits", "<limits>"),
+    ("is_same_v", "<type_traits>"), ("decay_t", "<type_traits>"), ("same_as", "<concepts>"),
+    ("integral", "<concepts>"), ("invocable", "<concepts>"), ("sqrt", "<cmath>"), ("abs", "<cmath>"),
+];
+
+/// Emits one-click `Add #include <header>` quick-fixes for undeclared C++23 STL symbols in diagnostics.
+pub fn auto_include_for_diagnostics(file: &str, text: &str, diag_messages: &[String]) -> Vec<RefactorAction> {
+    let mut needed: Vec<&'static str> = Vec::new();
+    let mut seen = HashSet::new();
+    for msg in diag_messages {
+        // Extract single-quoted symbol name from Clang diagnostics: `'vector'`, `'expected'`, etc.
+        let mut rest = msg.as_str();
+        while let Some(i) = rest.find('\'') {
+            rest = &rest[i + 1..];
+            if let Some(j) = rest.find('\'') {
+                let sym = rest[..j].rsplit("::").next().unwrap_or(&rest[..j]);
+                if let Some(&(_, hdr)) = STL_HEADERS.iter().find(|&&(k, _)| k == sym) {
+                    if !text.contains(&format!("#include {hdr}")) && seen.insert(hdr) {
+                        needed.push(hdr);
+                    }
+                }
+                rest = &rest[j + 1..];
+            } else {
+                break;
+            }
+        }
+    }
+    if needed.is_empty() {
+        return Vec::new();
+    }
+    // Insert right after the last `#include` or `#pragma once` line (or line 0)
+    let mut insert_line = 0usize;
+    for (i, l) in text.lines().enumerate() {
+        let t = l.trim();
+        if t.starts_with("#include ") || t.starts_with("#pragma once") {
+            insert_line = i + 1;
+        }
+    }
+    needed
+        .into_iter()
+        .map(|hdr| RefactorAction {
+            title: format!("Kaon: Add `#include {hdr}`"),
+            kind: "quickfix",
+            edits: vec![TextEdit {
+                file: file.to_string(),
+                start_line: insert_line,
+                start_col: 0,
+                end_line: insert_line,
+                end_col: 0,
+                new_text: format!("#include {hdr}\n"),
+            }],
+        })
+        .collect()
+}
+
 /// Collects all applicable interactive refactoring actions for an LSP `codeAction` range.
 pub fn collect_refactor_actions(
     ws: &CppWorkspaceIndex,
@@ -827,6 +1229,20 @@ pub fn collect_refactor_actions(
     }
     if let Some(a) = generate_definition(ws, file, text, sl) {
         actions.push(a);
+    }
+    if let Some(a) = implement_pure_virtuals(ws, file, text, sl) {
+        actions.push(a);
+    }
+    if let Some(a) = modernize_deducing_this(file, text, sl) {
+        actions.push(a);
+    }
+    if let Some(a) = modernize_range_for(file, text, sl) {
+        actions.push(a);
+    }
+    if sl <= 2 {
+        if let Some(a) = modernize_header_guard(file, text) {
+            actions.push(a);
+        }
     }
     actions
 }
@@ -899,5 +1315,55 @@ int compute(int scale) {
         let act = generate_definition(&ws, "engine.hpp", hdr, 2).unwrap();
         let out = apply_text_edits(hdr, &act.edits);
         assert!(out.contains("int Engine::tick(float dt) const {"), "out:\n{out}");
+    }
+
+    #[test]
+    fn beyond_sota_cpp23_refactorings_and_speculative_clang_verify() {
+        // 1. Header guard -> #pragma once
+        let hdr = "#ifndef MY_HDR_H\n#define MY_HDR_H\nint x = 1;\n#endif\n";
+        let g = modernize_header_guard("my.hpp", hdr).unwrap();
+        let out_g = apply_text_edits(hdr, &g.edits);
+        assert!(out_g.starts_with("#pragma once\n"));
+        assert!(!out_g.contains("#endif"));
+
+        // 2. Implement pure-virtual overrides from Base
+        let pv = "class Base {\npublic:\n  virtual int run(int n) = 0;\n  virtual void stop() = 0;\n};\nclass Impl : public Base {\npublic:\n  void stop() override {}\n};\n";
+        let ws = CppWorkspaceIndex::default();
+        let ov = implement_pure_virtuals(&ws, "impl.hpp", pv, 5).unwrap();
+        let out_ov = apply_text_edits(pv, &ov.edits);
+        assert!(out_ov.contains("int run(int n) override"), "out:\n{out_ov}");
+        assert!(!out_ov.contains("void stop() override {\n    // TODO"), "should not duplicate stop()");
+
+        // 3. C++23 deducing this modernization
+        let dt = "struct S {\n  int get(int k) const { return k; }\n};\n";
+        let act_dt = modernize_deducing_this("s.hpp", dt, 1).unwrap();
+        let out_dt = apply_text_edits(dt, &act_dt.edits);
+        assert!(out_dt.contains("int get(this auto&& self, int k) {"), "out:\n{out_dt}");
+
+        // 4. Index loop -> C++23 range-for
+        let lp = "void f(auto& vec) {\n  for (size_t i = 0; i < vec.size(); ++i) {\n    vec[i] += 1;\n  }\n}\n";
+        let act_lp = modernize_range_for("f.cpp", lp, 1).unwrap();
+        let out_lp = apply_text_edits(lp, &act_lp.edits);
+        assert!(out_lp.contains("for (auto&& item : vec) {"), "out:\n{out_lp}");
+        assert!(out_lp.contains("item += 1;"), "out:\n{out_lp}");
+
+        // 5. Auto-include C++23 STL header quick-fix
+        let missing = "int main() { std::expected<int, int> e = 1; return *e; }\n";
+        let ai = auto_include_for_diagnostics("e.cpp", missing, &["no template named 'expected' in namespace 'std'".into()]);
+        assert_eq!(ai.len(), 1);
+        assert!(apply_text_edits(missing, &ai[0].edits).starts_with("#include <expected>\n"));
+
+        // 6. Speculative Clang 23 verification guarantees zero regressions on refactored code
+        if crate::clang_sema::ClangToolchain::discover().clang_pp.is_some() {
+            let clean = "int f(int x) {\n  int y = x + 1;\n  return y * 2;\n}\n";
+            let inl = inline_variable("f.cpp", clean, 1, 6).unwrap();
+            let refact = apply_text_edits(clean, &inl.edits);
+            let vr = verify_refactor_with_clang(&ws, "f.cpp", clean, &refact);
+            assert!(vr.passed, "expected zero regressions: {:?}", vr);
+            // Broken code must be caught by speculative verification
+            let broken = "int f(int x) { return undeclared_xyz; }\n";
+            let vr_bad = verify_refactor_with_clang(&ws, "f.cpp", clean, broken);
+            assert!(!vr_bad.passed, "broken code should fail speculative Clang verify");
+        }
     }
 }

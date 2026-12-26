@@ -2,13 +2,15 @@
 //!
 //! Launches or attaches to Kaon's single-process multi-client LSP 3.18 daemon (`kaon lsp --daemon`)
 //! so all open Zed windows share ONE warm KCAS-v3 workspace index, `.pcm` module cache, and
-//! Clang Sema / macro / clang-tidy cache.
+//! Clang Sema / macro / clang-tidy cache. Also provides Zed Assistant slash commands
+//! (`/kaon-toolchain`, `/kaon-index`).
 
 use zed_extension_api::{
     self as zed,
     lsp::{Completion, CompletionKind, Symbol, SymbolKind},
     settings::LspSettings,
-    CodeLabel, CodeLabelSpan, LanguageServerId, Result, Worktree,
+    CodeLabel, CodeLabelSpan, LanguageServerId, Result, SlashCommand, SlashCommandOutput,
+    SlashCommandOutputSection, Worktree,
 };
 
 struct KaonExtension;
@@ -115,6 +117,44 @@ impl zed::Extension for KaonExtension {
             spans: vec![CodeLabelSpan::literal(name.clone(), Some(highlight.to_string()))],
             filter_range: (0..len).into(),
             code: name,
+        })
+    }
+
+    fn run_slash_command(
+        &self,
+        command: SlashCommand,
+        _args: Vec<String>,
+        worktree: Option<&Worktree>,
+    ) -> Result<SlashCommandOutput, String> {
+        let wt = worktree.ok_or_else(|| "No active worktree for Kaon slash command".to_string())?;
+        let kaon = wt.which("kaon").ok_or_else(|| "kaon binary not found on PATH".to_string())?;
+        let root = wt.root_path();
+
+        let (label, cmd_args) = match command.name.as_str() {
+            "kaon-toolchain" => (
+                "Kaon Toolchain".to_string(),
+                vec!["inspect".to_string(), "toolchain".to_string(), root],
+            ),
+            "kaon-index" => (
+                "Kaon Workspace Index".to_string(),
+                vec!["index".to_string(), "stats".to_string(), "--workspace".to_string(), root, "--json".to_string()],
+            ),
+            other => return Err(format!("unknown slash command `{other}`")),
+        };
+
+        let out = zed::process::Command::new(kaon)
+            .args(cmd_args)
+            .output()?;
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let body = if text.is_empty() {
+            String::from_utf8_lossy(&out.stderr).trim().to_string()
+        } else {
+            text
+        };
+        let range = (0..body.len()).into();
+        Ok(SlashCommandOutput {
+            text: body,
+            sections: vec![SlashCommandOutputSection { range, label }],
         })
     }
 }

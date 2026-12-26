@@ -410,11 +410,21 @@ pub fn query_cmd(args: &[String]) -> Result<u8, String> {
 
 pub fn refactor_cmd(args: &[String]) -> Result<u8, String> {
     let op = args.first().map(String::as_str).unwrap_or("");
-    if matches!(op, "extract-var" | "extract-fn" | "inline-var" | "gen-def") {
+    if matches!(
+        op,
+        "extract-var"
+            | "extract-fn"
+            | "inline-var"
+            | "gen-def"
+            | "pragma-once"
+            | "implement-overrides"
+            | "deducing-this"
+            | "range-for"
+    ) {
         return refactor_ast_cmd(op, &args[1..]);
     }
     if op != "rename" || args.len() < 3 {
-        return Err("usage: kaon refactor <rename OLD NEW | extract-var FILE SL:SC-EL:EC [--name X] | extract-fn FILE SL:SC-EL:EC [--name F] | inline-var FILE LINE:COL | gen-def FILE LINE> [--workspace DIR] [--apply|--dry-run] [--json]".into());
+        return Err("usage: kaon refactor <rename OLD NEW | extract-var FILE SL:SC-EL:EC [--name X] | extract-fn FILE SL:SC-EL:EC [--name F] | inline-var FILE LINE:COL | gen-def FILE LINE | pragma-once FILE | implement-overrides FILE LINE | deducing-this FILE LINE | range-for FILE LINE> [--workspace DIR] [--verify] [--apply|--dry-run] [--json]".into());
     }
     let old_name = &args[1];
     let new_name = &args[2];
@@ -509,20 +519,26 @@ fn parse_pos_pair(s: &str) -> Result<(usize, usize), String> {
 }
 
 fn refactor_ast_cmd(op: &str, args: &[String]) -> Result<u8, String> {
-    if args.len() < 2 {
-        return Err(format!("usage: kaon refactor {op} <FILE> <RANGE_OR_POS> [--name IDENT] [--apply] [--json]"));
+    let needs_pos = op != "pragma-once";
+    if args.is_empty() || (needs_pos && args.len() < 2) {
+        let pos_hint = if needs_pos { " <RANGE_OR_POS>" } else { "" };
+        return Err(format!(
+            "usage: kaon refactor {op} <FILE>{pos_hint} [--name IDENT] [--verify] [--apply] [--json]"
+        ));
     }
     let file = normalize(&slashes(&absolute(&args[0])));
-    let pos_arg = &args[1];
+    let pos_arg = if needs_pos { args[1].as_str() } else { "1" };
     let mut name_override: Option<String> = None;
     let mut workspace_arg: Option<String> = None;
     let mut apply = false;
+    let mut verify = false;
     let mut as_json = false;
-    let mut i = 2;
+    let mut i = if needs_pos { 2 } else { 1 };
     while i < args.len() {
         match args[i].as_str() {
             "--apply" => apply = true,
             "--dry-run" => apply = false,
+            "--verify" => verify = true,
             "--json" => as_json = true,
             "--name" => {
                 i += 1;
@@ -564,6 +580,19 @@ fn refactor_ast_cmd(op: &str, args: &[String]) -> Result<u8, String> {
             let (ln, _) = parse_pos_pair(pos_arg)?;
             crate::refactor::generate_definition(&ws, &file, &text, ln)
         }
+        "pragma-once" => crate::refactor::modernize_header_guard(&file, &text),
+        "implement-overrides" => {
+            let (ln, _) = parse_pos_pair(pos_arg)?;
+            crate::refactor::implement_pure_virtuals(&ws, &file, &text, ln)
+        }
+        "deducing-this" => {
+            let (ln, _) = parse_pos_pair(pos_arg)?;
+            crate::refactor::modernize_deducing_this(&file, &text, ln)
+        }
+        "range-for" => {
+            let (ln, _) = parse_pos_pair(pos_arg)?;
+            crate::refactor::modernize_range_for(&file, &text, ln)
+        }
         _ => None,
     }
     .ok_or_else(|| format!("refactoring `{op}` is not applicable at `{pos_arg}`"))?;
@@ -572,7 +601,38 @@ fn refactor_ast_cmd(op: &str, args: &[String]) -> Result<u8, String> {
     for e in &action.edits {
         by_file.entry(e.file.clone()).or_default().push(e.clone());
     }
-    if apply {
+
+    // Speculative Clang zero-regression verification before writing.
+    let mut verify_passed = true;
+    let mut verify_reports = Vec::new();
+    if verify {
+        for (f, edits) in &by_file {
+            let cur = fs::read_to_string(f).unwrap_or_default();
+            let updated = crate::refactor::apply_text_edits(&cur, edits);
+            let vr = crate::refactor::verify_refactor_with_clang(&ws, f, &cur, &updated);
+            if !vr.passed {
+                verify_passed = false;
+            }
+            verify_reports.push((f.clone(), vr));
+        }
+        if !verify_passed && !as_json {
+            for (f, vr) in &verify_reports {
+                if !vr.passed {
+                    eprintln!(
+                        "{} Clang verification failed for `{f}` ({} -> {} errors): {:?}",
+                        paint("ERR:", 31),
+                        vr.before_errors,
+                        vr.after_errors,
+                        vr.new_messages
+                    );
+                }
+            }
+            return Err("aborted: speculative Clang verification detected new compiler errors".into());
+        }
+    }
+
+    let did_apply = apply && verify_passed;
+    if did_apply {
         for (f, edits) in &by_file {
             let cur = fs::read_to_string(f).unwrap_or_default();
             let updated = crate::refactor::apply_text_edits(&cur, edits);
@@ -584,7 +644,15 @@ fn refactor_ast_cmd(op: &str, args: &[String]) -> Result<u8, String> {
         let j = json!({
             "title": action.title,
             "kind": action.kind,
-            "applied": apply,
+            "applied": did_apply,
+            "verified": if verify { json!(verify_passed) } else { json!(null) },
+            "verify_reports": verify_reports.iter().map(|(f, vr)| json!({
+                "file": f,
+                "passed": vr.passed,
+                "before_errors": vr.before_errors,
+                "after_errors": vr.after_errors,
+                "new_messages": vr.new_messages
+            })).collect::<Vec<_>>(),
             "edits": action.edits.iter().map(|e| json!({
                 "file": e.file,
                 "start_line": e.start_line + 1,
@@ -595,9 +663,13 @@ fn refactor_ast_cmd(op: &str, args: &[String]) -> Result<u8, String> {
             })).collect::<Vec<_>>()
         });
         println!("{j:#}");
+        if verify && !verify_passed {
+            return Ok(1);
+        }
     } else {
-        let mode = if apply { "applied" } else { "dry-run; pass --apply to write" };
-        println!("{} {} ({mode})", paint("OK:", 32), action.title);
+        let mode = if did_apply { "applied" } else { "dry-run; pass --apply to write" };
+        let vtag = if verify { " [Clang-verified: 0 new errors]" } else { "" };
+        println!("{} {} ({mode}){vtag}", paint("OK:", 32), action.title);
         for (f, edits) in &by_file {
             println!("  {f}: {} edit(s)", edits.len());
         }

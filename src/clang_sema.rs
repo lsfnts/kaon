@@ -264,6 +264,7 @@ pub struct SemaSymbol {
     pub end_col: usize,    // 0-indexed exclusive
     pub qual_type: String,
     pub desugared_type: Option<String>,
+    pub constexpr_val: Option<String>,
     pub is_auto: bool,
     pub is_template_spec: bool,
 }
@@ -299,6 +300,11 @@ impl SemaInfo {
     /// Formats a rich Markdown hover snippet from Clang Sema type info.
     pub fn format_hover(sym: &SemaSymbol) -> String {
         let mut out = format!("```cpp\n{} // Clang Sema ({})\n```", sym.qual_type, sym.kind);
+        if let Some(ref v) = sym.constexpr_val {
+            if !v.is_empty() {
+                out.push_str(&format!("\n\n**Evaluated:** `= {v}`"));
+            }
+        }
         if let Some(ref d) = sym.desugared_type {
             if d != &sym.qual_type && !d.is_empty() {
                 out.push_str(&format!("\n\n**Desugared:** `{d}`"));
@@ -340,7 +346,7 @@ pub fn query_sema_ast(ws: &CppWorkspaceIndex, file_path: &str, text: &str) -> Op
     tc.clang_pp.as_ref()?;
 
     let (compiler, args, cwd, lang_flag) = build_clang_args(ws, file_path, true);
-    let key = cache_key_for(tc, file_path, text, &args, "ast-v1");
+    let key = cache_key_for(tc, file_path, text, &args, "ast-v2");
 
     if let Some(cached) = sema_cache_get(&ws.root, "ast", key) {
         if let Ok(val) = json::from_str::<Json>(&cached) {
@@ -447,6 +453,11 @@ fn extract_ast_nodes(
                         String::new()
                     };
                     if !qt.is_empty() {
+                        let constexpr_val = if kind == "VarDecl" {
+                            extract_const_eval(node)
+                        } else {
+                            None
+                        };
                         out.push(SemaSymbol {
                             name: name.to_string(),
                             kind: kind.to_string(),
@@ -455,6 +466,7 @@ fn extract_ast_nodes(
                             end_col: col0 + name.len(),
                             qual_type: qt,
                             desugared_type: desug,
+                            constexpr_val,
                             is_auto,
                             is_template_spec: kind == "ClassTemplateSpecializationDecl",
                         });
@@ -471,6 +483,28 @@ fn extract_ast_nodes(
     }
 }
 
+fn extract_const_eval(node: &Json) -> Option<String> {
+    if let Some(v) = node["value"].as_str() {
+        if !v.is_empty() {
+            return Some(v.to_string());
+        }
+    }
+    if let Some(b) = node["value"].as_bool() {
+        return Some(b.to_string());
+    }
+    if let Some(inner) = node["inner"].as_array() {
+        for c in inner {
+            let k = c["kind"].as_str().unwrap_or_default();
+            if matches!(k, "ConstantExpr" | "IntegerLiteral" | "FloatingLiteral" | "CXXBoolLiteralExpr" | "StringLiteral" | "ImplicitCastExpr") {
+                if let Some(v) = extract_const_eval(c) {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn serialize_sema_symbols(syms: &[SemaSymbol]) -> Json {
     let arr: Vec<Json> = syms
         .iter()
@@ -483,6 +517,7 @@ fn serialize_sema_symbols(syms: &[SemaSymbol]) -> Json {
                 "e": s.end_col,
                 "q": s.qual_type,
                 "d": s.desugared_type,
+                "v": s.constexpr_val,
                 "a": s.is_auto,
                 "t": s.is_template_spec
             })
@@ -503,6 +538,7 @@ fn deserialize_sema_symbols(val: &Json) -> Vec<SemaSymbol> {
                 end_col: v["e"].as_u64().unwrap_or(0) as usize,
                 qual_type: v["q"].as_str().unwrap_or_default().to_string(),
                 desugared_type: v["d"].as_str().map(String::from),
+                constexpr_val: v["v"].as_str().map(String::from),
                 is_auto: v["a"].as_bool().unwrap_or(false),
                 is_template_spec: v["t"].as_bool().unwrap_or(false),
             });

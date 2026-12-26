@@ -1837,6 +1837,47 @@ pub fn handle_message(
                                 "edit": {"changes": Json::Object(ch)}
                             }));
                         }
+                        // One-click C++23 STL auto-include quick-fixes from live diagnostics
+                        let mut diag_msgs: Vec<String> = Vec::new();
+                        if let Some(ctx_diags) = msg["params"]["context"]["diagnostics"].as_array() {
+                            for d in ctx_diags {
+                                if let Some(m) = d["message"].as_str() {
+                                    diag_msgs.push(m.to_string());
+                                }
+                            }
+                        }
+                        if diag_msgs.is_empty() {
+                            let h_val = fnv1a_64(t.as_bytes());
+                            if let Some((_, cached)) = h.diag_cache.get(&(path.clone(), h_val)) {
+                                for d in cached {
+                                    if let Some(m) = d["message"].as_str() {
+                                        diag_msgs.push(m.to_string());
+                                    }
+                                }
+                            }
+                        }
+                        for act in crate::refactor::auto_include_for_diagnostics(&path, t, &diag_msgs) {
+                            let mut ch = json::Map::new();
+                            let edits: Vec<Json> = act
+                                .edits
+                                .iter()
+                                .map(|e| {
+                                    json!({
+                                        "range": {
+                                            "start": {"line": e.start_line, "character": e.start_col},
+                                            "end": {"line": e.end_line, "character": e.end_col}
+                                        },
+                                        "newText": e.new_text
+                                    })
+                                })
+                                .collect();
+                            ch.insert(uri.to_string(), Json::Array(edits));
+                            actions.push(json!({
+                                "title": act.title,
+                                "kind": act.kind,
+                                "edit": {"changes": Json::Object(ch)}
+                            }));
+                        }
                     }
                     if h.enable_compiler_diag {
                         let wk = h.workspace_key_for(&path, &session.roots);
