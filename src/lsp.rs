@@ -18,6 +18,7 @@ use crate::cas::fnv1a_64;
 use crate::cpp_index::{
     CppSymbol, CppWorkspaceIndex, SEMANTIC_TOKEN_MODIFIERS, SEMANTIC_TOKEN_TYPES, SYM_CLASS,
     SYM_ENUM, SYM_FUNCTION, SYM_METHOD, SYM_NAMESPACE, SYM_STRUCT, compute_folding_ranges,
+    compute_selection_ranges,
 };
 use crate::fmt::{CppStyle, format_cpp, format_source, is_cpp_file};
 use crate::json;
@@ -68,15 +69,17 @@ const COMMON_KWARGS: &[&str] = &[
 ];
 
 const CPP_KEYWORDS: &[&str] = &[
-    "alignas", "alignof", "auto", "bool", "break", "case", "catch", "char", "class", "co_await",
-    "co_return", "co_yield", "concept", "const", "consteval", "constexpr", "constinit", "continue",
-    "decltype", "default", "delete", "do", "double", "else", "enum", "explicit", "export", "extern",
-    "false", "final", "float", "for", "friend", "if", "import", "inline", "int", "long", "module",
-    "mutable", "namespace", "new", "noexcept", "nullptr", "operator", "override", "private",
-    "protected", "public", "requires", "return", "short", "signed", "sizeof", "static",
+    "alignas", "alignof", "and", "and_eq", "auto", "bitand", "bitor", "bool", "break", "case",
+    "catch", "char", "char8_t", "char16_t", "char32_t", "class", "co_await", "co_return",
+    "co_yield", "compl", "concept", "const", "const_cast", "consteval", "constexpr", "constinit",
+    "continue", "decltype", "default", "delete", "do", "double", "dynamic_cast", "else", "enum",
+    "explicit", "export", "extern", "false", "final", "float", "for", "friend", "if", "import",
+    "inline", "int", "long", "module", "mutable", "namespace", "new", "noexcept", "not", "not_eq",
+    "nullptr", "operator", "or", "or_eq", "override", "private", "protected", "public",
+    "reinterpret_cast", "requires", "return", "short", "signed", "sizeof", "static",
     "static_assert", "static_cast", "struct", "switch", "template", "this", "thread_local",
-    "throw", "true", "try", "typedef", "typename", "union", "unsigned", "using", "virtual", "void",
-    "volatile", "while",
+    "throw", "true", "try", "typedef", "typeid", "typename", "union", "unsigned", "using",
+    "virtual", "void", "volatile", "wchar_t", "while", "xor", "xor_eq",
 ];
 
 // ---------------------------------------------------------------------------
@@ -200,7 +203,7 @@ impl SharedHub {
             return;
         }
         let mut ws = CppWorkspaceIndex::new(&norm);
-        ws.index_workspace();
+        let _ = ws.index_workspace_resumable(true);
         self.workspaces.insert(norm, ws);
     }
 
@@ -345,19 +348,20 @@ pub fn run_cpp_diagnostics(file_path: &str, text: &str, cpp: &CppWorkspaceIndex)
         "c++"
     };
 
+    let tc = crate::clang_sema::ClangToolchain::discover();
     let cc = cpp.compile_cmd_for(file_path);
     let compiler = if let Some(entry) = cc {
         entry.compiler.clone()
     } else if is_c {
-        if which("clang").is_some() {
-            "clang".into()
+        if let Some(ref c) = tc.clang {
+            c.clone()
         } else if which("gcc").is_some() {
             "gcc".into()
         } else {
             return Vec::new();
         }
-    } else if which("clang++").is_some() {
-        "clang++".into()
+    } else if let Some(ref cpp_bin) = tc.clang_pp {
+        cpp_bin.clone()
     } else if which("g++").is_some() {
         "g++".into()
     } else {
@@ -381,11 +385,19 @@ pub fn run_cpp_diagnostics(file_path: &str, text: &str, cpp: &CppWorkspaceIndex)
                 cmd.arg(a);
             }
         }
+        if !is_c && entry.std_flag.is_none() {
+            cmd.arg("-std=c++23");
+        }
         if !entry.directory.is_empty() && std::path::Path::new(&entry.directory).is_dir() {
             cmd.current_dir(&entry.directory);
         }
     } else if !is_c {
-        cmd.arg("-std=c++20");
+        cmd.arg("-std=c++23");
+    }
+    if !is_c {
+        for flag in crate::clice_cli::ensure_module_pcms(cpp, file_path) {
+            cmd.arg(flag);
+        }
     }
 
     cmd.args(["-x", lang_flag, "-"]);
@@ -401,7 +413,22 @@ pub fn run_cpp_diagnostics(file_path: &str, text: &str, cpp: &CppWorkspaceIndex)
         return Vec::new();
     };
     let stderr = String::from_utf8_lossy(&out.stderr);
-    parse_compiler_diagnostics(&stderr)
+    let mut diags = parse_compiler_diagnostics(&stderr);
+    if let Some(macros) = crate::clang_sema::query_macros_and_branches(cpp, file_path, text) {
+        for r in macros.inactive_ranges {
+            diags.push(json!({
+                "range": {
+                    "start": {"line": r.start_line, "character": 0},
+                    "end": {"line": r.end_line, "character": 1000}
+                },
+                "severity": 4,
+                "tags": [1],
+                "source": "kaon-pp",
+                "message": format!("Inactive preprocessor branch ({})", r.reason)
+            }));
+        }
+    }
+    diags
 }
 
 pub fn parse_compiler_diagnostics(stderr: &str) -> Vec<Json> {
@@ -773,6 +800,8 @@ pub fn handle_message(
                         "documentSymbolProvider": true,
                         "workspaceSymbolProvider": true,
                         "foldingRangeProvider": true,
+                        "selectionRangeProvider": true,
+                        "documentLinkProvider": {"resolveProvider": false},
                         "inlayHintProvider": true,
                         "callHierarchyProvider": true,
                         "typeHierarchyProvider": true,
@@ -1013,6 +1042,20 @@ pub fn handle_message(
                                 "paddingRight": true
                             }));
                         }
+                        if h.enable_compiler_diag {
+                            if let Some(sema) = crate::clang_sema::query_sema_ast(ws, &path, text) {
+                                for s in sema.symbols {
+                                    if s.is_auto && s.line >= sl && s.line <= el {
+                                        hints.push(json!({
+                                            "position": {"line": s.line, "character": s.end_col},
+                                            "label": format!(": {}", s.qual_type),
+                                            "kind": 1,
+                                            "paddingLeft": true
+                                        }));
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1032,6 +1075,150 @@ pub fn handle_message(
                 })
                 .unwrap_or_default();
             out.push(json!({"jsonrpc": "2.0", "id": id.clone(), "result": folds}));
+        }
+        // Selection Range (smart delimiter expansion)
+        "textDocument/selectionRange" => {
+            let uri = msg["params"]["textDocument"]["uri"].as_str().unwrap_or_default();
+            let mut results = Vec::new();
+            if let (Some(text), Some(positions)) = (
+                session.docs.get(uri),
+                msg["params"]["positions"].as_array(),
+            ) {
+                for pos in positions {
+                    let ln = pos["line"].as_u64().unwrap_or(0) as usize;
+                    let ch = pos["character"].as_u64().unwrap_or(0) as usize;
+                    let spans = compute_selection_ranges(text, ln, ch);
+                    let mut node = Json::Null;
+                    for &(sl, sc, el, ec) in spans.iter().rev() {
+                        let range = json!({
+                            "start": {"line": sl, "character": sc},
+                            "end": {"line": el, "character": ec}
+                        });
+                        node = if node.is_null() {
+                            json!({"range": range})
+                        } else {
+                            json!({"range": range, "parent": node})
+                        };
+                    }
+                    if !node.is_null() {
+                        results.push(node);
+                    }
+                }
+            }
+            out.push(json!({"jsonrpc": "2.0", "id": id.clone(), "result": results}));
+        }
+        // Document Links (#include & C++20/23 import module links)
+        "textDocument/documentLink" => {
+            let uri = msg["params"]["textDocument"]["uri"].as_str().unwrap_or_default();
+            let path = uri_to_path(uri);
+            let mut links = Vec::new();
+            if is_cpp_file(&path) {
+                let h = hub.read().unwrap();
+                let wk = h.workspace_key_for(&path, &session.roots);
+                if let Some(ws) = h.workspaces.get(&wk) {
+                    if let Some(fi) = ws.files.get(&path) {
+                        for inc in &fi.includes {
+                            if let Some(target) = &inc.resolved {
+                                links.push(json!({
+                                    "range": {
+                                        "start": {"line": inc.line, "character": 0},
+                                        "end": {"line": inc.line, "character": inc.header.len() + 12}
+                                    },
+                                    "target": path_to_uri(target),
+                                    "tooltip": format!("Open header {}", inc.header)
+                                }));
+                            }
+                        }
+                        for imp in &fi.module_imports {
+                            if let Some(target) = ws.module_map.get(&imp.module_name) {
+                                links.push(json!({
+                                    "range": {
+                                        "start": {"line": imp.line, "character": 0},
+                                        "end": {"line": imp.line, "character": imp.module_name.len() + 8}
+                                    },
+                                    "target": path_to_uri(target),
+                                    "tooltip": format!("Open C++23 module {}", imp.module_name)
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+            out.push(json!({"jsonrpc": "2.0", "id": id.clone(), "result": links}));
+        }
+        // Switch Source / Header (clangd/clice compatible)
+        "textDocument/switchSourceHeader" => {
+            let uri = msg["params"]["uri"]
+                .as_str()
+                .or_else(|| msg["params"]["textDocument"]["uri"].as_str())
+                .unwrap_or_default();
+            let path = uri_to_path(uri);
+            let h = hub.read().unwrap();
+            let wk = h.workspace_key_for(&path, &session.roots);
+            let target = h
+                .workspaces
+                .get(&wk)
+                .and_then(|ws| ws.find_switch_source_header(&path))
+                .map(|p| Json::from(path_to_uri(&p)))
+                .unwrap_or(Json::Null);
+            out.push(json!({"jsonrpc": "2.0", "id": id.clone(), "result": target}));
+        }
+        // Switch Header Compilation Context (kaon/clice compatible)
+        "kaon/switchContext" | "clice/switchContext" => {
+            let uri = msg["params"]["uri"]
+                .as_str()
+                .or_else(|| msg["params"]["textDocument"]["uri"].as_str())
+                .unwrap_or_default();
+            let path = uri_to_path(uri);
+            let target_uri = msg["params"]["context"].as_str().or_else(|| msg["params"]["contextUri"].as_str());
+            let mut h = hub.write().unwrap();
+            let wk = h.workspace_key_for(&path, &session.roots);
+            let result = if let Some(ws) = h.workspaces.get_mut(&wk) {
+                if let Some(t) = target_uri {
+                    let tp = uri_to_path(t);
+                    ws.switch_header_context(&path, &tp);
+                }
+                let contexts: Vec<Json> = ws
+                    .header_contexts_for(&path)
+                    .into_iter()
+                    .map(|c| Json::from(path_to_uri(&c)))
+                    .collect();
+                let active = ws
+                    .active_header_context
+                    .get(&path)
+                    .map(|p| Json::from(path_to_uri(p)))
+                    .unwrap_or(Json::Null);
+                json!({"active": active, "contexts": contexts})
+            } else {
+                json!({"active": Json::Null, "contexts": []})
+            };
+            h.diag_cache.retain(|(p, _), _| p != &path);
+            out.push(json!({"jsonrpc": "2.0", "id": id.clone(), "result": result}));
+        }
+        // Switch Active compile_commands.json Build Config (kaon/clice compatible)
+        "kaon/switchConfig" | "clice/switchConfig" => {
+            let config_name = msg["params"]["config"].as_str().or_else(|| msg["params"]["name"].as_str());
+            let root_hint = msg["params"]["uri"].as_str().map(uri_to_path).unwrap_or_default();
+            let mut h = hub.write().unwrap();
+            let wk = if !root_hint.is_empty() {
+                h.workspace_key_for(&root_hint, &session.roots)
+            } else {
+                session.roots.first().cloned().unwrap_or_default()
+            };
+            let result = if let Some(ws) = h.workspaces.get_mut(&wk) {
+                let switched = config_name.is_some_and(|n| ws.switch_build_config(n).is_ok());
+                let configs: Vec<Json> = ws.build_configs.keys().map(|k| Json::from(k.as_str())).collect();
+                let active = ws
+                    .active_config
+                    .as_deref()
+                    .map(Json::from)
+                    .unwrap_or(Json::Null);
+                json!({"switched": switched, "active": active, "configs": configs})
+            } else {
+                json!({"switched": false, "active": Json::Null, "configs": []})
+            };
+            h.diag_cache.clear();
+            out.push(json!({"jsonrpc": "2.0", "id": id.clone(), "result": result}));
         }
         // Document Highlight
         "textDocument/documentHighlight" => {
@@ -1075,8 +1262,29 @@ pub fn handle_message(
                     let wk = h.workspace_key_for(&path, &session.roots);
                     let ws = h.workspaces.get(&wk)?;
                     if let Some(w) = word_at(t, line, ch) {
-                        if let Some(sym) = ws.find_definitions(&w, &path).first() {
-                            return Some(format_cpp_hover(sym));
+                        let mut md = ws.find_definitions(&w, &path).first().map(|sym| format_cpp_hover(sym));
+                        if h.enable_compiler_diag {
+                            if let Some(macros) = crate::clang_sema::query_macros_and_branches(ws, &path, t) {
+                                if let Some(def_line) = macros.defines.get(&w) {
+                                    let macro_md = format!("```cpp\n{def_line}\n```\n\n*(Macro expansion from Clang)*");
+                                    md = Some(match md {
+                                        Some(existing) => format!("{existing}\n\n{macro_md}"),
+                                        None => macro_md,
+                                    });
+                                }
+                            }
+                            if let Some(sema) = crate::clang_sema::query_sema_ast(ws, &path, t) {
+                                if let Some(ss) = sema.find_at(line, ch, &w) {
+                                    let sema_md = crate::clang_sema::SemaInfo::format_hover(ss);
+                                    md = Some(match md {
+                                        Some(existing) => format!("{existing}\n\n{sema_md}"),
+                                        None => sema_md,
+                                    });
+                                }
+                            }
+                        }
+                        if md.is_some() {
+                            return md;
                         }
                     }
                     if let Some(fi) = ws.files.get(&path) {
@@ -1293,16 +1501,29 @@ pub fn handle_message(
                 let wk = h.workspace_key_for(&path, &session.roots);
                 h.workspaces.get(&wk).and_then(|ws| {
                     if method == "textDocument/definition" {
-                        if let Some(target) = ws
-                            .files
-                            .get(&path)
-                            .and_then(|fi| fi.includes.iter().find(|inc| inc.line == line))
-                            .and_then(|inc| inc.resolved.as_ref())
-                        {
-                            return Some(json!({
-                                "uri": path_to_uri(target),
-                                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}
-                            }));
+                        if let Some(fi) = ws.files.get(&path) {
+                            if let Some(target) = fi
+                                .includes
+                                .iter()
+                                .find(|inc| inc.line == line)
+                                .and_then(|inc| inc.resolved.as_ref())
+                            {
+                                return Some(json!({
+                                    "uri": path_to_uri(target),
+                                    "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}
+                                }));
+                            }
+                            if let Some(target) = fi
+                                .module_imports
+                                .iter()
+                                .find(|imp| imp.line == line)
+                                .and_then(|imp| ws.module_map.get(&imp.module_name))
+                            {
+                                return Some(json!({
+                                    "uri": path_to_uri(target),
+                                    "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}
+                                }));
+                            }
                         }
                     }
                     let text = session.docs.get(uri)?;
@@ -1312,6 +1533,20 @@ pub fn handle_message(
                     } else if method == "textDocument/implementation" {
                         let subs = ws.find_subtypes(&w);
                         if !subs.is_empty() { subs } else { ws.find_definitions(&w, &path) }
+                    } else if method == "textDocument/typeDefinition" && h.enable_compiler_diag {
+                        if let Some(sema) = crate::clang_sema::query_sema_ast(ws, &path, text) {
+                            if let Some(type_name) = sema
+                                .find_at(line, ch, &w)
+                                .and_then(|s| crate::clang_sema::SemaInfo::extract_type_ident(&s.qual_type))
+                            {
+                                let defs = ws.find_definitions(&type_name, &path);
+                                if !defs.is_empty() { defs } else { ws.find_definitions(&w, &path) }
+                            } else {
+                                ws.find_definitions(&w, &path)
+                            }
+                        } else {
+                            ws.find_definitions(&w, &path)
+                        }
                     } else {
                         ws.find_definitions(&w, &path)
                     };
@@ -1565,6 +1800,34 @@ pub fn handle_message(
                             "kind": "source.organizeImports",
                             "edit": {"changes": Json::Object(ch)}
                         }));
+                    }
+                    let h = hub.read().unwrap();
+                    if h.enable_compiler_diag {
+                        let wk = h.workspace_key_for(&path, &session.roots);
+                        if let Some(ws) = h.workspaces.get(&wk) {
+                            if let Some(report) = crate::clang_sema::run_clang_tidy(ws, &path, None) {
+                                for fix in report.fixes.into_iter().take(12) {
+                                    let (sl, sc) = crate::clang_sema::byte_offset_to_line_col(t, fix.offset);
+                                    let (el, ec) = crate::clang_sema::byte_offset_to_line_col(t, fix.offset + fix.length);
+                                    let mut ch = json::Map::new();
+                                    ch.insert(
+                                        uri.to_string(),
+                                        json!([{
+                                            "range": {
+                                                "start": {"line": sl, "character": sc},
+                                                "end": {"line": el, "character": ec}
+                                            },
+                                            "newText": fix.replacement
+                                        }]),
+                                    );
+                                    actions.push(json!({
+                                        "title": format!("clang-tidy [{}]: {}", fix.check_name, fix.message),
+                                        "kind": "quickfix",
+                                        "edit": {"changes": Json::Object(ch)}
+                                    }));
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1929,5 +2192,44 @@ mod tests {
         assert_eq!(diags.len(), 2);
         assert_eq!(diags[0]["severity"].as_u64(), Some(1));
         assert_eq!(diags[0]["range"]["start"]["line"].as_u64(), Some(3));
+    }
+
+    #[test]
+    fn lsp_document_link_selection_range_and_switch_header() {
+        let hub = new_test_hub();
+        let mut c1 = ClientSession::default();
+        let init = handle_message(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}), &mut c1, &hub);
+        assert_eq!(init[0]["result"]["capabilities"]["selectionRangeProvider"].as_bool(), Some(true));
+        assert!(!init[0]["result"]["capabilities"]["documentLinkProvider"].is_null());
+
+        let m_uri = "file:///proj/math.cppm";
+        let u_uri = "file:///proj/use.cpp";
+        handle_message(
+            &json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": m_uri, "text": "export module math;\nexport int add(int a, int b) { return a + b; }\n"}}}),
+            &mut c1,
+            &hub,
+        );
+        handle_message(
+            &json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": u_uri, "text": "import math;\nint main() { return add(1, 2); }\n"}}}),
+            &mut c1,
+            &hub,
+        );
+        // DocumentLink resolves `import math;` -> math.cppm
+        let links = handle_message(
+            &json!({"jsonrpc": "2.0", "id": 2, "method": "textDocument/documentLink", "params": {"textDocument": {"uri": u_uri}}}),
+            &mut c1,
+            &hub,
+        );
+        let arr = links[0]["result"].as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert!(arr[0]["target"].as_str().unwrap().ends_with("math.cppm"));
+
+        // SelectionRange returns nested ranges
+        let sel = handle_message(
+            &json!({"jsonrpc": "2.0", "id": 3, "method": "textDocument/selectionRange", "params": {"textDocument": {"uri": u_uri}, "positions": [{"line": 1, "character": 21}]}}),
+            &mut c1,
+            &hub,
+        );
+        assert!(!sel[0]["result"][0]["parent"].is_null());
     }
 }

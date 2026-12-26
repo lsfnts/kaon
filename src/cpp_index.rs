@@ -3,18 +3,22 @@
 //!
 //! Powers BOTH Kaon's LSP 3.18 server (`src/lsp.rs`) and LSIF 0.6.0 index emitter (`src/lsif.rs`).
 
+use crate::cas::{CompressionProfile, decode_kcas, encode_kcas_profile, khash64};
 use crate::fmt::is_cpp_file;
-use crate::json::{self, Value as Json};
-use crate::util::{dirname, is_file, join, normalize, slashes};
-use std::collections::{HashMap, HashSet};
+use crate::json;
+use crate::json::Value as Json;
+use crate::util::{dirname, is_file, join, mkdir, normalize, slashes};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
 /// LSP SymbolKind numeric codes.
+pub const SYM_MODULE: i64 = 2;
 pub const SYM_NAMESPACE: i64 = 3;
 pub const SYM_CLASS: i64 = 5;
 pub const SYM_METHOD: i64 = 6;
 pub const SYM_ENUM: i64 = 10;
+pub const SYM_INTERFACE: i64 = 11;
 pub const SYM_FUNCTION: i64 = 12;
 pub const SYM_CONSTANT: i64 = 14;
 pub const SYM_STRUCT: i64 = 23;
@@ -77,6 +81,14 @@ pub struct IncludeRef {
 }
 
 #[derive(Clone, Debug)]
+pub struct ModuleImportRef {
+    pub line: usize,
+    pub module_name: String,
+    pub is_export: bool,
+    pub resolved: Option<String>,
+}
+
+#[derive(Clone, Debug)]
 pub struct CompileCmd {
     pub directory: String,
     pub file: String,
@@ -89,8 +101,11 @@ pub struct CompileCmd {
 
 #[derive(Clone, Debug, Default)]
 pub struct FileIndex {
+    pub content_hash: u64,
+    pub module_name: Option<String>,
     pub symbols: Vec<CppSymbol>,
     pub includes: Vec<IncludeRef>,
+    pub module_imports: Vec<ModuleImportRef>,
 }
 
 #[derive(Clone, Debug)]
@@ -108,12 +123,34 @@ pub struct InlayHintItem {
     pub kind: i64, // 1 = Type, 2 = Parameter
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct IndexStats {
+    pub total_files: usize,
+    pub reused_files: usize,
+    pub reindexed_files: usize,
+    pub total_symbols: usize,
+    pub total_includes: usize,
+    pub total_modules: usize,
+    pub persisted_bytes: usize,
+    pub index_path: String,
+}
+
 #[derive(Default)]
 pub struct CppWorkspaceIndex {
     pub root: String,
     pub files: HashMap<String, FileIndex>,
     /// Fast lookup: unqualified symbol name -> list of `(file_path, symbol_index)`
     pub by_name: HashMap<String, Vec<(String, usize)>>,
+    /// C++20/23 named module -> defining `.cppm`/`.ixx` file path.
+    pub module_map: HashMap<String, String>,
+    /// Header path -> list of TU files that `#include` it (for non-self-contained header compilation contexts).
+    pub header_includers: HashMap<String, Vec<String>>,
+    /// User/LSP-selected compilation context override per header (`header_key -> tu_path`).
+    pub active_header_context: HashMap<String, String>,
+    /// Discovered build configurations (`config_tag -> compile_commands.json path`).
+    pub build_configs: BTreeMap<String, String>,
+    /// Currently active build configuration tag (if multiple `compile_commands.json` exist).
+    pub active_config: Option<String>,
     /// Per-file compile commands keyed by normalized path (lowercase on Windows).
     pub compile_db: HashMap<String, CompileCmd>,
     /// Union of all `-I` / `-isystem` directories across the workspace.
@@ -134,46 +171,81 @@ impl CppWorkspaceIndex {
         }
     }
 
-    /// Loads `compile_commands.json` from common build locations and indexes all workspace C/C++ files in parallel.
+    pub fn index_file_path(&self) -> String {
+        join(&join(&self.root, ".kaon"), "index.kidx")
+    }
+
+    /// Loads `compile_commands.json` and warms/updates the workspace index (reusing persisted `.kaon/index.kidx`).
     pub fn index_workspace(&mut self) {
+        let _ = self.index_workspace_resumable(false);
+    }
+
+    /// Resumable parallel workspace indexer: loads `.kaon/index.kidx` first, hashes files via `khash64`,
+    /// reuses unchanged entries, re-indexes only modified/new files in parallel, and optionally persists.
+    pub fn index_workspace_resumable(&mut self, persist: bool) -> IndexStats {
+        let mut stats = IndexStats {
+            index_path: self.index_file_path(),
+            ..Default::default()
+        };
         if self.root.is_empty() || !Path::new(&self.root).is_dir() {
-            return;
+            return stats;
         }
         self.load_compile_commands();
+        let _ = self.load_persisted_index();
 
         let mut source_files = Vec::new();
         collect_cpp_files(&self.root, &mut source_files);
         source_files.sort();
         source_files.dedup();
 
+        let existing_hashes: HashMap<String, u64> = self
+            .files
+            .iter()
+            .map(|(k, v)| (k.clone(), v.content_hash))
+            .collect();
+
+        let mut to_index: Vec<(String, String, u64)> = Vec::new();
+        let mut live_set: HashSet<String> = HashSet::with_capacity(source_files.len());
+        for f in &source_files {
+            live_set.insert(f.clone());
+            let Ok(text) = fs::read_to_string(f) else { continue };
+            let h = khash64(text.as_bytes());
+            if existing_hashes.get(f).copied() == Some(h) && h != 0 {
+                stats.reused_files += 1;
+            } else {
+                to_index.push((f.clone(), text, h));
+            }
+        }
+        self.files.retain(|k, _| live_set.contains(k));
+        stats.reindexed_files = to_index.len();
+
         let inc_dirs = &self.all_include_dirs;
         let root = &self.root;
         let threads = std::thread::available_parallelism()
             .map_or(4, |p| p.get())
-            .min(source_files.len().max(1))
+            .min(to_index.len().max(1))
             .min(16);
 
-        let chunk_size = (source_files.len() + threads - 1) / threads.max(1);
-        let mut results: Vec<(String, FileIndex)> = Vec::with_capacity(source_files.len());
-
-        if source_files.len() <= 8 || threads <= 1 {
-            for f in &source_files {
-                if let Ok(text) = fs::read_to_string(f) {
-                    results.push((f.clone(), index_cpp_text(f, &text, inc_dirs, root)));
-                }
+        let mut results: Vec<(String, FileIndex)> = Vec::with_capacity(to_index.len());
+        if to_index.len() <= 8 || threads <= 1 {
+            for (f, text, h) in &to_index {
+                let mut fi = index_cpp_text(f, text, inc_dirs, root);
+                fi.content_hash = *h;
+                results.push((f.clone(), fi));
             }
         } else {
-            let chunks: Vec<&[String]> = source_files.chunks(chunk_size.max(1)).collect();
+            let chunk_size = (to_index.len() + threads - 1) / threads.max(1);
+            let chunks: Vec<&[(String, String, u64)]> = to_index.chunks(chunk_size.max(1)).collect();
             let partial: Vec<Vec<(String, FileIndex)>> = std::thread::scope(|s| {
                 let handles: Vec<_> = chunks
                     .into_iter()
                     .map(|ch| {
                         s.spawn(move || {
                             let mut local = Vec::with_capacity(ch.len());
-                            for f in ch {
-                                if let Ok(text) = fs::read_to_string(f) {
-                                    local.push((f.clone(), index_cpp_text(f, &text, inc_dirs, root)));
-                                }
+                            for (f, text, h) in ch {
+                                let mut fi = index_cpp_text(f, text, inc_dirs, root);
+                                fi.content_hash = *h;
+                                local.push((f.clone(), fi));
                             }
                             local
                         })
@@ -186,46 +258,290 @@ impl CppWorkspaceIndex {
             }
         }
 
-        self.files.clear();
-        self.by_name.clear();
         for (f, idx) in results {
-            self.insert_file_index(f, idx);
+            self.files.insert(f, idx);
         }
+        self.rebuild_derived_maps();
         self.indexed = true;
+
+        stats.total_files = self.files.len();
+        stats.total_symbols = self.files.values().map(|f| f.symbols.len()).sum();
+        stats.total_includes = self.files.values().map(|f| f.includes.len()).sum();
+        stats.total_modules = self.module_map.len();
+        if persist {
+            if let Ok((_, sz)) = self.save_persisted_index() {
+                stats.persisted_bytes = sz;
+            }
+        } else if let Ok(meta) = fs::metadata(&stats.index_path) {
+            stats.persisted_bytes = meta.len() as usize;
+        }
+        stats
+    }
+
+    /// Rebuilds `by_name`, `module_map`, `header_includers`, and resolves `module_imports` across all indexed files.
+    pub fn rebuild_derived_maps(&mut self) {
+        self.by_name.clear();
+        self.module_map.clear();
+        self.header_includers.clear();
+
+        for (file, fi) in &self.files {
+            for (i, sym) in fi.symbols.iter().enumerate() {
+                self.by_name.entry(sym.name.clone()).or_default().push((file.clone(), i));
+            }
+            if let Some(m) = &fi.module_name {
+                self.module_map.insert(m.clone(), file.clone());
+            }
+            for inc in &fi.includes {
+                if let Some(res) = &inc.resolved {
+                    let list = self.header_includers.entry(path_key(res)).or_default();
+                    if !list.contains(file) {
+                        list.push(file.clone());
+                    }
+                }
+            }
+        }
+        for list in self.header_includers.values_mut() {
+            list.sort();
+        }
+        let mod_map = self.module_map.clone();
+        for fi in self.files.values_mut() {
+            let cur_mod = fi.module_name.as_deref().and_then(|m| m.split(':').next()).unwrap_or("");
+            for imp in &mut fi.module_imports {
+                let lookup = if let Some(part) = imp.module_name.strip_prefix(':') {
+                    format!("{cur_mod}:{part}")
+                } else {
+                    imp.module_name.clone()
+                };
+                imp.resolved = mod_map.get(&lookup).cloned();
+            }
+        }
+    }
+
+    /// Persists the workspace index to `.kaon/index.kidx` compressed with KCAS v3 (`KAON-DEEP`).
+    pub fn save_persisted_index(&self) -> Result<(String, usize), String> {
+        let path = self.index_file_path();
+        let parent = dirname(&path);
+        if !parent.is_empty() {
+            let _ = mkdir(parent);
+        }
+        let mut files_arr = Vec::with_capacity(self.files.len());
+        for (file, fi) in &self.files {
+            let syms: Vec<Json> = fi
+                .symbols
+                .iter()
+                .map(|s| {
+                    json!({
+                        "n": s.name, "q": s.qualified, "k": s.kind, "l": s.line,
+                        "c": s.col, "ec": s.end_col, "be": s.body_end_line,
+                        "sig": s.signature, "doc": s.doc, "def": s.is_definition,
+                        "bases": s.base_types, "params": s.params
+                    })
+                })
+                .collect();
+            let incs: Vec<Json> = fi
+                .includes
+                .iter()
+                .map(|inc| {
+                    json!({
+                        "l": inc.line, "h": inc.header, "sys": inc.is_system,
+                        "r": inc.resolved.clone().unwrap_or_default()
+                    })
+                })
+                .collect();
+            let imps: Vec<Json> = fi
+                .module_imports
+                .iter()
+                .map(|m| json!({"l": m.line, "m": m.module_name, "e": m.is_export}))
+                .collect();
+            files_arr.push(json!({
+                "f": file,
+                "h": format!("{:016x}", fi.content_hash),
+                "mod": fi.module_name.clone().unwrap_or_default(),
+                "syms": syms,
+                "incs": incs,
+                "imps": imps
+            }));
+        }
+        let payload = json!({"v": 1, "root": self.root, "files": files_arr}).to_string();
+        let encoded = encode_kcas_profile(payload.as_bytes(), CompressionProfile::Deep);
+        let tmp = format!("{path}.tmp.{}", std::process::id());
+        fs::write(&tmp, &encoded).map_err(|e| format!("write {tmp}: {e}"))?;
+        let _ = fs::rename(&tmp, &path);
+        let _ = fs::remove_file(&tmp);
+        Ok((path, encoded.len()))
+    }
+
+    /// Loads persisted `.kaon/index.kidx` into memory if present and valid.
+    pub fn load_persisted_index(&mut self) -> Result<bool, String> {
+        let path = self.index_file_path();
+        let Ok(bytes) = fs::read(&path) else { return Ok(false) };
+        let raw = decode_kcas(&bytes)?;
+        let text = String::from_utf8(raw).map_err(|e| format!("utf8 index: {e}"))?;
+        let val: Json = json::from_str(&text).map_err(|e| format!("parse index: {e}"))?;
+        let Some(arr) = val["files"].as_array() else { return Ok(false) };
+        self.files.clear();
+        for item in arr {
+            let Some(file) = item["f"].as_str() else { continue };
+            let hash = item["h"].as_str().and_then(|s| u64::from_str_radix(s, 16).ok()).unwrap_or(0);
+            let module_name = item["mod"].as_str().filter(|s| !s.is_empty()).map(String::from);
+            let mut symbols = Vec::new();
+            if let Some(sa) = item["syms"].as_array() {
+                for s in sa {
+                    symbols.push(CppSymbol {
+                        name: s["n"].as_str().unwrap_or_default().to_string(),
+                        qualified: s["q"].as_str().unwrap_or_default().to_string(),
+                        kind: s["k"].as_i64().unwrap_or(SYM_FUNCTION),
+                        file: file.to_string(),
+                        line: s["l"].as_u64().unwrap_or(0) as usize,
+                        col: s["c"].as_u64().unwrap_or(0) as usize,
+                        end_col: s["ec"].as_u64().unwrap_or(0) as usize,
+                        body_end_line: s["be"].as_u64().unwrap_or(0) as usize,
+                        signature: s["sig"].as_str().unwrap_or_default().to_string(),
+                        doc: s["doc"].as_str().unwrap_or_default().to_string(),
+                        is_definition: s["def"].as_bool().unwrap_or(true),
+                        base_types: s["bases"]
+                            .as_array()
+                            .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                            .unwrap_or_default(),
+                        params: s["params"]
+                            .as_array()
+                            .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                            .unwrap_or_default(),
+                    });
+                }
+            }
+            let mut includes = Vec::new();
+            if let Some(ia) = item["incs"].as_array() {
+                for inc in ia {
+                    let r = inc["r"].as_str().unwrap_or_default();
+                    includes.push(IncludeRef {
+                        line: inc["l"].as_u64().unwrap_or(0) as usize,
+                        header: inc["h"].as_str().unwrap_or_default().to_string(),
+                        is_system: inc["sys"].as_bool().unwrap_or(false),
+                        resolved: if r.is_empty() { None } else { Some(r.to_string()) },
+                    });
+                }
+            }
+            let mut module_imports = Vec::new();
+            if let Some(ma) = item["imps"].as_array() {
+                for m in ma {
+                    module_imports.push(ModuleImportRef {
+                        line: m["l"].as_u64().unwrap_or(0) as usize,
+                        module_name: m["m"].as_str().unwrap_or_default().to_string(),
+                        is_export: m["e"].as_bool().unwrap_or(false),
+                        resolved: None,
+                    });
+                }
+            }
+            self.files.insert(
+                file.to_string(),
+                FileIndex {
+                    content_hash: hash,
+                    module_name,
+                    symbols,
+                    includes,
+                    module_imports,
+                },
+            );
+        }
+        self.rebuild_derived_maps();
+        Ok(true)
     }
 
     /// Re-indexes a single file from its live editor buffer (milliseconds).
     pub fn update_file(&mut self, file: &str, text: &str) {
         let norm = normalize(&slashes(file));
-        let idx = index_cpp_text(&norm, text, &self.all_include_dirs, &self.root);
-        if let Some(old) = self.files.remove(&norm) {
-            for sym in &old.symbols {
-                if let Some(list) = self.by_name.get_mut(&sym.name) {
-                    list.retain(|(f, _)| f != &norm);
-                }
-            }
-        }
-        self.insert_file_index(norm, idx);
+        let mut idx = index_cpp_text(&norm, text, &self.all_include_dirs, &self.root);
+        idx.content_hash = khash64(text.as_bytes());
+        self.files.insert(norm, idx);
+        self.rebuild_derived_maps();
     }
 
-    fn insert_file_index(&mut self, file: String, idx: FileIndex) {
-        for (i, sym) in idx.symbols.iter().enumerate() {
-            self.by_name.entry(sym.name.clone()).or_default().push((file.clone(), i));
-        }
-        self.files.insert(file, idx);
+    /// Returns all translation units that `#include` the given header (available compilation contexts).
+    pub fn header_contexts_for(&self, header: &str) -> Vec<String> {
+        self.header_includers.get(&path_key(header)).cloned().unwrap_or_default()
     }
 
-    /// Finds the `compile_commands.json` entry for a source file (or nearest TU in the same dir for headers).
+    /// Switches the active compilation context TU for a non-self-contained header.
+    pub fn switch_header_context(&mut self, header: &str, tu: &str) {
+        self.active_header_context.insert(path_key(header), normalize(&slashes(tu)));
+    }
+
+    /// Switches the active build configuration (e.g. `debug` / `release`) and reloads its `compile_commands.json`.
+    pub fn switch_build_config(&mut self, config: &str) -> Result<(), String> {
+        let Some(cc_path) = self.build_configs.get(config).cloned() else {
+            return Err(format!(
+                "unknown build config `{config}`; available: {}",
+                self.build_configs.keys().cloned().collect::<Vec<_>>().join(", ")
+            ));
+        };
+        self.active_config = Some(config.to_string());
+        self.compile_db.clear();
+        let mut inc_set = HashSet::new();
+        self.load_single_compile_commands(&cc_path, &mut inc_set);
+        self.all_include_dirs = inc_set.into_iter().collect();
+        self.all_include_dirs.sort();
+        Ok(())
+    }
+
+    /// Finds the `compile_commands.json` entry for a source file, or resolves a header's compilation context TU.
     pub fn compile_cmd_for(&self, file: &str) -> Option<&CompileCmd> {
         let k = path_key(file);
         if let Some(c) = self.compile_db.get(&k) {
             return Some(c);
         }
+        // 1. User-selected compilation context for this header
+        if let Some(tu) = self.active_header_context.get(&k) {
+            if let Some(c) = self.compile_db.get(&path_key(tu)) {
+                return Some(c);
+            }
+        }
+        // 2. Auto-detected TU that `#include`s this non-self-contained header
+        if let Some(includers) = self.header_includers.get(&k) {
+            for tu in includers {
+                if let Some(c) = self.compile_db.get(&path_key(tu)) {
+                    return Some(c);
+                }
+            }
+        }
+        // 3. Nearest TU in same directory or fallback
         let dir = path_key(dirname(file));
         self.compile_db
             .values()
             .find(|c| path_key(dirname(&c.file)) == dir)
             .or_else(|| self.compile_db.values().next())
+    }
+
+    /// Finds the matching header/source or module interface/implementation counterpart for a file.
+    pub fn find_switch_source_header(&self, file: &str) -> Option<String> {
+        let norm = normalize(&slashes(file));
+        let p = Path::new(&norm);
+        let ext = p.extension().and_then(|e| e.to_str())?.to_ascii_lowercase();
+        let stem = p.file_stem().and_then(|s| s.to_str())?;
+        let dir = dirname(&norm);
+        let targets: &[&str] = match ext.as_str() {
+            "h" | "hh" | "hpp" | "hxx" | "ipp" | "inl" => &["cpp", "cc", "cxx", "c", "mm", "m", "cppm", "ixx"],
+            "c" | "cc" | "cpp" | "cxx" | "mm" | "m" => &["hpp", "h", "hh", "hxx", "cppm", "ixx"],
+            "cppm" | "ixx" => &["cpp", "cc", "cxx", "hpp", "h"],
+            _ => return None,
+        };
+        for t in targets {
+            let cand = normalize(&slashes(&join(dir, &format!("{stem}.{t}"))));
+            if is_file(&cand) {
+                return Some(cand);
+            }
+        }
+        for f in self.files.keys() {
+            let fp = Path::new(f);
+            if fp.file_stem().and_then(|s| s.to_str()) == Some(stem) {
+                if let Some(fe) = fp.extension().and_then(|e| e.to_str()) {
+                    if targets.iter().any(|t| fe.eq_ignore_ascii_case(t)) {
+                        return Some(f.clone());
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// Resolves candidate definitions for a symbol name, prioritizing definitions over declarations
@@ -635,33 +951,81 @@ impl CppWorkspaceIndex {
         data
     }
 
-    fn load_compile_commands(&mut self) {
-        let mut candidates = vec![
-            join(&self.root, "compile_commands.json"),
-            join(&self.root, "build/default/compile_commands.json"),
-            join(&self.root, "build/compile_commands.json"),
-            join(&self.root, "builddir/compile_commands.json"),
-        ];
-        let build_dir = join(&self.root, "build");
-        if let Ok(entries) = fs::read_dir(&build_dir) {
+    pub fn load_compile_commands(&mut self) {
+        self.build_configs.clear();
+        self.compile_db.clear();
+
+        let mut discovered: Vec<(String, String)> = Vec::new();
+        let root_cc = join(&self.root, "compile_commands.json");
+        if is_file(&root_cc) {
+            discovered.push(("root".into(), root_cc));
+        }
+
+        // Auto-discover `compile_commands.json` in all immediate subdirectories (respecting nested kaon.toml/clice.toml boundaries)
+        // and inside `build/<config>/compile_commands.json`.
+        if let Ok(entries) = fs::read_dir(&self.root) {
             for e in entries.flatten() {
-                if e.file_type().is_ok_and(|t| t.is_dir()) {
-                    candidates.push(join(
-                        &join(&build_dir, &e.file_name().to_string_lossy()),
-                        "compile_commands.json",
-                    ));
+                if !e.file_type().is_ok_and(|t| t.is_dir()) {
+                    continue;
+                }
+                let name = e.file_name().to_string_lossy().into_owned();
+                if matches!(name.as_str(), ".git" | ".kaon" | ".clice" | "target" | "node_modules") {
+                    continue;
+                }
+                let sub = join(&self.root, &name);
+                // Nested subproject boundary (like clice.toml / kaon.toml)
+                if is_file(&join(&sub, "clice.toml")) || is_file(&join(&sub, "kaon.toml")) {
+                    continue;
+                }
+                let cc = join(&sub, "compile_commands.json");
+                if is_file(&cc) {
+                    discovered.push((name.clone(), cc));
+                }
+                if name == "build" || name == "out" {
+                    if let Ok(sub_entries) = fs::read_dir(&sub) {
+                        for se in sub_entries.flatten() {
+                            if se.file_type().is_ok_and(|t| t.is_dir()) {
+                                let cfg = se.file_name().to_string_lossy().into_owned();
+                                let sub_cc = join(&join(&sub, &cfg), "compile_commands.json");
+                                if is_file(&sub_cc) {
+                                    discovered.push((format!("{name}/{cfg}"), sub_cc));
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
 
-        let Some(cc_path) = candidates.into_iter().find(|p| is_file(p)) else {
+        discovered.sort_by(|a, b| a.0.cmp(&b.0));
+        for (tag, path) in &discovered {
+            self.build_configs.insert(tag.clone(), path.clone());
+        }
+        if discovered.is_empty() {
             return;
-        };
-        let Ok(text) = fs::read_to_string(&cc_path) else { return };
+        }
+
+        let mut inc_set = HashSet::new();
+        if let Some(active) = self.active_config.clone() {
+            if let Some(p) = self.build_configs.get(&active).cloned() {
+                self.load_single_compile_commands(&p, &mut inc_set);
+            }
+        } else {
+            self.active_config = Some(discovered[0].0.clone());
+            // Load all discovered databases (first config wins on duplicate keys so primary build takes precedence).
+            for (_, p) in discovered.iter().rev() {
+                self.load_single_compile_commands(p, &mut inc_set);
+            }
+        }
+        self.all_include_dirs = inc_set.into_iter().collect();
+        self.all_include_dirs.sort();
+    }
+
+    fn load_single_compile_commands(&mut self, cc_path: &str, inc_set: &mut HashSet<String>) {
+        let Ok(text) = fs::read_to_string(cc_path) else { return };
         let Ok(val) = json::from_str::<Json>(&text) else { return };
         let Some(arr) = val.as_array() else { return };
 
-        let mut inc_set = HashSet::new();
         for item in arr {
             let dir = item["directory"].as_str().unwrap_or(&self.root).to_string();
             let file_raw = item["file"].as_str().unwrap_or_default();
@@ -763,12 +1127,84 @@ impl CppWorkspaceIndex {
             };
             self.compile_db.insert(path_key(&file), entry);
         }
-        self.all_include_dirs = inc_set.into_iter().collect();
-        self.all_include_dirs.sort();
     }
 }
 
-/// Computes folding ranges for `{ ... }` blocks, `#if...#endif`, multi-line comments, and `#include` blocks.
+/// Computes hierarchical selection ranges (`(start_line, start_col, end_line, end_col)`) from innermost to outermost.
+pub fn compute_selection_ranges(text: &str, line: usize, col: usize) -> Vec<(usize, usize, usize, usize)> {
+    let lines: Vec<&str> = text.lines().map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    let ln = line.min(lines.len() - 1);
+    let cur = lines[ln];
+    let c = col.min(cur.len());
+    let mut chain: Vec<(usize, usize, usize, usize)> = Vec::new();
+
+    // 1. Word at cursor
+    let b = cur.as_bytes();
+    let mut ws = c;
+    while ws > 0 && (b[ws - 1].is_ascii_alphanumeric() || b[ws - 1] == b'_') {
+        ws -= 1;
+    }
+    let mut we = c;
+    while we < b.len() && (b[we].is_ascii_alphanumeric() || b[we] == b'_') {
+        we += 1;
+    }
+    if we > ws {
+        chain.push((ln, ws, ln, we));
+    }
+
+    // 2. Enclosing parentheses `(...)` on the same line
+    if let Some(lp) = cur[..c].rfind('(') {
+        if let Some(rp_rel) = cur[c..].find(')') {
+            let rp = c + rp_rel + 1;
+            if chain.last() != Some(&(ln, lp, ln, rp)) {
+                chain.push((ln, lp, ln, rp));
+            }
+        }
+    }
+
+    // 3. Full trimmed line
+    let trimmed_start = cur.len() - cur.trim_start().len();
+    let trimmed_end = cur.trim_end().len();
+    if trimmed_end > trimmed_start && chain.last() != Some(&(ln, trimmed_start, ln, trimmed_end)) {
+        chain.push((ln, trimmed_start, ln, trimmed_end));
+    }
+
+    // 4. Enclosing `{ ... }` blocks from innermost to outermost
+    let mut opens: Vec<(usize, usize)> = Vec::new();
+    let mut enclosing: Vec<(usize, usize, usize, usize)> = Vec::new();
+    for (li, l) in lines.iter().enumerate() {
+        let code = strip_line_comment(l);
+        for (ci, ch) in code.bytes().enumerate() {
+            if ch == b'{' {
+                opens.push((li, ci));
+            } else if ch == b'}' {
+                if let Some((sl, sc)) = opens.pop() {
+                    if (sl < ln || (sl == ln && sc <= c)) && (li > ln || (li == ln && ci >= c)) {
+                        enclosing.push((sl, sc, li, ci + 1));
+                    }
+                }
+            }
+        }
+    }
+    for r in enclosing {
+        if chain.last() != Some(&r) {
+            chain.push(r);
+        }
+    }
+
+    // 5. Full document
+    let full = (0, 0, lines.len() - 1, lines.last().map_or(0, |l| l.len()));
+    if chain.last() != Some(&full) {
+        chain.push(full);
+    }
+    chain
+}
+
+/// Computes folding ranges for `{ ... }` blocks, `#if...#endif` (including C++23 `#elifdef`/`#elifndef`),
+/// multi-line comments, and `#include` / `import` blocks.
 pub fn compute_folding_ranges(text: &str) -> Vec<FoldingRange> {
     let mut ranges = Vec::new();
     let mut brace_stack: Vec<usize> = Vec::new();
@@ -779,7 +1215,7 @@ pub fn compute_folding_ranges(text: &str) -> Vec<FoldingRange> {
 
     for (ln, raw) in text.lines().enumerate() {
         let t = raw.trim();
-        if t.starts_with("#include") {
+        if t.starts_with("#include") || t.starts_with("import ") || t.starts_with("export import ") {
             if inc_start.is_none() {
                 inc_start = Some(ln);
             }
@@ -881,17 +1317,19 @@ fn split_call_arg_positions(code: &str, start_after_lparen: usize) -> Vec<usize>
 fn is_cpp_keyword(w: &str) -> bool {
     matches!(
         w,
-        "alignas" | "alignof" | "auto" | "bool" | "break" | "case" | "catch" | "char" | "class"
-            | "co_await" | "co_return" | "co_yield" | "concept" | "const" | "consteval"
+        "alignas" | "alignof" | "and" | "auto" | "bitand" | "bitor" | "bool" | "break" | "case"
+            | "catch" | "char" | "char8_t" | "char16_t" | "char32_t" | "class" | "co_await"
+            | "co_return" | "co_yield" | "compl" | "concept" | "const" | "const_cast" | "consteval"
             | "constexpr" | "constinit" | "continue" | "decltype" | "default" | "delete" | "do"
-            | "double" | "else" | "enum" | "explicit" | "export" | "extern" | "false" | "final"
-            | "float" | "for" | "friend" | "if" | "import" | "inline" | "int" | "long" | "module"
-            | "mutable" | "namespace" | "new" | "noexcept" | "nullptr" | "operator" | "override"
-            | "private" | "protected" | "public" | "requires" | "return" | "short" | "signed"
-            | "sizeof" | "static" | "static_assert" | "static_cast" | "struct" | "switch"
-            | "template" | "this" | "thread_local" | "throw" | "true" | "try" | "typedef"
-            | "typename" | "union" | "unsigned" | "using" | "virtual" | "void" | "volatile"
-            | "while"
+            | "double" | "dynamic_cast" | "else" | "enum" | "explicit" | "export" | "extern"
+            | "false" | "final" | "float" | "for" | "friend" | "if" | "import" | "inline" | "int"
+            | "long" | "module" | "mutable" | "namespace" | "new" | "noexcept" | "not" | "not_eq"
+            | "nullptr" | "operator" | "or" | "override" | "private" | "protected" | "public"
+            | "reinterpret_cast" | "requires" | "return" | "short" | "signed" | "sizeof" | "static"
+            | "static_assert" | "static_cast" | "struct" | "switch" | "template" | "this"
+            | "thread_local" | "throw" | "true" | "try" | "typedef" | "typeid" | "typename"
+            | "union" | "unsigned" | "using" | "virtual" | "void" | "volatile" | "wchar_t"
+            | "while" | "xor"
     )
 }
 
@@ -922,7 +1360,7 @@ fn collect_cpp_files(dir: &str, out: &mut Vec<String>) {
         let name = e.file_name().to_string_lossy().into_owned();
         let path = normalize(&slashes(&join(dir, &name)));
         if e.file_type().is_ok_and(|t| t.is_dir()) {
-            if !matches!(name.as_str(), ".git" | "build" | "builddir" | "target" | "node_modules" | ".cache") {
+            if !matches!(name.as_str(), ".git" | ".kaon" | ".clice" | "build" | "builddir" | "target" | "node_modules" | ".cache") {
                 collect_cpp_files(&path, out);
             }
         } else if is_cpp_file(&path) {
@@ -931,10 +1369,13 @@ fn collect_cpp_files(dir: &str, out: &mut Vec<String>) {
     }
 }
 
-/// Indexes a single C/C++/ObjC file's symbols, doc comments, inheritance, params, body spans, and `#include`s.
+/// Indexes a single C/C++/C++23/ObjC file's symbols, modules, concepts, doc comments,
+/// inheritance, params (including C++23 `deducing this`), body spans, `#include`s, and `import`s.
 pub fn index_cpp_text(file: &str, text: &str, include_dirs: &[String], root: &str) -> FileIndex {
     let mut symbols: Vec<CppSymbol> = Vec::new();
     let mut includes = Vec::new();
+    let mut module_imports = Vec::new();
+    let mut module_name: Option<String> = None;
     let file_dir = dirname(file);
 
     let mut scope_stack: Vec<(Option<String>, usize, Option<usize>)> = Vec::new(); // (name, entry_depth, sym_idx)
@@ -1020,9 +1461,79 @@ pub fn index_cpp_text(file: &str, text: &str, include_dirs: &[String], root: &st
             continue;
         }
 
-        let code = strip_line_comment(trimmed);
+        let raw_code = strip_line_comment(trimmed);
+        let is_export_line = strip_kw(raw_code, "export").is_some();
+        let code = strip_kw(raw_code, "export").unwrap_or(raw_code);
         let prefix = current_scope_prefix(&scope_stack);
         let mut entered_scope: Option<(Option<String>, usize)> = None;
+
+        // C++20/23 named module declaration: `export module math;` / `module math:part;`
+        if let Some(rest) = strip_kw(code, "module") {
+            let mname = rest.split(';').next().unwrap_or("").trim();
+            if !mname.is_empty() && !mname.starts_with(':') && !mname.contains(' ') {
+                if module_name.is_none() {
+                    module_name = Some(mname.to_string());
+                }
+                let col = line.find(mname).unwrap_or(0);
+                symbols.push(CppSymbol {
+                    name: mname.to_string(),
+                    qualified: mname.to_string(),
+                    kind: SYM_MODULE,
+                    file: file.to_string(),
+                    line: line_idx,
+                    col,
+                    end_col: col + mname.len(),
+                    body_end_line: line_idx,
+                    signature: raw_code.to_string(),
+                    doc: take_doc(&mut doc_lines),
+                    is_definition: is_export_line,
+                    base_types: Vec::new(),
+                    params: Vec::new(),
+                });
+                continue;
+            }
+        }
+        // C++20/23 module import: `import std;` / `export import math;` / `import :part;`
+        if let Some(rest) = strip_kw(code, "import") {
+            let target = rest.split(';').next().unwrap_or("").trim();
+            if !target.is_empty() && !target.starts_with('<') && !target.starts_with('"') {
+                module_imports.push(ModuleImportRef {
+                    line: line_idx,
+                    module_name: target.to_string(),
+                    is_export: is_export_line,
+                    resolved: None,
+                });
+                doc_lines.clear();
+                continue;
+            }
+        }
+
+        // C++20/23 `concept Name = ...`
+        if let Some(rest) = strip_kw(code, "concept") {
+            if let Some((lhs, _)) = rest.split_once('=') {
+                let name = lhs.trim();
+                if is_valid_ident(name) {
+                    let col = line.find(name).unwrap_or(0);
+                    symbols.push(CppSymbol {
+                        name: name.to_string(),
+                        qualified: qualify(&prefix, name),
+                        kind: SYM_INTERFACE,
+                        file: file.to_string(),
+                        line: line_idx,
+                        col,
+                        end_col: col + name.len(),
+                        body_end_line: line_idx,
+                        signature: raw_code.to_string(),
+                        doc: take_doc(&mut doc_lines),
+                        is_definition: true,
+                        base_types: Vec::new(),
+                        params: Vec::new(),
+                    });
+                    doc_lines.clear();
+                    continue;
+                }
+            }
+        }
 
         if let Some(rest) = strip_kw(code, "namespace") {
             let name_part = rest.split(['{', ';']).next().unwrap_or("").trim();
@@ -1092,7 +1603,7 @@ pub fn index_cpp_text(file: &str, text: &str, include_dirs: &[String], root: &st
                             col,
                             end_col: col + name.len(),
                             body_end_line: line_idx,
-                            signature: code.to_string(),
+                            signature: raw_code.to_string(),
                             doc: take_doc(&mut doc_lines),
                             is_definition: true,
                             base_types: Vec::new(),
@@ -1146,12 +1657,18 @@ pub fn index_cpp_text(file: &str, text: &str, include_dirs: &[String], root: &st
                 break;
             }
         }
-        if !code.starts_with("template") && !code.starts_with("[[") {
+        if !code.starts_with("template") && !code.starts_with("[[") && !code.starts_with("requires") {
             doc_lines.clear();
         }
     }
 
-    FileIndex { symbols, includes }
+    FileIndex {
+        content_hash: khash64(text.as_bytes()),
+        module_name,
+        symbols,
+        includes,
+        module_imports,
+    }
 }
 
 fn take_doc(lines: &mut Vec<String>) -> String {
@@ -1251,7 +1768,6 @@ fn parse_type_decl(code: &str) -> Option<(i64, String, bool, Vec<String>)> {
     if !is_valid_ident(name) {
         return None;
     }
-    // Extract base classes after `:` (excluding `::`).
     let mut bases = Vec::new();
     if kind != SYM_ENUM {
         if let Some(pos) = rest.find(':') {
@@ -1296,6 +1812,11 @@ fn parse_param_names(param_str: &str) -> Vec<String> {
         }
         if at_end || (b[i] == b',' && depth == 0) {
             let seg = trimmed[start..i].split('=').next().unwrap_or("").trim();
+            // Skip C++23 explicit object parameter (`this auto&& self` / `this Self& self`) from call-site inlay hints
+            if strip_kw(seg, "this").is_some() {
+                start = i + 1;
+                continue;
+            }
             let pname = seg
                 .split_whitespace()
                 .last()

@@ -1,0 +1,1062 @@
+//! Zero-dependency `clice`-parity CLI commands & On-Demand C++20/23 PCM Module Cache.
+//!
+//! Commands:
+//! - `kaon index [stats] [--workspace DIR] [--json]`       — Resumable KCAS-v3 persisted disk index
+//! - `kaon query <symbols|references|callgraph|includers|modules> [NAME] [--workspace DIR] [--json]`
+//! - `kaon refactor rename <OLD> <NEW> [--workspace DIR] [--dry-run] [--json]`
+//! - `kaon lint [--workspace DIR] [-j N] [--checks LIST] [--fix]`
+//! - `kaon modularize <FILE> [--module NAME] [--out DIR] [--dry-run]`
+//! - `kaon inspect <hover|symbols|references|tokens|inlay|links|modules> <FILE> [LINE:COL] [--workspace DIR]`
+//! - `kaon command <FILE> [--workspace DIR] [--json]`
+//! - `kaon scan [DIR] [--json]`
+
+use crate::cas::{CompressionProfile, decode_kcas, encode_kcas_profile, khash64};
+use crate::cpp_index::{CppWorkspaceIndex, SYM_CLASS, SYM_ENUM, SYM_FUNCTION, SYM_INTERFACE, SYM_METHOD, SYM_MODULE, SYM_NAMESPACE, SYM_STRUCT};
+use crate::cpp_modules;
+use crate::json;
+use crate::json::Value as Json;
+use crate::paint;
+use crate::util::{absolute, is_file, join, mkdir, normalize, slashes, which};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use std::time::Instant;
+
+/// Finds workspace root by walking upward for `kaon.toml`, `clice.toml`, `kaon.build`,
+/// `meson.build`, `compile_commands.json`, or `.git`.
+pub fn detect_workspace(explicit: Option<&str>) -> String {
+    if let Some(w) = explicit {
+        return normalize(&slashes(&absolute(w)));
+    }
+    let cwd = std::env::current_dir()
+        .map(|p| normalize(&slashes(&p.to_string_lossy())))
+        .unwrap_or_else(|_| ".".into());
+    let mut cur = Path::new(&cwd);
+    loop {
+        let s = normalize(&slashes(&cur.to_string_lossy()));
+        for marker in ["kaon.toml", "clice.toml", "kaon.build", "meson.build", "compile_commands.json", ".git"] {
+            if Path::new(&join(&s, marker)).exists() {
+                return s;
+            }
+        }
+        if let Some(parent) = cur.parent() {
+            if parent == cur {
+                break;
+            }
+            cur = parent;
+        } else {
+            break;
+        }
+    }
+    cwd
+}
+
+fn load_workspace(workspace: &str, persist: bool) -> (CppWorkspaceIndex, crate::cpp_index::IndexStats) {
+    let mut ws = CppWorkspaceIndex::new(workspace);
+    let stats = ws.index_workspace_resumable(persist);
+    (ws, stats)
+}
+
+fn sym_kind_name(k: i64) -> &'static str {
+    match k {
+        SYM_MODULE => "module",
+        SYM_NAMESPACE => "namespace",
+        SYM_CLASS => "class",
+        SYM_METHOD => "method",
+        SYM_ENUM => "enum",
+        SYM_INTERFACE => "concept",
+        SYM_FUNCTION => "function",
+        SYM_STRUCT => "struct",
+        _ => "symbol",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// On-Demand C++20/23 `.pcm` Precompilation + KCAS v3 Disk Cache
+// ---------------------------------------------------------------------------
+
+/// Lazily builds and caches `.pcm` files for all local C++20/23 modules transitively imported by `file`.
+/// Returns extra Clang flags (e.g. `["-fprebuilt-module-path=<dir>"]`) to pass to `clang++ -fsyntax-only`.
+pub fn ensure_module_pcms(ws: &CppWorkspaceIndex, file: &str) -> Vec<String> {
+    let norm = normalize(&slashes(file));
+    let Some(fi) = ws.files.get(&norm) else {
+        return Vec::new();
+    };
+    if fi.module_imports.is_empty() {
+        return Vec::new();
+    }
+
+    // Collect transitive local module files in post-order (dependencies before importers).
+    let mut visited = HashSet::new();
+    let mut order: Vec<(String, String)> = Vec::new();
+    fn visit(
+        ws: &CppWorkspaceIndex,
+        f: &str,
+        visited: &mut HashSet<String>,
+        order: &mut Vec<(String, String)>,
+    ) {
+        let Some(cur) = ws.files.get(f) else { return };
+        for imp in &cur.module_imports {
+            if let Some(dep_file) = &imp.resolved {
+                if visited.insert(dep_file.clone()) {
+                    visit(ws, dep_file, visited, order);
+                    if let Some(mname) = ws.files.get(dep_file).and_then(|d| d.module_name.as_ref()) {
+                        order.push((mname.clone(), dep_file.clone()));
+                    }
+                }
+            }
+        }
+    }
+    visit(ws, &norm, &mut visited, &mut order);
+    if order.is_empty() {
+        return Vec::new();
+    }
+
+    let tc = crate::clang_sema::ClangToolchain::discover();
+    let Some(clang) = tc.clang_pp.clone().or_else(|| tc.clang.clone()) else {
+        return Vec::new();
+    };
+
+    let pcm_dir = join(&join(&ws.root, ".kaon"), "pcm");
+    let cas_dir = join(&join(&ws.root, ".kaon"), "pcm-cas");
+    let _ = mkdir(&pcm_dir);
+    let _ = mkdir(&cas_dir);
+
+    let mut built_any = false;
+    for (mod_name, mod_file) in &order {
+        let Ok(src_bytes) = fs::read(mod_file) else { continue };
+        let std_flag = ws
+            .compile_cmd_for(mod_file)
+            .and_then(|c| c.std_flag.as_deref())
+            .unwrap_or("-std=c++23");
+        let safe_mod = mod_name.replace(':', "-");
+        let pcm_path = join(&pcm_dir, &format!("{safe_mod}.pcm"));
+        let key_hash = khash64(&src_bytes) ^ khash64(std_flag.as_bytes());
+        let cas_blob = join(&cas_dir, &format!("{safe_mod}-{key_hash:016x}.kcas"));
+
+        // Reuse cached KCAS v3 `.pcm` across sessions if available.
+        if is_file(&cas_blob) {
+            if !is_file(&pcm_path) {
+                if let Ok(enc) = fs::read(&cas_blob) {
+                    if let Ok(raw) = decode_kcas(&enc) {
+                        let _ = fs::write(&pcm_path, raw);
+                    }
+                }
+            }
+            if is_file(&pcm_path) {
+                built_any = true;
+                continue;
+            }
+        }
+
+        let mut cmd = Command::new(&clang);
+        cmd.arg("-x")
+            .arg("c++-module")
+            .arg(std_flag)
+            .arg("--precompile")
+            .arg(format!("-fprebuilt-module-path={pcm_dir}"));
+        for inc in &ws.all_include_dirs {
+            cmd.arg(format!("-I{inc}"));
+        }
+        cmd.arg(mod_file).arg("-o").arg(&pcm_path);
+        if cmd.output().is_ok_and(|o| o.status.success()) && is_file(&pcm_path) {
+            if let Ok(raw_pcm) = fs::read(&pcm_path) {
+                let enc = encode_kcas_profile(&raw_pcm, CompressionProfile::Deep);
+                let _ = fs::write(&cas_blob, enc);
+            }
+            built_any = true;
+        }
+    }
+
+    if built_any {
+        vec![format!("-fprebuilt-module-path={pcm_dir}")]
+    } else {
+        Vec::new()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `kaon index [stats] [--workspace DIR] [--json]`
+// ---------------------------------------------------------------------------
+
+pub fn index_cmd(args: &[String]) -> Result<u8, String> {
+    let mut workspace_arg: Option<String> = None;
+    let mut show_stats = false;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "stats" => show_stats = true,
+            "--json" => as_json = true,
+            "--workspace" | "-C" => {
+                i += 1;
+                workspace_arg = Some(args.get(i).ok_or("--workspace needs a path")?.clone());
+            }
+            a if a.starts_with("--workspace=") => {
+                workspace_arg = Some(a.trim_start_matches("--workspace=").to_string());
+            }
+            a if !a.starts_with('-') && workspace_arg.is_none() => workspace_arg = Some(a.to_string()),
+            other => return Err(format!("unknown index option `{other}`")),
+        }
+        i += 1;
+    }
+
+    let root = detect_workspace(workspace_arg.as_deref());
+    let t0 = Instant::now();
+    let (ws, stats) = if show_stats {
+        let mut w = CppWorkspaceIndex::new(&root);
+        w.load_compile_commands();
+        let loaded = w.load_persisted_index().unwrap_or(false);
+        let mut st = crate::cpp_index::IndexStats {
+            index_path: w.index_file_path(),
+            total_files: w.files.len(),
+            total_symbols: w.files.values().map(|f| f.symbols.len()).sum(),
+            total_includes: w.files.values().map(|f| f.includes.len()).sum(),
+            total_modules: w.module_map.len(),
+            persisted_bytes: fs::metadata(w.index_file_path()).map_or(0, |m| m.len() as usize),
+            ..Default::default()
+        };
+        if !loaded {
+            st = w.index_workspace_resumable(true);
+        }
+        (w, st)
+    } else {
+        load_workspace(&root, true)
+    };
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    if as_json {
+        let j = json!({
+            "workspace": root,
+            "index_path": stats.index_path,
+            "files": stats.total_files,
+            "reused_files": stats.reused_files,
+            "reindexed_files": stats.reindexed_files,
+            "symbols": stats.total_symbols,
+            "includes": stats.total_includes,
+            "modules": stats.total_modules,
+            "build_configs": ws.build_configs.keys().cloned().collect::<Vec<_>>(),
+            "persisted_bytes": stats.persisted_bytes,
+            "elapsed_ms": (elapsed_ms * 10.0).round() / 10.0
+        });
+        println!("{j:#}");
+        return Ok(0);
+    }
+
+    println!("{} Index for `{root}` ({elapsed_ms:.1} ms):", paint("OK:", 32));
+    println!(
+        "  Files: {} (reused {}, reindexed {}) | Symbols: {} | Includes: {} | Modules: {}",
+        stats.total_files,
+        stats.reused_files,
+        stats.reindexed_files,
+        stats.total_symbols,
+        stats.total_includes,
+        stats.total_modules
+    );
+    println!(
+        "  Persisted: `{}` ({:.1} KiB, KCAS v3) | Build configs: {}",
+        stats.index_path,
+        stats.persisted_bytes as f64 / 1024.0,
+        if ws.build_configs.is_empty() {
+            "(none)".to_string()
+        } else {
+            ws.build_configs.keys().cloned().collect::<Vec<_>>().join(", ")
+        }
+    );
+    Ok(0)
+}
+
+// ---------------------------------------------------------------------------
+// `kaon query <symbols|references|callgraph|includers|modules> [NAME]`
+// ---------------------------------------------------------------------------
+
+pub fn query_cmd(args: &[String]) -> Result<u8, String> {
+    let op = args.first().map(String::as_str).ok_or(
+        "usage: kaon query <symbols|references|callgraph|includers|modules> [NAME] [--workspace DIR] [--json]",
+    )?;
+    let mut target: Option<String> = None;
+    let mut workspace_arg: Option<String> = None;
+    let mut as_json = false;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => as_json = true,
+            "--workspace" | "-C" => {
+                i += 1;
+                workspace_arg = Some(args.get(i).ok_or("--workspace needs a path")?.clone());
+            }
+            a if a.starts_with("--workspace=") => {
+                workspace_arg = Some(a.trim_start_matches("--workspace=").to_string());
+            }
+            a if !a.starts_with('-') && target.is_none() => target = Some(a.to_string()),
+            other => return Err(format!("unknown query option `{other}`")),
+        }
+        i += 1;
+    }
+
+    let root = detect_workspace(workspace_arg.as_deref());
+    let (ws, _) = load_workspace(&root, false);
+    let live = HashMap::new();
+
+    match op {
+        "symbols" => {
+            let q = target.as_deref().unwrap_or("");
+            let matches = ws.search_symbols(q, 500);
+            if as_json {
+                let arr: Vec<Json> = matches
+                    .iter()
+                    .map(|s| json!({"name": s.name, "qualified": s.qualified, "kind": sym_kind_name(s.kind), "file": s.file, "line": s.line + 1, "signature": s.signature}))
+                    .collect();
+                println!("{:#}", Json::Array(arr));
+            } else {
+                for s in &matches {
+                    println!("{}:{}: [{}] {} — {}", s.file, s.line + 1, sym_kind_name(s.kind), s.qualified, s.signature);
+                }
+                println!("{} {} symbol(s)", paint("OK:", 32), matches.len());
+            }
+            Ok(0)
+        }
+        "references" => {
+            let name = target.as_deref().ok_or("query references needs a symbol name")?;
+            let refs = ws.find_references(name, &live);
+            if as_json {
+                let arr: Vec<Json> = refs
+                    .iter()
+                    .map(|(f, l, c, ec)| json!({"file": f, "line": l + 1, "col": c + 1, "end_col": ec + 1}))
+                    .collect();
+                println!("{:#}", Json::Array(arr));
+            } else {
+                for (f, l, c, _) in &refs {
+                    println!("{f}:{}:{}", l + 1, c + 1);
+                }
+                println!("{} {} reference(s) to `{name}`", paint("OK:", 32), refs.len());
+            }
+            Ok(0)
+        }
+        "callgraph" => {
+            let name = target.as_deref().ok_or("query callgraph needs a function name")?;
+            let incoming = ws.find_incoming_calls(name, &live);
+            let outgoing: Vec<_> = ws
+                .find_definitions(name, "")
+                .into_iter()
+                .next()
+                .map(|def| ws.find_outgoing_calls(def, &live))
+                .unwrap_or_default();
+            if as_json {
+                let j = json!({
+                    "symbol": name,
+                    "callers": incoming.iter().map(|(s, l, _, _)| json!({"name": s.qualified, "file": s.file, "line": l + 1})).collect::<Vec<_>>(),
+                    "callees": outgoing.iter().map(|(s, l, _, _)| json!({"name": s.qualified, "file": s.file, "line": l + 1})).collect::<Vec<_>>(),
+                });
+                println!("{j:#}");
+            } else {
+                println!("Callers of `{name}` ({}):", incoming.len());
+                for (s, l, _, _) in &incoming {
+                    println!("  <- {} ({}:{})", s.qualified, s.file, l + 1);
+                }
+                println!("Callees of `{name}` ({}):", outgoing.len());
+                for (s, l, _, _) in &outgoing {
+                    println!("  -> {} ({}:{})", s.qualified, s.file, l + 1);
+                }
+            }
+            Ok(0)
+        }
+        "includers" => {
+            let hdr = target.as_deref().ok_or("query includers needs a header path")?;
+            let full = if Path::new(hdr).is_absolute() {
+                normalize(&slashes(hdr))
+            } else {
+                normalize(&slashes(&join(&root, hdr)))
+            };
+            let ctxs = ws.header_contexts_for(&full);
+            if as_json {
+                println!("{:#}", json!({"header": full, "includers": ctxs}));
+            } else {
+                for tu in &ctxs {
+                    println!("  {tu}");
+                }
+                println!("{} {} includer(s) for `{full}`", paint("OK:", 32), ctxs.len());
+            }
+            Ok(0)
+        }
+        "modules" => {
+            let mut mods: BTreeMap<String, Json> = BTreeMap::new();
+            for (m, f) in &ws.module_map {
+                let imports: Vec<String> = ws
+                    .files
+                    .get(f)
+                    .map(|fi| fi.module_imports.iter().map(|i| i.module_name.clone()).collect())
+                    .unwrap_or_default();
+                mods.insert(m.clone(), json!({"file": f, "imports": imports}));
+            }
+            if as_json {
+                println!("{:#}", json!({"modules": mods}));
+            } else {
+                for (m, info) in &mods {
+                    println!("  module {m} -> {}", info["file"].as_str().unwrap_or_default());
+                }
+                println!("{} {} C++20/23 module(s)", paint("OK:", 32), mods.len());
+            }
+            Ok(0)
+        }
+        other => Err(format!("unknown query operation `{other}` (expected symbols|references|callgraph|includers|modules)")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `kaon refactor rename <OLD> <NEW> [--workspace DIR] [--dry-run] [--json]`
+// ---------------------------------------------------------------------------
+
+pub fn refactor_cmd(args: &[String]) -> Result<u8, String> {
+    if args.first().map(String::as_str) != Some("rename") || args.len() < 3 {
+        return Err("usage: kaon refactor rename <OLD> <NEW> [--workspace DIR] [--dry-run] [--json]".into());
+    }
+    let old_name = &args[1];
+    let new_name = &args[2];
+    let mut workspace_arg: Option<String> = None;
+    let mut dry_run = false;
+    let mut as_json = false;
+    let mut i = 3;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dry-run" => dry_run = true,
+            "--json" => as_json = true,
+            "--workspace" | "-C" => {
+                i += 1;
+                workspace_arg = Some(args.get(i).ok_or("--workspace needs a path")?.clone());
+            }
+            a if a.starts_with("--workspace=") => {
+                workspace_arg = Some(a.trim_start_matches("--workspace=").to_string());
+            }
+            other => return Err(format!("unknown refactor option `{other}`")),
+        }
+        i += 1;
+    }
+
+    let root = detect_workspace(workspace_arg.as_deref());
+    let (ws, _) = load_workspace(&root, false);
+    let refs = ws.find_references(old_name, &HashMap::new());
+    let mut by_file: BTreeMap<String, Vec<(usize, usize, usize)>> = BTreeMap::new();
+    for (f, l, c, ec) in refs {
+        by_file.entry(f).or_default().push((l, c, ec));
+    }
+
+    let mut total_edits = 0usize;
+    let mut touched_files = Vec::new();
+    for (file, mut edits) in by_file {
+        let Ok(text) = fs::read_to_string(&file) else { continue };
+        let mut lines: Vec<String> = text.split('\n').map(String::from).collect();
+        // Apply right-to-left within each line so column offsets remain exact.
+        edits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        let mut file_edits = 0usize;
+        for (ln, col, end_col) in edits {
+            if let Some(line) = lines.get_mut(ln) {
+                let clean_len = line.trim_end_matches('\r').len();
+                if end_col <= clean_len && &line[col..end_col] == old_name {
+                    line.replace_range(col..end_col, new_name);
+                    file_edits += 1;
+                }
+            }
+        }
+        if file_edits > 0 {
+            total_edits += file_edits;
+            touched_files.push((file.clone(), file_edits));
+            if !dry_run {
+                fs::write(&file, lines.join("\n")).map_err(|e| format!("write {file}: {e}"))?;
+            }
+        }
+    }
+
+    if as_json {
+        println!(
+            "{:#}",
+            json!({
+                "old": old_name,
+                "new": new_name,
+                "dry_run": dry_run,
+                "total_edits": total_edits,
+                "files": touched_files.iter().map(|(f, n)| json!({"file": f, "edits": n})).collect::<Vec<_>>()
+            })
+        );
+    } else {
+        let mode = if dry_run { " (dry-run)" } else { "" };
+        for (f, n) in &touched_files {
+            println!("  {f}: {n} edit(s)");
+        }
+        println!(
+            "{} Renamed `{old_name}` -> `{new_name}` ({total_edits} edits across {} file(s)){mode}",
+            paint("OK:", 32),
+            touched_files.len()
+        );
+    }
+    Ok(0)
+}
+
+// ---------------------------------------------------------------------------
+// `kaon lint [--workspace DIR] [-j N] [--checks LIST] [--fix]`
+// ---------------------------------------------------------------------------
+
+pub fn lint_cmd(args: &[String]) -> Result<u8, String> {
+    let mut workspace_arg: Option<String> = None;
+    let mut jobs = std::thread::available_parallelism().map_or(4, |p| p.get());
+    let mut checks: Option<String> = None;
+    let mut fix = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--fix" => fix = true,
+            "--workspace" | "-C" => {
+                i += 1;
+                workspace_arg = Some(args.get(i).ok_or("--workspace needs a path")?.clone());
+            }
+            "-j" => {
+                i += 1;
+                jobs = args.get(i).ok_or("-j needs a number")?.parse().map_err(|_| "invalid -j")?;
+            }
+            "--checks" => {
+                i += 1;
+                checks = Some(args.get(i).ok_or("--checks needs a value")?.clone());
+            }
+            other => return Err(format!("unknown lint option `{other}`")),
+        }
+        i += 1;
+    }
+
+    let tidy = crate::clang_sema::ClangToolchain::discover()
+        .clang_tidy
+        .clone()
+        .ok_or("`clang-tidy` not found on PATH or in llvm-mingw (required for `kaon lint`)")?;
+    let root = detect_workspace(workspace_arg.as_deref());
+    let mut ws = CppWorkspaceIndex::new(&root);
+    ws.load_compile_commands();
+    let files: Vec<(String, String)> = ws
+        .compile_db
+        .values()
+        .map(|c| (c.file.clone(), c.directory.clone()))
+        .collect();
+    if files.is_empty() {
+        // Fallback when no compile_commands.json exists: lint workspace C++ files via KCAS-cached clang_sema::run_clang_tidy.
+        ws.index_workspace();
+        let mut total_diags = 0usize;
+        let mut total_fixes = 0usize;
+        for f in ws.files.keys() {
+            if let Some(report) = crate::clang_sema::run_clang_tidy(&ws, f, checks.as_deref()) {
+                for d in &report.diagnostics {
+                    println!("{f}:{}:{}: [{}] {}", d.line + 1, d.col + 1, d.check_name, d.message);
+                    total_diags += 1;
+                }
+                if fix && !report.fixes.is_empty() {
+                    if let Ok(src) = fs::read_to_string(f) {
+                        let updated = crate::clang_sema::apply_tidy_fixes(&src, &report.fixes);
+                        if updated != src {
+                            let _ = fs::write(f, updated);
+                            total_fixes += report.fixes.len();
+                        }
+                    }
+                }
+            }
+        }
+        println!(
+            "{} Linted {} file(s) via clang-tidy ({total_diags} diagnostic(s), {total_fixes} fix(es) applied)",
+            paint("OK:", 32),
+            ws.files.len()
+        );
+        return Ok(0);
+    }
+
+    let workers = jobs.max(1).min(files.len());
+    let chunk_size = (files.len() + workers - 1) / workers;
+    let mut failures = 0usize;
+    let outputs: Vec<Vec<(String, bool, String)>> = std::thread::scope(|s| {
+        let handles: Vec<_> = files
+            .chunks(chunk_size.max(1))
+            .map(|ch| {
+                let tidy = tidy.clone();
+                let checks = checks.clone();
+                s.spawn(move || {
+                    let mut local = Vec::new();
+                    for (f, dir) in ch {
+                        let mut cmd = Command::new(&tidy);
+                        cmd.arg("-p").arg(dir);
+                        if let Some(c) = &checks {
+                            cmd.arg(format!("-checks={c}"));
+                        }
+                        if fix {
+                            cmd.arg("--fix");
+                        }
+                        cmd.arg(f);
+                        match cmd.output() {
+                            Ok(o) => {
+                                let out = format!(
+                                    "{}{}",
+                                    String::from_utf8_lossy(&o.stdout),
+                                    String::from_utf8_lossy(&o.stderr)
+                                );
+                                local.push((f.clone(), o.status.success(), out));
+                            }
+                            Err(e) => local.push((f.clone(), false, format!("spawn clang-tidy: {e}"))),
+                        }
+                    }
+                    local
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+    });
+
+    for batch in outputs {
+        for (f, ok, out) in batch {
+            if !out.trim().is_empty() {
+                print!("{out}");
+            }
+            if !ok {
+                failures += 1;
+                eprintln!("{} clang-tidy reported issues in `{f}`", paint("WARN:", 33));
+            }
+        }
+    }
+    println!(
+        "{} Linted {} translation unit(s) ({failures} with diagnostics)",
+        paint("OK:", 32),
+        files.len()
+    );
+    Ok(if failures == 0 { 0 } else { 1 })
+}
+
+// ---------------------------------------------------------------------------
+// `kaon modularize <FILE> [--module NAME] [--out DIR] [--dry-run]`
+// ---------------------------------------------------------------------------
+
+pub fn modularize_cmd(args: &[String]) -> Result<u8, String> {
+    let mut input: Option<String> = None;
+    let mut mod_name: Option<String> = None;
+    let mut out_dir: Option<String> = None;
+    let mut dry_run = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dry-run" => dry_run = true,
+            "--module" => {
+                i += 1;
+                mod_name = Some(args.get(i).ok_or("--module needs a name")?.clone());
+            }
+            "--out" => {
+                i += 1;
+                out_dir = Some(args.get(i).ok_or("--out needs a directory")?.clone());
+            }
+            a if !a.starts_with('-') && input.is_none() => input = Some(a.to_string()),
+            other => return Err(format!("unknown modularize option `{other}`")),
+        }
+        i += 1;
+    }
+
+    let hdr = input.ok_or("usage: kaon modularize <HEADER> [--module NAME] [--out DIR] [--dry-run]")?;
+    let abs_hdr = normalize(&slashes(&absolute(&hdr)));
+    let text = fs::read_to_string(&abs_hdr).map_err(|e| format!("read {abs_hdr}: {e}"))?;
+    let stem = Path::new(&abs_hdr)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("wrapped");
+    let mname = mod_name.unwrap_or_else(|| stem.replace('-', "_"));
+    let fi = crate::cpp_index::index_cpp_text(&abs_hdr, &text, &[], "");
+
+    let mut exported_names: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+    for s in &fi.symbols {
+        if !s.qualified.is_empty() && !s.qualified.contains("::") && seen.insert(s.qualified.clone()) {
+            exported_names.push(s.qualified.clone());
+        }
+    }
+    let header_filename = Path::new(&abs_hdr)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&hdr);
+
+    let mut cppm = String::new();
+    cppm.push_str("// Generated by `kaon modularize` (C++20/23 module wrapper)\n");
+    cppm.push_str("module;\n");
+    cppm.push_str(&format!("#include \"{header_filename}\"\n\n"));
+    cppm.push_str(&format!("export module {mname};\n\n"));
+    if !exported_names.is_empty() {
+        cppm.push_str("export {\n");
+        for n in &exported_names {
+            cppm.push_str(&format!("    using ::{n};\n"));
+        }
+        cppm.push_str("}\n");
+    }
+
+    let dst_dir = out_dir.unwrap_or_else(|| crate::util::dirname(&abs_hdr).to_string());
+    let dst = join(&dst_dir, &format!("{mname}.cppm"));
+    if dry_run {
+        print!("{cppm}");
+    } else {
+        let _ = mkdir(&dst_dir);
+        fs::write(&dst, &cppm).map_err(|e| format!("write {dst}: {e}"))?;
+        println!(
+            "{} Generated C++20/23 module `{mname}` -> `{dst}` ({} exported symbol(s))",
+            paint("OK:", 32),
+            exported_names.len()
+        );
+    }
+    Ok(0)
+}
+
+// ---------------------------------------------------------------------------
+// `kaon inspect <op> <FILE> [LINE:COL] [--workspace DIR]`
+// ---------------------------------------------------------------------------
+
+pub fn inspect_cmd(args: &[String]) -> Result<u8, String> {
+    if args.len() < 2 {
+        return Err(
+            "usage: kaon inspect <hover|symbols|references|tokens|inlay|links|modules> <FILE> [LINE:COL] [--workspace DIR]"
+                .into(),
+        );
+    }
+    let op = args[0].as_str();
+    let file = normalize(&slashes(&absolute(&args[1])));
+    let mut line_col: Option<(usize, usize)> = None;
+    let mut workspace_arg: Option<String> = None;
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--workspace" | "-C" => {
+                i += 1;
+                workspace_arg = Some(args.get(i).ok_or("--workspace needs a path")?.clone());
+            }
+            a if a.contains(':') && line_col.is_none() => {
+                let (l, c) = a.split_once(':').unwrap();
+                let ln: usize = l.parse().map_err(|_| "invalid line number")?;
+                let col: usize = c.parse().map_err(|_| "invalid column number")?;
+                line_col = Some((ln.saturating_sub(1), col.saturating_sub(1)));
+            }
+            other => return Err(format!("unknown inspect option `{other}`")),
+        }
+        i += 1;
+    }
+
+    let root = detect_workspace(workspace_arg.as_deref());
+    let (mut ws, _) = load_workspace(&root, false);
+    let text = fs::read_to_string(&file).map_err(|e| format!("read {file}: {e}"))?;
+    ws.update_file(&file, &text);
+
+    let result = match op {
+        "symbols" => {
+            let syms: Vec<Json> = ws
+                .files
+                .get(&file)
+                .map(|fi| {
+                    fi.symbols
+                        .iter()
+                        .map(|s| json!({"name": s.name, "qualified": s.qualified, "kind": sym_kind_name(s.kind), "line": s.line + 1, "col": s.col + 1, "signature": s.signature, "params": s.params}))
+                        .collect()
+                })
+                .unwrap_or_default();
+            Json::Array(syms)
+        }
+        "hover" => {
+            let (ln, col) = line_col.ok_or("inspect hover requires LINE:COL")?;
+            let line = text.lines().nth(ln).unwrap_or("");
+            let word = extract_word(line, col);
+            let defs = ws.find_definitions(&word, &file);
+            if let Some(s) = defs.first() {
+                json!({"word": word, "qualified": s.qualified, "signature": s.signature, "doc": s.doc, "file": s.file, "line": s.line + 1})
+            } else {
+                Json::Null
+            }
+        }
+        "references" => {
+            let (ln, col) = line_col.ok_or("inspect references requires LINE:COL")?;
+            let line = text.lines().nth(ln).unwrap_or("");
+            let word = extract_word(line, col);
+            let refs = ws.find_references(&word, &HashMap::new());
+            Json::Array(
+                refs.into_iter()
+                    .map(|(f, l, c, ec)| json!({"file": f, "line": l + 1, "col": c + 1, "end_col": ec + 1}))
+                    .collect(),
+            )
+        }
+        "tokens" => {
+            let total_lines = text.lines().count();
+            let toks = ws.compute_semantic_tokens(&text, 0, total_lines);
+            json!({"count": toks.len() / 5, "data": toks})
+        }
+        "inlay" => {
+            let total_lines = text.lines().count();
+            let hints = ws.compute_inlay_hints(&file, &text, 0, total_lines);
+            Json::Array(
+                hints
+                    .into_iter()
+                    .map(|h| json!({"line": h.line + 1, "col": h.col + 1, "label": h.label, "kind": h.kind}))
+                    .collect(),
+            )
+        }
+        "links" => {
+            let mut links = Vec::new();
+            if let Some(fi) = ws.files.get(&file) {
+                for inc in &fi.includes {
+                    links.push(json!({"type": "include", "line": inc.line + 1, "target": inc.header, "resolved": inc.resolved}));
+                }
+                for imp in &fi.module_imports {
+                    links.push(json!({"type": "import", "line": imp.line + 1, "target": imp.module_name, "resolved": imp.resolved}));
+                }
+            }
+            Json::Array(links)
+        }
+        "modules" => {
+            let info = cpp_modules::scan_cpp_module(&text);
+            json!({"file": file, "provides": info.provides, "requires": info.requires, "is_module_unit": info.is_module_unit})
+        }
+        "sema" => match crate::clang_sema::query_sema_ast(&ws, &file, &text) {
+            Some(info) => json!({
+                "from_cache": info.from_cache,
+                "symbols": info.symbols.iter().map(|s| json!({
+                    "name": s.name, "kind": s.kind, "line": s.line + 1, "col": s.col + 1,
+                    "qual_type": s.qual_type, "desugared": s.desugared_type, "is_auto": s.is_auto
+                })).collect::<Vec<_>>()
+            }),
+            None => json!({"error": "clang++ unavailable or AST dump failed"}),
+        },
+        "macros" => match crate::clang_sema::query_macros_and_branches(&ws, &file, &text) {
+            Some(m) => json!({
+                "from_cache": m.from_cache,
+                "define_count": m.defines.len(),
+                "inactive_branches": m.inactive_ranges.iter().map(|r| json!({
+                    "start_line": r.start_line + 1, "end_line": r.end_line + 1, "reason": r.reason
+                })).collect::<Vec<_>>()
+            }),
+            None => json!({"error": "clang++ unavailable"}),
+        },
+        "tidy" => match crate::clang_sema::run_clang_tidy(&ws, &file, None) {
+            Some(r) => json!({
+                "from_cache": r.from_cache,
+                "diagnostics": r.diagnostics.iter().map(|d| json!({
+                    "line": d.line + 1, "col": d.col + 1, "check": d.check_name, "message": d.message
+                })).collect::<Vec<_>>(),
+                "fixes": r.fixes.iter().map(|f| json!({
+                    "offset": f.offset, "length": f.length, "replacement": f.replacement, "check": f.check_name
+                })).collect::<Vec<_>>()
+            }),
+            None => json!({"error": "clang-tidy unavailable"}),
+        },
+        "p1689" => match crate::clang_sema::run_clang_scan_deps(&ws, &file) {
+            Some(r) => json!({"file": r.file, "from_cache": r.from_cache, "provides": r.provides, "requires": r.requires}),
+            None => json!({"error": "clang-scan-deps unavailable"}),
+        },
+        "toolchain" => json!(crate::clang_sema::toolchain_summary()),
+        other => return Err(format!("unknown inspect operation `{other}`")),
+    };
+    println!("{result:#}");
+    Ok(0)
+}
+
+fn extract_word(line: &str, col: usize) -> String {
+    let b = line.as_bytes();
+    if b.is_empty() {
+        return String::new();
+    }
+    let c = col.min(b.len().saturating_sub(1));
+    let mut s = c;
+    while s > 0 && (b[s - 1].is_ascii_alphanumeric() || b[s - 1] == b'_') {
+        s -= 1;
+    }
+    let mut e = c;
+    while e < b.len() && (b[e].is_ascii_alphanumeric() || b[e] == b'_') {
+        e += 1;
+    }
+    line[s..e].to_string()
+}
+
+// ---------------------------------------------------------------------------
+// `kaon command <FILE> [--workspace DIR] [--json]`
+// ---------------------------------------------------------------------------
+
+pub fn command_cmd(args: &[String]) -> Result<u8, String> {
+    let mut file_arg: Option<String> = None;
+    let mut workspace_arg: Option<String> = None;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => as_json = true,
+            "--workspace" | "-C" => {
+                i += 1;
+                workspace_arg = Some(args.get(i).ok_or("--workspace needs a path")?.clone());
+            }
+            a if !a.starts_with('-') && file_arg.is_none() => file_arg = Some(a.to_string()),
+            other => return Err(format!("unknown command option `{other}`")),
+        }
+        i += 1;
+    }
+    let file = normalize(&slashes(&absolute(&file_arg.ok_or("usage: kaon command <FILE> [--workspace DIR] [--json]")?)));
+    let root = detect_workspace(workspace_arg.as_deref());
+    let (ws, _) = load_workspace(&root, false);
+    let contexts = ws.header_contexts_for(&file);
+    let cmd = ws.compile_cmd_for(&file);
+
+    if as_json {
+        let j = match cmd {
+            Some(c) => json!({
+                "file": file,
+                "active_config": ws.active_config,
+                "context_tu": c.file,
+                "header_contexts": contexts,
+                "directory": c.directory,
+                "compiler": c.compiler,
+                "std": c.std_flag.clone().unwrap_or_else(|| "-std=c++23".into()),
+                "args": c.args
+            }),
+            None => json!({
+                "file": file,
+                "active_config": ws.active_config,
+                "header_contexts": contexts,
+                "compiler": which("clang++").or_else(|| which("g++")).unwrap_or_else(|| "clang++".into()),
+                "std": "-std=c++23",
+                "args": ["-std=c++23"]
+            }),
+        };
+        println!("{j:#}");
+    } else if let Some(c) = cmd {
+        println!("File:       {file}");
+        println!("Context TU: {}", c.file);
+        if !contexts.is_empty() {
+            println!("Includers:  {}", contexts.join(", "));
+        }
+        println!("Directory:  {}", c.directory);
+        println!("Command:    {} {}", c.compiler, c.args.join(" "));
+    } else {
+        println!("File:    {file}");
+        println!("Command: clang++ -std=c++23 -fsyntax-only {file} (no compile_commands.json entry)");
+    }
+    Ok(0)
+}
+
+// ---------------------------------------------------------------------------
+// `kaon scan [DIR] [--json]`
+// ---------------------------------------------------------------------------
+
+pub fn scan_cmd(args: &[String]) -> Result<u8, String> {
+    let mut dir_arg: Option<String> = None;
+    let mut as_json = false;
+    for a in args {
+        if a == "--json" {
+            as_json = true;
+        } else if !a.starts_with('-') && dir_arg.is_none() {
+            dir_arg = Some(a.clone());
+        } else {
+            return Err(format!("unknown scan option `{a}`"));
+        }
+    }
+    let root = detect_workspace(dir_arg.as_deref());
+    let t0 = Instant::now();
+    let (ws, _) = load_workspace(&root, false);
+    let mut mod_sources: Vec<(String, String)> = Vec::new();
+    let mut total_includes = 0usize;
+    for (file, fi) in &ws.files {
+        total_includes += fi.includes.len();
+        if fi.module_name.is_some() || !fi.module_imports.is_empty() {
+            mod_sources.push((file.clone(), file.clone()));
+        }
+    }
+    let graph_res = cpp_modules::analyze_target_modules(&mod_sources);
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    if as_json {
+        let (order, cycle_err) = match graph_res {
+            Ok(g) => (g.topo_interfaces, None),
+            Err(e) => (Vec::new(), Some(e)),
+        };
+        println!(
+            "{:#}",
+            json!({
+                "workspace": root,
+                "files_scanned": ws.files.len(),
+                "includes": total_includes,
+                "module_units": mod_sources.len(),
+                "topo_order": order,
+                "cycle_error": cycle_err,
+                "elapsed_ms": (elapsed_ms * 10.0).round() / 10.0
+            })
+        );
+    } else {
+        println!(
+            "{} Scanned {} file(s) in {elapsed_ms:.1} ms: {} #include(s), {} C++20/23 module unit(s)",
+            paint("OK:", 32),
+            ws.files.len(),
+            total_includes,
+            mod_sources.len()
+        );
+        match graph_res {
+            Ok(g) if !g.topo_interfaces.is_empty() => {
+                println!("  Module compile order:");
+                for m in &g.topo_interfaces {
+                    println!("    {m}");
+                }
+            }
+            Err(e) => eprintln!("{} {e}", paint("ERROR:", 31)),
+            _ => {}
+        }
+    }
+    Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resumable_kidx_cpp23_modules_concepts_deducing_this_and_header_contexts() {
+        let dir = normalize(&slashes(&format!(
+            "{}/kaon_clice_parity_{}",
+            std::env::temp_dir().display(),
+            std::process::id()
+        )));
+        let _ = fs::remove_dir_all(&dir);
+        mkdir(&dir).unwrap();
+
+        let mod_file = join(&dir, "math.cppm");
+        let hdr_file = join(&dir, "types.hpp");
+        let main_file = join(&dir, "main.cpp");
+
+        fs::write(
+            &mod_file,
+            "export module math;\n\
+             export template<typename T>\n\
+             concept Numeric = true;\n\
+             export struct Vec {\n\
+                 auto scale(this auto&& self, int factor) { return factor; }\n\
+             };\n",
+        )
+        .unwrap();
+        fs::write(&hdr_file, "struct SharedCfg { int value; };\n").unwrap();
+        fs::write(
+            &main_file,
+            "import math;\n#include \"types.hpp\"\nint main() { Vec v; return v.scale(3); }\n",
+        )
+        .unwrap();
+
+        // First index pass persists KCAS-v3 `.kaon/index.kidx`
+        let mut ws1 = CppWorkspaceIndex::new(&dir);
+        let st1 = ws1.index_workspace_resumable(true);
+        assert_eq!(st1.total_files, 3);
+        assert_eq!(st1.reindexed_files, 3);
+        assert_eq!(st1.total_modules, 1);
+        assert!(st1.persisted_bytes > 0);
+        assert!(ws1.module_map.contains_key("math"));
+        assert!(!ws1.find_definitions("Numeric", &mod_file).is_empty());
+        // C++23 `deducing this` parameter stripped from call-site inlay hint params -> `["factor"]`
+        let scale = ws1.find_definitions("scale", &mod_file);
+        assert_eq!(scale[0].params, vec!["factor".to_string()]);
+        // Non-self-contained header context auto-detected from `main.cpp`
+        assert_eq!(ws1.header_contexts_for(&hdr_file), vec![main_file.clone()]);
+
+        // Second index pass resumes from `.kaon/index.kidx` and reuses all 3 unchanged files!
+        let mut ws2 = CppWorkspaceIndex::new(&dir);
+        let st2 = ws2.index_workspace_resumable(true);
+        assert_eq!(st2.reused_files, 3);
+        assert_eq!(st2.reindexed_files, 0);
+        assert_eq!(ws2.module_map.get("math"), Some(&mod_file));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

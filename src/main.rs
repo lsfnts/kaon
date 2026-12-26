@@ -2,6 +2,8 @@
 
 mod backend;
 mod cas;
+mod clang_sema;
+mod clice_cli;
 mod cpp_index;
 mod cpp_modules;
 mod exec;
@@ -65,6 +67,14 @@ With build folders of your own:
        kaon cache [stats [--json] | explain CMD... | gc | clear | -- CMD...]
        kaon lsif [SOURCE_DIR] [-o dump.lsif | --stdout]
        kaon lsp [--listen HOST:PORT | --connect HOST:PORT | --daemon [--port PORT]]
+       kaon index [SOURCE_DIR] [--stats] [--no-persist] [--json]
+       kaon query <symbols|defs|refs|includers|modules> [ARG] [SOURCE_DIR] [--json]
+       kaon refactor rename <OLD> <NEW> [SOURCE_DIR] [--apply]
+       kaon lint [FILE_OR_DIR...] [--json]
+       kaon modularize [SOURCE_DIR] [--json]
+       kaon inspect <FILE> [--json]
+       kaon command [FILE | --configs | --switch NAME] [SOURCE_DIR] [--json]
+       kaon scan [SOURCE_DIR] [--json]
 
 setup options:
   -Doption=value         set an option of the project, or a built-in one
@@ -112,7 +122,7 @@ fn main() -> ExitCode {
 
 fn dispatch(args: &[String]) -> Result<u8, String> {
     // These don't work on a build folder that could be found here.
-    let others = ["setup", "diff", "fmt", "cache", "lsif", "lsp", "regenerate", "exec", "copy", "--version", "-V", "--help", "-h", "help"];
+    let others = ["setup", "diff", "fmt", "cache", "lsif", "lsp", "index", "query", "refactor", "lint", "modularize", "inspect", "command", "scan", "regenerate", "exec", "copy", "--version", "-V", "--help", "-h", "help"];
     if args.first().is_some_and(|a| others.contains(&a.as_str())) {
         return command(args);
     }
@@ -141,6 +151,14 @@ fn command(args: &[String]) -> Result<u8, String> {
         Some("cache") => lithify::cache_cmd(&args[1..]),
         Some("lsif") => lsif::lsif_cmd(&args[1..]),
         Some("lsp") => lsp::run_lsp_cmd(&args[1..]),
+        Some("index") => clice_cli::index_cmd(&args[1..]),
+        Some("query") => clice_cli::query_cmd(&args[1..]),
+        Some("refactor") => clice_cli::refactor_cmd(&args[1..]),
+        Some("lint") => clice_cli::lint_cmd(&args[1..]),
+        Some("modularize") => clice_cli::modularize_cmd(&args[1..]),
+        Some("inspect") => clice_cli::inspect_cmd(&args[1..]),
+        Some("command") => clice_cli::command_cmd(&args[1..]),
+        Some("scan") => clice_cli::scan_cmd(&args[1..]),
         Some("regenerate") if args.len() == 2 => {
             let build = absolute(&args[1]);
             generate(&State::load(&build)?, &build, false, false)?;
