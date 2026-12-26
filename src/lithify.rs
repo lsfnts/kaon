@@ -1476,9 +1476,142 @@ pub fn cache_cmd(args: &[String]) -> Result<u8, String> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Semantic Token-Normalized Cache Key & Adaptive Hot/Cold Unity Batching
+// ---------------------------------------------------------------------------
+
+/// Computes a formatting- and comment-invariant hash of C/C++ source code by stripping
+/// `//` and `/* ... */` comments and collapsing non-directive whitespace to single spaces.
+#[allow(dead_code)]
+pub fn semantic_token_hash(src: &str) -> u64 {
+    let b = src.as_bytes();
+    let mut norm = Vec::with_capacity(b.len());
+    let mut i = 0usize;
+    let mut pending_space = false;
+    while i < b.len() {
+        // String / char literals: preserve verbatim
+        if b[i] == b'"' || b[i] == b'\'' {
+            if pending_space && !norm.is_empty() {
+                norm.push(b' ');
+            }
+            pending_space = false;
+            let q = b[i];
+            norm.push(q);
+            i += 1;
+            while i < b.len() {
+                norm.push(b[i]);
+                if b[i] == b'\\' && i + 1 < b.len() {
+                    i += 1;
+                    norm.push(b[i]);
+                } else if b[i] == q {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Line comment `// ...`
+        if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' {
+            i += 2;
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            pending_space = true;
+            continue;
+        }
+        // Block comment `/* ... */`
+        if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(b.len());
+            pending_space = true;
+            continue;
+        }
+        // Preserve preprocessor directive boundaries with a newline marker
+        if b[i] == b'#' {
+            if !norm.is_empty() && norm.last() != Some(&b'\n') {
+                norm.push(b'\n');
+            }
+            pending_space = false;
+            while i < b.len() && b[i] != b'\n' {
+                if !b[i].is_ascii_whitespace() {
+                    norm.push(b[i]);
+                } else if norm.last().is_some_and(|&c| c != b' ' && c != b'#') {
+                    norm.push(b' ');
+                }
+                i += 1;
+            }
+            norm.push(b'\n');
+            continue;
+        }
+        if b[i].is_ascii_whitespace() {
+            pending_space = true;
+            i += 1;
+            continue;
+        }
+        if pending_space && !norm.is_empty() && norm.last() != Some(&b'\n') {
+            norm.push(b' ');
+        }
+        pending_space = false;
+        norm.push(b[i]);
+        i += 1;
+    }
+    crate::cas::khash64(&norm)
+}
+
+/// Adaptive hot/cold unity (jumbo) batching planner: keeps frequently-edited `hot_files`
+/// isolated as standalone TUs for instant incremental rebuilds while grouping stable cold
+/// files into deterministic batches of `batch_size`.
+#[allow(dead_code)]
+pub fn plan_unity_batches(
+    sources: &[String],
+    hot_files: &[String],
+    batch_size: usize,
+) -> Vec<Vec<String>> {
+    let bs = batch_size.max(1);
+    let hot: std::collections::HashSet<String> = hot_files.iter().map(|s| slashes(s)).collect();
+    let mut batches = Vec::new();
+    let mut cold = Vec::new();
+    for s in sources {
+        let norm = slashes(s);
+        if hot.contains(&norm) {
+            batches.push(vec![norm]);
+        } else {
+            cold.push(norm);
+        }
+    }
+    cold.sort();
+    for chunk in cold.chunks(bs) {
+        batches.push(chunk.to_vec());
+    }
+    batches
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn semantic_token_hash_and_adaptive_unity_batching() {
+        let a = "int add(int x, int y) {\n  // sum\n  return x + y;\n}\n";
+        let b = "/* docs */ int   add(int x,\n  int y) { return x + y; }\n";
+        let c = "int add(int x, int y) { return x - y; }\n";
+        assert_eq!(semantic_token_hash(a), semantic_token_hash(b));
+        assert_ne!(semantic_token_hash(a), semantic_token_hash(c));
+
+        let srcs: Vec<String> = ["a.cpp", "b.cpp", "c.cpp", "d.cpp", "hot.cpp"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let batches = plan_unity_batches(&srcs, &["hot.cpp".into()], 2);
+        assert_eq!(batches.len(), 3);
+        assert_eq!(batches[0], vec!["hot.cpp"]);
+        assert_eq!(batches[1], vec!["a.cpp", "b.cpp"]);
+        assert_eq!(batches[2], vec!["c.cpp", "d.cpp"]);
+    }
 
     fn argv(cmd: &str) -> Vec<String> {
         cmd.split_whitespace().map(String::from).collect()

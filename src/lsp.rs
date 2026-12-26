@@ -1690,11 +1690,8 @@ fn handle_in_bytes(
                                 }
                             }
                             // Append live Clang ABI record layout (sizeof, alignof, cache lines, padding, packing savings) on struct/class hover.
-                            let is_record_hover = ws
-                                .find_definitions(&w, &path)
-                                .first()
-                                .is_some_and(|s| matches!(s.kind, 5 | 23));
-                            if is_record_hover {
+                            let def_sym = ws.find_definitions(&w, &path).into_iter().next();
+                            if def_sym.as_ref().is_some_and(|s| matches!(s.kind, 5 | 23)) {
                                 let layouts = crate::clang_sema::query_record_layouts(ws, &path, t);
                                 if let Some(lay) = layouts.iter().find(|l| l.name == w) {
                                     let lay_md = lay.format_hover();
@@ -1703,6 +1700,41 @@ fn handle_in_bytes(
                                         None => lay_md,
                                     });
                                 }
+                            }
+                            // Append transitive call-graph effects (`allocates` / `throws` / `locks`) on function hover.
+                            if def_sym.as_ref().is_some_and(|s| matches!(s.kind, 6 | 12)) {
+                                let effects = ws.analyze_effects(&path);
+                                if let Some(eff) = effects.iter().find(|e| e.name == w) {
+                                    let mut tags = Vec::new();
+                                    if eff.allocates { tags.push("allocates"); }
+                                    if eff.throws { tags.push("throws"); }
+                                    if eff.locks { tags.push("locks"); }
+                                    let eff_md = if tags.is_empty() {
+                                        "**Effects:** `pure / no-alloc / no-lock / no-throw`".to_string()
+                                    } else if eff.via.is_empty() {
+                                        format!("**Effects:** `{}`", tags.join("`, `"))
+                                    } else {
+                                        format!("**Effects:** `{}` *(via `{}`)*", tags.join("`, `"), eff.via.join("`, `"))
+                                    };
+                                    md = Some(match md {
+                                        Some(existing) => format!("{existing}\n\n{eff_md}"),
+                                        None => eff_md,
+                                    });
+                                }
+                            }
+                            // Append live LLVM SIMD vectorization / inlining remarks on the hovered line.
+                            let remarks = crate::clang_sema::query_opt_remarks(ws, &path, t);
+                            let line_remarks: Vec<String> = remarks
+                                .into_iter()
+                                .filter(|r| r.line == line)
+                                .map(|r| format!("- `[{} · {}]` {}", r.pass, r.kind, r.message))
+                                .collect();
+                            if !line_remarks.is_empty() {
+                                let rem_md = format!("**LLVM Remarks (`-O2`):**\n{}", line_remarks.join("\n"));
+                                md = Some(match md {
+                                    Some(existing) => format!("{existing}\n\n{rem_md}"),
+                                    None => rem_md,
+                                });
                             }
                         }
                         if md.is_some() {

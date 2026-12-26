@@ -657,15 +657,178 @@ pub fn format_cpp_for_file_with(file_path: Option<&str>, src: &str, sort: bool) 
     };
     let sorted = sort_inc(&with_lf(body));
     let before = cpp_signature(&sorted);
-    let mut cur = sorted.clone();
+    let mut cur = reflow_overwrapped_cpp(&sorted);
     for _ in 0..MAX_PASSES {
         let next = sort_inc(&cpp_pass(&cur));
         if next == cur {
-            return if cpp_signature(&cur) == before { format!("{bom}{cur}") } else { src.to_string() };
+            let aligned = align_enum_assignments(&cur);
+            return if cpp_signature(&aligned) == before {
+                format!("{bom}{aligned}")
+            } else if cpp_signature(&cur) == before {
+                format!("{bom}{cur}")
+            } else {
+                src.to_string()
+            };
         }
         cur = next;
     }
     src.to_string()
+}
+
+/// Safely unwraps over-wrapped parenthesized call/condition statements onto a single logical line
+/// when they contain no inline `//` comments, block comments, raw strings, or preprocessor lines
+/// and fit cleanly within `MAX_COL` (so Knuth–Plass DP can re-break only what genuinely needs it).
+fn reflow_overwrapped_cpp(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = String::with_capacity(text.len() + 32);
+    let mut i = 0;
+    while i < lines.len() {
+        let first = lines[i];
+        let trimmed = first.trim();
+        let has_unsafe = |s: &str| {
+            s.contains("//")
+                || s.contains("/*")
+                || s.contains("*/")
+                || s.contains("R\"")
+                || s.trim_start().starts_with('#')
+                || s.ends_with('\\')
+        };
+        if !trimmed.is_empty() && !has_unsafe(first) && !trimmed.contains('{') && !trimmed.contains('}') {
+            let delta = paren_balance(trimmed);
+            if delta > 0 {
+                let indent_len = first.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+                let mut bal = delta;
+                let mut j = i + 1;
+                let mut joined = first.trim_end().to_string();
+                let mut ok = true;
+                while j < lines.len() && bal > 0 && j - i <= 6 {
+                    let nxt = lines[j];
+                    let nt = nxt.trim();
+                    if nt.is_empty() || has_unsafe(nxt) || nt.contains('{') || nt.contains('}') {
+                        ok = false;
+                        break;
+                    }
+                    if !joined.ends_with('(') && !nt.starts_with(')') && !nt.starts_with(',') {
+                        joined.push(' ');
+                    }
+                    joined.push_str(nt);
+                    bal += paren_balance(nt);
+                    j += 1;
+                }
+                if ok
+                    && bal == 0
+                    && j > i + 1
+                    && joined.trim_end().ends_with(';')
+                    && joined.chars().count() <= MAX_COL
+                    && indent_len < MAX_COL
+                {
+                    out.push_str(&joined);
+                    out.push('\n');
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        out.push_str(first);
+        out.push('\n');
+        i += 1;
+    }
+    if !text.ends_with('\n') && out.ends_with('\n') {
+        out.pop();
+    }
+    out
+}
+
+fn paren_balance(s: &str) -> i32 {
+    let mut bal = 0i32;
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'"' | b'\'' => {
+                let q = b[i];
+                i += 1;
+                while i < b.len() && b[i] != q {
+                    if b[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
+            b'(' => bal += 1,
+            b')' => bal -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    bal
+}
+
+/// Bounded elastic column alignment for consecutive `IDENT = VALUE,` enum/enumerator lines.
+/// Preserves exact C++ token equivalence (`cpp_signature`) and strict idempotency.
+fn align_enum_assignments(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = Vec::with_capacity(lines.len());
+    let mut i = 0;
+
+    fn parse_enum_eq(line: &str) -> Option<(&str, &str, &str)> {
+        let indent_n = line.bytes().take_while(|&b| b == b' ').count();
+        let rest = &line[indent_n..];
+        if rest.is_empty() || rest.starts_with("//") || rest.starts_with('#') || rest.contains("/*") {
+            return None;
+        }
+        let eq = rest.find(" = ")?;
+        let lhs = rest[..eq].trim_end();
+        let rhs = &rest[eq + 3..];
+        if lhs.is_empty()
+            || lhs.len() > 36
+            || !lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            || !lhs.as_bytes()[0].is_ascii_alphabetic() && lhs.as_bytes()[0] != b'_'
+        {
+            return None;
+        }
+        if !rhs.trim_end().ends_with(',') {
+            return None;
+        }
+        Some((&line[..indent_n], lhs, rhs))
+    }
+
+    while i < lines.len() {
+        if let Some((indent, _, _)) = parse_enum_eq(lines[i]) {
+            let mut j = i;
+            let mut parsed = Vec::new();
+            while j < lines.len() {
+                if let Some((ind, lhs, rhs)) = parse_enum_eq(lines[j]) {
+                    if ind == indent {
+                        parsed.push((ind, lhs, rhs));
+                        j += 1;
+                        continue;
+                    }
+                }
+                break;
+            }
+            if parsed.len() >= 2 {
+                let min_w = parsed.iter().map(|p| p.1.len()).min().unwrap_or(0);
+                let max_w = parsed.iter().map(|p| p.1.len()).max().unwrap_or(0);
+                if max_w > min_w && max_w - min_w <= 20 {
+                    for (ind, lhs, rhs) in parsed {
+                        let pad = " ".repeat(max_w - lhs.len());
+                        out.push(format!("{ind}{lhs}{pad} = {rhs}"));
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        out.push(lines[i].to_string());
+        i += 1;
+    }
+
+    let mut joined = out.join("\n");
+    if text.ends_with('\n') {
+        joined.push('\n');
+    }
+    joined
 }
 
 /// All that has a meaning for the compiler, and the comments. Two texts with the same are the same program.
@@ -1184,6 +1347,74 @@ fn learned_edge_cache() -> &'static Mutex<HashSet<(String, String)>> {
     EDGES.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
+fn loaded_edge_roots() -> &'static Mutex<HashSet<String>> {
+    static ROOTS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    ROOTS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn find_workspace_root_for(file_path: &str) -> Option<String> {
+    let abs = absolute(file_path);
+    let mut cur = std::path::Path::new(&abs).parent();
+    while let Some(d) = cur {
+        if d.join("kaon.build").is_file() || d.join(".kaon").is_dir() || d.join(".git").exists() {
+            return Some(slashes(&d.to_string_lossy()));
+        }
+        cur = d.parent();
+    }
+    std::path::Path::new(&abs).parent().map(|d| slashes(&d.to_string_lossy()))
+}
+
+fn load_workspace_edges(root: &str) {
+    let should_load = loaded_edge_roots()
+        .lock()
+        .ok()
+        .map(|mut r| r.insert(root.to_string()))
+        .unwrap_or(false);
+    if !should_load {
+        return;
+    }
+    let path = join(&join(root, ".kaon"), "include-edges.txt");
+    let Ok(text) = std::fs::read_to_string(&path) else { return };
+    if let Ok(mut g) = learned_edge_cache().lock() {
+        for line in text.lines() {
+            if let Some((a, b)) = line.split_once('\t') {
+                if !a.is_empty() && !b.is_empty() {
+                    g.insert((a.to_string(), b.to_string()));
+                }
+            }
+        }
+    }
+}
+
+fn persist_workspace_edges(root: &str, pairs: &[(String, String)]) {
+    if pairs.is_empty() {
+        return;
+    }
+    let kaon_dir = join(root, ".kaon");
+    let _ = crate::util::mkdir(&kaon_dir);
+    let path = join(&kaon_dir, "include-edges.txt");
+    let mut existing: HashSet<(String, String)> = HashSet::new();
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        for line in text.lines() {
+            if let Some((a, b)) = line.split_once('\t') {
+                existing.insert((a.to_string(), b.to_string()));
+            }
+        }
+    }
+    let mut added = false;
+    for p in pairs {
+        if existing.insert(p.clone()) {
+            added = true;
+        }
+    }
+    if added {
+        let mut sorted: Vec<(String, String)> = existing.into_iter().collect();
+        sorted.sort();
+        let body: String = sorted.into_iter().map(|(a, b)| format!("{a}\t{b}\n")).collect();
+        let _ = std::fs::write(&path, body);
+    }
+}
+
 fn header_macro_cache() -> &'static Mutex<HashMap<String, HeaderMacros>> {
     static CACHE: OnceLock<Mutex<HashMap<String, HeaderMacros>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -1418,6 +1649,10 @@ pub fn sort_include_block_with_context(block: &mut Vec<String>, file_path: Optio
     }
 
     let mut extra_dirs = Vec::new();
+    let ws_root = file_path.and_then(find_workspace_root_for);
+    if let Some(ref root) = ws_root {
+        load_workspace_edges(root);
+    }
     if let Some(fp) = file_path {
         let fp_s = slashes(fp);
         let d = crate::util::dirname(&fp_s);
@@ -1495,6 +1730,9 @@ pub fn sort_include_block_with_context(block: &mut Vec<String>, file_path: Optio
                                     refined_edges.push((i, j));
                                     if let (Some(a), Some(b)) = (&targets[i], &targets[j]) {
                                         newly_learned.push((a.clone(), b.clone()));
+                                    }
+                                    if let Some(ref root) = ws_root {
+                                        persist_workspace_edges(root, &newly_learned);
                                     }
                                     if let Ok(mut g) = learned_edge_cache().lock() {
                                         for pair in newly_learned {
@@ -1841,6 +2079,9 @@ int x_ = 0;
             let g2 = format_cpp_for_file(&f2, s2);
             assert!(g2.find("z_types.h").unwrap() < g2.find("a_ext.h").unwrap(), "Clang oracle must preserve z_types.h before a_ext.h:\n{g2}");
             assert_eq!(format_cpp_for_file(&f2, &g2), g2, "learned edge must be strictly idempotent");
+            let edges_file = join(&join(&dir, ".kaon"), "include-edges.txt");
+            let persisted = std::fs::read_to_string(&edges_file).unwrap_or_default();
+            assert!(persisted.contains("z_types.h\ta_ext.h"), "expected persisted edge in {edges_file}, got: {persisted:?}");
         }
 
         // 3. TU main header (`widget.h` in `widget.cpp`) is universally pinned first.
@@ -1856,6 +2097,16 @@ int x_ = 0;
         assert_eq!(cpp("#include <z>\n#include <a>\n\n#include <c>\n#include <b>\n"), "#include <a>\n#include <z>\n\n#include <b>\n#include <c>\n");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reflows_overwrapped_calls_and_aligns_enums_idempotently() {
+        let overwrapped = "void f() {\n  foo(\n      a,\n      b,\n      c);\n}\n";
+        assert_eq!(cpp(overwrapped), "void f() {\n  foo(a, b, c);\n}\n");
+
+        let enums = "enum Flag {\n  OK = 0,\n  ERR_TIMEOUT = 1,\n  ERR_IO = 2,\n};\n";
+        let expected_enums = "enum Flag {\n  OK          = 0,\n  ERR_TIMEOUT = 1,\n  ERR_IO      = 2,\n};\n";
+        assert_eq!(cpp(enums), expected_enums);
     }
 
     #[test]

@@ -44,7 +44,7 @@ impl ClangToolchain {
 
     pub fn discover_uncached() -> ClangToolchain {
         let mut search_dirs: Vec<String> = Vec::new();
-        for env_key in ["KAON_LLVM_DIR", "LLVM_MINGW_DIR", "LLVM_DIR"] {
+        for env_key in ["KAON_LLVM_DIR", "XCLANG_ROOT", "LLVM_MINGW_DIR", "LLVM_DIR"] {
             if let Ok(v) = std::env::var(env_key) {
                 let p = normalize(&slashes(&v));
                 if !p.is_empty() {
@@ -76,6 +76,12 @@ impl ClangToolchain {
                 }
             }
         } else {
+            if let Ok(home) = std::env::var("HOME") {
+                let xclang = normalize(&slashes(&format!("{home}/.local/xclang/bin")));
+                if Path::new(&xclang).is_dir() {
+                    search_dirs.push(xclang);
+                }
+            }
             for cand in ["/usr/local/bin", "/usr/bin", "/opt/homebrew/opt/llvm/bin"] {
                 if Path::new(cand).is_dir() {
                     search_dirs.push(cand.to_string());
@@ -1388,6 +1394,241 @@ fn parse_clang_h_output(stderr: &str) -> Vec<IncludeBloatEntry> {
 }
 
 /// Summary of discovered Clang/LLVM-MinGW tools as a `BTreeMap` for `kaon inspect toolchain` / JSON.
+// ---------------------------------------------------------------------------
+// 7. Live LLVM Optimization Remarks (SIMD Vectorization & Inlining)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct OptRemark {
+    pub line: usize, // 0-based
+    pub col: usize,  // 0-based
+    pub pass: String,
+    pub kind: String, // "passed" | "missed"
+    pub message: String,
+}
+
+/// Runs `clang++ -S -emit-llvm -O2 -Rpass=loop-vectorize|inline -Rpass-missed=loop-vectorize|inline`
+/// (cached in KCAS v3) to surface real LLVM SIMD vectorization and inlining remarks for every loop
+/// and callsite in `file_path`.
+pub fn query_opt_remarks(ws: &CppWorkspaceIndex, file_path: &str, text: &str) -> Vec<OptRemark> {
+    let tc = ClangToolchain::discover();
+    let Some(clang_pp) = tc.clang_pp.as_ref() else {
+        return Vec::new();
+    };
+    let (_, args, cwd, _) = build_clang_args(ws, file_path);
+    let key = cache_key_for(ws, tc, file_path, text, &args, "opt-remarks-v1");
+    if let Some(cached) = sema_cache_get(&ws.root, "optremarks", key) {
+        return parse_opt_remarks(&cached, file_path);
+    }
+
+    let null_out = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let mut cmd = Command::new(clang_pp);
+    cmd.args([
+        "-S",
+        "-emit-llvm",
+        "-O2",
+        "-Rpass=loop-vectorize|inline",
+        "-Rpass-missed=loop-vectorize|inline",
+        "-o",
+        null_out,
+    ]);
+    if !args.iter().any(|a| a.starts_with("-std=")) {
+        cmd.arg("-std=c++23");
+    }
+    for a in &args {
+        if !a.starts_with("-o") && a != "-c" && a != file_path && !a.starts_with("-O") {
+            cmd.arg(a);
+        }
+    }
+    cmd.arg(file_path);
+    if !cwd.is_empty() {
+        cmd.current_dir(&cwd);
+    }
+    let Ok(out) = cmd.output() else { return Vec::new(); };
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    sema_cache_put(&ws.root, "optremarks", key, &stderr);
+    parse_opt_remarks(&stderr, file_path)
+}
+
+fn parse_opt_remarks(stderr: &str, file_path: &str) -> Vec<OptRemark> {
+    let target_name = slashes(file_path).rsplit('/').next().unwrap_or(file_path).to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for line in stderr.lines() {
+        let Some(rem_idx) = line.find(": remark: ") else { continue };
+        let loc = &line[..rem_idx];
+        let rest = &line[rem_idx + ": remark: ".len()..];
+        let (msg, pass, kind) = if let Some(b_start) = rest.rfind(" [-Rpass") {
+            let tag = rest[b_start + 2..].trim_end_matches(']');
+            let kind = if tag.starts_with("-Rpass-missed") { "missed" } else { "passed" };
+            let pass = tag.split_once('=').map(|(_, p)| p).unwrap_or(tag).to_string();
+            (rest[..b_start].trim().to_string(), pass, kind.to_string())
+        } else {
+            (rest.trim().to_string(), "opt".to_string(), "passed".to_string())
+        };
+        // Parse `path:line:col` from `loc` (handling Windows `C:\...` drive letters).
+        let mut parts = loc.rsplitn(3, ':');
+        let Some(col_s) = parts.next() else { continue };
+        let Some(line_s) = parts.next() else { continue };
+        let Some(file_s) = parts.next() else { continue };
+        let Ok(ln) = line_s.trim().parse::<usize>() else { continue };
+        let col = col_s.trim().parse::<usize>().unwrap_or(1);
+        let fbase = slashes(file_s).rsplit('/').next().unwrap_or(file_s).to_ascii_lowercase();
+        if !target_name.is_empty() && fbase != target_name {
+            continue;
+        }
+        let ln0 = ln.saturating_sub(1);
+        let col0 = col.saturating_sub(1);
+        if seen.insert((ln0, pass.clone(), msg.clone())) {
+            out.push(OptRemark { line: ln0, col: col0, pass, kind, message: msg });
+        }
+    }
+    out.sort_by_key(|r| (r.line, r.col));
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 8. Per-TU Compile-Time Flamegraph (`clang++ -ftime-trace`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct TimeTraceHotspot {
+    pub category: String, // "header" | "template" | "frontend"
+    pub name: String,
+    pub total_us: u64,
+    pub count: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TimeTraceReport {
+    pub total_us: u64,
+    pub frontend_us: u64,
+    pub top_headers: Vec<TimeTraceHotspot>,
+    pub top_templates: Vec<TimeTraceHotspot>,
+    pub from_cache: bool,
+}
+
+/// Runs `clang++ -fsyntax-only -ftime-trace=<tmp.json>` (cached in KCAS v3) and aggregates
+/// compile-time microseconds by `#include` header (`Source`) and template instantiation.
+pub fn query_time_trace(ws: &CppWorkspaceIndex, file_path: &str) -> Option<TimeTraceReport> {
+    let tc = ClangToolchain::discover();
+    let clang_pp = tc.clang_pp.as_ref()?;
+    let text = fs::read_to_string(file_path).ok()?;
+    let (_, args, cwd, _) = build_clang_args(ws, file_path);
+    let key = cache_key_for(ws, tc, file_path, &text, &args, "time-trace-v1");
+    if let Some(cached) = sema_cache_get(&ws.root, "timetrace", key) {
+        let mut rep = parse_time_trace_json(&cached)?;
+        rep.from_cache = true;
+        return Some(rep);
+    }
+
+    let tmp_dir = normalize(&slashes(&format!(
+        "{}/kaon_ttrace_{}_{}",
+        std::env::temp_dir().display(),
+        std::process::id(),
+        key
+    )));
+    let _ = mkdir(&tmp_dir);
+    let trace_path = join(&tmp_dir, "trace.json");
+
+    let null_out = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let mut cmd = Command::new(clang_pp);
+    cmd.args([
+        "-S",
+        "-emit-llvm",
+        "-o",
+        null_out,
+        &format!("-ftime-trace={trace_path}"),
+        "-ftime-trace-granularity=100",
+    ]);
+    if !args.iter().any(|a| a.starts_with("-std=")) {
+        cmd.arg("-std=c++23");
+    }
+    for a in &args {
+        if !a.starts_with("-o") && a != "-c" && a != file_path {
+            cmd.arg(a);
+        }
+    }
+    cmd.arg(file_path);
+    if !cwd.is_empty() {
+        cmd.current_dir(&cwd);
+    }
+    let _ = cmd.output();
+    let raw = fs::read_to_string(&trace_path).ok();
+    let _ = fs::remove_dir_all(&tmp_dir);
+    let raw = raw?;
+    sema_cache_put(&ws.root, "timetrace", key, &raw);
+    parse_time_trace_json(&raw)
+}
+
+fn parse_time_trace_json(raw: &str) -> Option<TimeTraceReport> {
+    let root: Json = json::from_str(raw).ok()?;
+    let events = root.get("traceEvents")?.as_array()?;
+    let mut rep = TimeTraceReport::default();
+    let mut hdrs: HashMap<String, (u64, usize)> = HashMap::new();
+    let mut tmpls: HashMap<String, (u64, usize)> = HashMap::new();
+
+    for ev in events {
+        let Some(name) = ev.get("name").and_then(|v| v.as_str()) else { continue };
+        let dur = ev.get("dur").and_then(|v| v.as_i64()).unwrap_or(0).max(0) as u64;
+        if dur == 0 {
+            continue;
+        }
+        let detail = ev
+            .get("args")
+            .and_then(|a| a.get("detail"))
+            .and_then(|d| d.as_str())
+            .unwrap_or("");
+        match name {
+            "ExecuteCompiler" => rep.total_us = rep.total_us.max(dur),
+            "Frontend" => rep.frontend_us = rep.frontend_us.max(dur),
+            "Source" if !detail.is_empty() => {
+                let norm = normalize(&slashes(detail));
+                let e = hdrs.entry(norm).or_insert((0, 0));
+                e.0 += dur;
+                e.1 += 1;
+            }
+            "InstantiateClass" | "InstantiateFunction" | "ParseTemplate" if !detail.is_empty() => {
+                let e = tmpls.entry(detail.to_string()).or_insert((0, 0));
+                e.0 += dur;
+                e.1 += 1;
+            }
+            _ => {}
+        }
+    }
+    if rep.total_us == 0 {
+        rep.total_us = rep.frontend_us;
+    }
+
+    let mut top_h: Vec<TimeTraceHotspot> = hdrs
+        .into_iter()
+        .map(|(name, (total_us, count))| TimeTraceHotspot {
+            category: "header".into(),
+            name,
+            total_us,
+            count,
+        })
+        .collect();
+    top_h.sort_by(|a, b| b.total_us.cmp(&a.total_us).then_with(|| a.name.cmp(&b.name)));
+    top_h.truncate(20);
+    rep.top_headers = top_h;
+
+    let mut top_t: Vec<TimeTraceHotspot> = tmpls
+        .into_iter()
+        .map(|(name, (total_us, count))| TimeTraceHotspot {
+            category: "template".into(),
+            name,
+            total_us,
+            count,
+        })
+        .collect();
+    top_t.sort_by(|a, b| b.total_us.cmp(&a.total_us).then_with(|| a.name.cmp(&b.name)));
+    top_t.truncate(20);
+    rep.top_templates = top_t;
+
+    Some(rep)
+}
+
 pub fn toolchain_summary() -> BTreeMap<String, String> {
     let tc = ClangToolchain::discover();
     let mut m = BTreeMap::new();
@@ -1496,6 +1737,32 @@ int main() {
         fs::write(&inc_path, "#include \"leaf.hpp\"\nint main() { return leaf_val(); }\n").unwrap();
         let bloat = query_include_bloat(&ws, &inc_path);
         assert!(bloat.iter().any(|e| e.header.ends_with("leaf.hpp")), "bloat: {:?}", bloat);
+
+        // 7. Live LLVM optimization remarks (SIMD vectorization + inlining)
+        let simd_path = join(&dir, "simd_test.cpp");
+        let simd_src = "\
+static inline int add1(int x) { return x + 1; }
+void saxpy(float* __restrict a, const float* __restrict b, int n) {
+  for (int i = 0; i < n; ++i) {
+    a[i] = a[i] * 2.0f + b[i];
+  }
+}
+int call_add(int v) { return add1(v); }
+";
+        fs::write(&simd_path, simd_src).unwrap();
+        let remarks = query_opt_remarks(&ws, &simd_path, simd_src);
+        assert!(
+            remarks.iter().any(|r| r.pass.contains("loop-vectorize") || r.pass.contains("inline")),
+            "expected LLVM vectorize/inline remarks, got: {:?}",
+            remarks
+        );
+
+        // 8. Per-TU compile-time flamegraph (`-ftime-trace`)
+        let trace1 = query_time_trace(&ws, &inc_path).expect("clang++ -ftime-trace");
+        assert!(trace1.total_us > 0, "expected positive compile time");
+        assert!(!trace1.from_cache);
+        let trace2 = query_time_trace(&ws, &inc_path).expect("cached -ftime-trace");
+        assert!(trace2.from_cache);
 
         let _ = fs::remove_dir_all(&dir);
     }

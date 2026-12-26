@@ -435,11 +435,12 @@ pub fn refactor_cmd(args: &[String]) -> Result<u8, String> {
             | "range-for"
             | "pack-struct"
             | "godot-bind"
+            | "prune-includes"
     ) {
         return refactor_ast_cmd(op, &args[1..]);
     }
     if op != "rename" || args.len() < 3 {
-        return Err("usage: kaon refactor <rename OLD NEW [SOURCE_DIR] | extract-var FILE SL:SC-EL:EC [--name X] | extract-fn FILE SL:SC-EL:EC [--name F] | inline-var FILE LINE:COL | gen-def FILE LINE | pragma-once FILE | implement-overrides FILE LINE | deducing-this FILE LINE | range-for FILE LINE | pack-struct FILE LINE | godot-bind FILE LINE> [--workspace DIR] [--verify] [--apply|--dry-run] [--json]".into());
+        return Err("usage: kaon refactor <rename OLD NEW [SOURCE_DIR] | extract-var FILE SL:SC-EL:EC [--name X] | extract-fn FILE SL:SC-EL:EC [--name F] | inline-var FILE LINE:COL | gen-def FILE LINE | pragma-once FILE | prune-includes FILE | implement-overrides FILE LINE | deducing-this FILE LINE | range-for FILE LINE | pack-struct FILE LINE | godot-bind FILE LINE> [--workspace DIR] [--verify] [--apply|--dry-run] [--json]".into());
     }
     let old_name = &args[1];
     let new_name = &args[2];
@@ -541,7 +542,7 @@ fn parse_pos_pair(s: &str) -> Result<(usize, usize), String> {
 }
 
 fn refactor_ast_cmd(op: &str, args: &[String]) -> Result<u8, String> {
-    let needs_pos = op != "pragma-once";
+    let needs_pos = !matches!(op, "pragma-once" | "prune-includes");
     if args.is_empty() || (needs_pos && args.len() < 2) {
         let pos_hint = if needs_pos { " <RANGE_OR_POS>" } else { "" };
         return Err(format!(
@@ -624,6 +625,7 @@ fn refactor_ast_cmd(op: &str, args: &[String]) -> Result<u8, String> {
             let (ln, _) = parse_pos_pair(pos_arg)?;
             crate::refactor::generate_godot_bind_methods(&file, &text, ln)
         }
+        "prune-includes" => crate::refactor::prune_unused_includes(&ws, &file, &text),
         _ => None,
     }
     .ok_or_else(|| format!("refactoring `{op}` is not applicable at `{pos_arg}`"))?;
@@ -633,14 +635,14 @@ fn refactor_ast_cmd(op: &str, args: &[String]) -> Result<u8, String> {
         by_file.entry(e.file.clone()).or_default().push(e.clone());
     }
 
-    // Speculative Clang zero-regression verification before writing.
+    // Speculative cross-TU Clang zero-regression verification before writing.
     let mut verify_passed = true;
     let mut verify_reports = Vec::new();
     if verify {
         for (f, edits) in &by_file {
             let cur = fs::read_to_string(f).unwrap_or_default();
             let updated = crate::refactor::apply_text_edits(&cur, edits);
-            let vr = crate::refactor::verify_refactor_with_clang(&ws, f, &cur, &updated);
+            let vr = crate::refactor::verify_refactor_cross_tu(&ws, f, &cur, &updated);
             if !vr.passed {
                 verify_passed = false;
             }
@@ -924,7 +926,7 @@ pub fn modularize_cmd(args: &[String]) -> Result<u8, String> {
 pub fn inspect_cmd(args: &[String]) -> Result<u8, String> {
     if args.len() < 2 {
         return Err(
-            "usage: kaon inspect <hover|symbols|references|tokens|inlay|links|modules|sema|macros|tidy|layout|includes|toolchain> <FILE> [LINE:COL] [--workspace DIR]"
+            "usage: kaon inspect <hover|symbols|references|tokens|inlay|links|modules|sema|macros|tidy|layout|includes|remarks|time|effects|godot-bind|toolchain> <FILE> [LINE:COL] [--workspace DIR]"
                 .into(),
         );
     }
@@ -1073,6 +1075,38 @@ pub fn inspect_cmd(args: &[String]) -> Result<u8, String> {
                     .map(|e| json!({"header": e.header, "transitive_count": e.transitive_count, "max_depth": e.max_depth}))
                     .collect(),
             )
+        }
+        "remarks" => {
+            let remarks = crate::clang_sema::query_opt_remarks(&ws, &file, &text);
+            Json::Array(
+                remarks
+                    .into_iter()
+                    .map(|r| json!({"line": r.line + 1, "col": r.col + 1, "pass": r.pass, "kind": r.kind, "message": r.message}))
+                    .collect(),
+            )
+        }
+        "time" => match crate::clang_sema::query_time_trace(&ws, &file) {
+            Some(rep) => json!({
+                "total_ms": (rep.total_us as f64) / 1000.0,
+                "frontend_ms": (rep.frontend_us as f64) / 1000.0,
+                "from_cache": rep.from_cache,
+                "top_headers": rep.top_headers.iter().map(|h| json!({"category": h.category, "header": h.name, "ms": (h.total_us as f64) / 1000.0, "count": h.count})).collect::<Vec<_>>(),
+                "top_templates": rep.top_templates.iter().map(|t| json!({"category": t.category, "template": t.name, "ms": (t.total_us as f64) / 1000.0, "count": t.count})).collect::<Vec<_>>()
+            }),
+            None => json!({"error": "clang++ -ftime-trace unavailable"}),
+        },
+        "effects" => {
+            let effects = ws.analyze_effects(&file);
+            Json::Array(
+                effects
+                    .into_iter()
+                    .map(|e| json!({"name": e.name, "qualified": e.qualified, "line": e.line + 1, "allocates": e.allocates, "throws": e.throws, "locks": e.locks, "via": e.via}))
+                    .collect(),
+            )
+        }
+        "godot-bind" => {
+            let warns = crate::refactor::check_godot_bind_consistency(&text);
+            json!({"file": file, "warnings": warns})
         }
         "tidy" => match crate::clang_sema::run_clang_tidy(&ws, &file, None) {
             Some(r) => json!({

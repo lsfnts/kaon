@@ -1729,7 +1729,16 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
 
     let mut root_ids = Vec::with_capacity(roots.len());
     for r in &roots {
-        root_ids.push(*graph.out_to_edge.get(r).ok_or_else(|| format!("unknown target `{r}`"))?);
+        let id = match graph.out_to_edge.get(r) {
+            Some(id) => *id,
+            None => {
+                let output = crate::introspect::output_named(build_dir, r)?;
+                *graph.out_to_edge.get(&output).ok_or_else(|| format!("unknown target `{r}`"))?
+            }
+        };
+        if !root_ids.contains(&id) {
+            root_ids.push(id);
+        }
     }
 
     let log = load_build_log(build_dir);
@@ -1790,13 +1799,15 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
         return Ok(0);
     }
 
-    // Compute critical-path weights in reverse topological order.
+    // Compute critical-path weights using historical `.kaon/timings.txt` + build log.
+    let timing_store = TimingStore::load(build_dir);
+    let hist_cp = timing_store.critical_path_weights(graph);
     let mut crit_weight: HashMap<usize, u64> = HashMap::with_capacity(dirty.len());
     for &eid in topo_order.iter().rev() {
         if !dirty.contains(&eid) {
             continue;
         }
-        let self_ms = edge_est_ms(&graph.edges[eid], &log);
+        let self_ms = edge_est_ms(&graph.edges[eid], &log).max(hist_cp.get(eid).copied().unwrap_or(0));
         let max_child = dependents
             .get(&eid)
             .map(|cs| cs.iter().filter_map(|c| crit_weight.get(c).copied()).max().unwrap_or(0))
@@ -2051,13 +2062,23 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
                         continue;
                     }
 
-                    // Snapshot pre-execution output hashes for early cutoff.
-                    let check_cutoff = opt.content_hash && (edge.restat || edge.rule.contains("CUSTOM") || edge.outputs.iter().any(|o| [".h", ".hpp", ".o", ".obj", ".pcm", ".rlib"].iter().any(|e| o.ends_with(e))));
+                    // Snapshot pre-execution output hashes for early cutoff (ABI-interface hash for shared libs).
+                    let check_cutoff = opt.content_hash && (edge.restat || edge.rule.contains("CUSTOM") || edge.outputs.iter().any(|o| [".h", ".hpp", ".o", ".obj", ".pcm", ".rlib", ".so", ".dll", ".dylib"].iter().any(|e| o.ends_with(e))));
+                    let hash_for_cutoff = |o: &str, full: &str| -> Option<u64> {
+                        if [".so", ".dll", ".dylib"].iter().any(|e| o.ends_with(e)) {
+                            if let Ok(bytes) = fs::read(full) {
+                                if let Some(h) = abi_interface_hash(&bytes) {
+                                    return Some(h);
+                                }
+                            }
+                        }
+                        hash_file_fast(full)
+                    };
                     let pre_hashes: Vec<(String, Option<u64>)> = if check_cutoff {
                         edge.all_outputs()
                             .map(|o| {
                                 let full = if Path::new(o).is_absolute() { o.clone() } else { join(build_dir, o) };
-                                (o.clone(), hash_file_fast(&full))
+                                (o.clone(), hash_for_cutoff(o, &full))
                             })
                             .collect()
                     } else {
@@ -2143,7 +2164,7 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
                         unchanged = check_cutoff && !pre_hashes.is_empty();
                         for o in edge.all_outputs() {
                             let full = full_path(build_dir, o);
-                            let ch = if check_cutoff { hash_file_fast(&full).unwrap_or(0) } else { 0 };
+                            let ch = if check_cutoff { hash_for_cutoff(o, &full).unwrap_or(0) } else { 0 };
                             if unchanged {
                                 let prev = pre_hashes.iter().find(|(k, _)| k == o).and_then(|(_, h)| *h);
                                 if prev != Some(ch) || ch == 0 {
@@ -2401,9 +2422,266 @@ fn run_subtool(build_dir: &str, graph: &BuildGraph, tool: &str, targets: &[Strin
     }
 }
 
+// ---------------------------------------------------------------------------
+// ABI-Signature Early Cutoff (Zero-Dep COFF `.obj` & ELF64 `.o` Symbol Hash)
+// ---------------------------------------------------------------------------
+
+/// Computes a deterministic hash of the exported/defined global ABI symbol interface of a
+/// compiled COFF (`.obj` / MinGW `.o`) or ELF64 (`.o`) object file. Internal function-body
+/// or debug-info edits that preserve the exported symbol table yield the exact same hash,
+/// enabling downstream relink early cutoff.
+pub fn abi_interface_hash(bytes: &[u8]) -> Option<u64> {
+    if bytes.len() >= 64 && &bytes[0..4] == b"\x7fELF" && bytes[4] == 2 && bytes[5] == 1 {
+        return elf64_abi_hash(bytes);
+    }
+    if bytes.len() >= 20 {
+        let machine = u16::from_le_bytes([bytes[0], bytes[1]]);
+        if matches!(machine, 0x8664 | 0x014C | 0xAA64) {
+            return coff_abi_hash(bytes);
+        }
+    }
+    None
+}
+
+fn coff_abi_hash(b: &[u8]) -> Option<u64> {
+    let sym_ptr = u32::from_le_bytes([b[8], b[9], b[10], b[11]]) as usize;
+    let sym_cnt = u32::from_le_bytes([b[12], b[13], b[14], b[15]]) as usize;
+    if sym_ptr == 0 || sym_cnt == 0 {
+        return None;
+    }
+    let strtab_off = sym_ptr.checked_add(sym_cnt.checked_mul(18)?)?;
+    if strtab_off > b.len() {
+        return None;
+    }
+    let mut exports = Vec::new();
+    let mut idx = 0usize;
+    while idx < sym_cnt {
+        let off = sym_ptr + idx * 18;
+        let sec_num = i16::from_le_bytes([b[off + 12], b[off + 13]]);
+        let sym_type = u16::from_le_bytes([b[off + 14], b[off + 15]]);
+        let storage_class = b[off + 16];
+        let aux_cnt = b[off + 17] as usize;
+        // IMAGE_SYM_CLASS_EXTERNAL (2) with defined section (> 0)
+        if storage_class == 2 && sec_num > 0 {
+            let zeros = u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]]);
+            let name = if zeros == 0 {
+                let s_off = u32::from_le_bytes([b[off + 4], b[off + 5], b[off + 6], b[off + 7]]) as usize;
+                let start = strtab_off.saturating_add(s_off);
+                if start < b.len() {
+                    let end = b[start..].iter().position(|&c| c == 0).map_or(b.len(), |p| start + p);
+                    String::from_utf8_lossy(&b[start..end]).into_owned()
+                } else {
+                    String::new()
+                }
+            } else {
+                let raw = &b[off..off + 8];
+                let end = raw.iter().position(|&c| c == 0).unwrap_or(8);
+                String::from_utf8_lossy(&raw[..end]).into_owned()
+            };
+            if !name.is_empty() && !name.starts_with('.') {
+                exports.push(format!("{name}:{sym_type}"));
+            }
+        }
+        idx += 1 + aux_cnt;
+    }
+    exports.sort();
+    exports.dedup();
+    let joined = exports.join("\n");
+    Some(crate::cas::khash64(joined.as_bytes()))
+}
+
+fn elf64_abi_hash(b: &[u8]) -> Option<u64> {
+    let shoff = u64::from_le_bytes(b[40..48].try_into().ok()?) as usize;
+    let shentsize = u16::from_le_bytes([b[58], b[59]]) as usize;
+    let shnum = u16::from_le_bytes([b[60], b[61]]) as usize;
+    if shoff == 0 || shentsize < 64 || shnum == 0 {
+        return None;
+    }
+    let sec_hdr = |i: usize| -> Option<&[u8]> {
+        let s = shoff.checked_add(i.checked_mul(shentsize)?)?;
+        b.get(s..s + 64)
+    };
+    let mut exports = Vec::new();
+    for i in 0..shnum {
+        let sh = sec_hdr(i)?;
+        let sh_type = u32::from_le_bytes(sh[4..8].try_into().ok()?);
+        if sh_type != 2 && sh_type != 11 {
+            continue; // SHT_SYMTAB (2) | SHT_DYNSYM (11)
+        }
+        let s_off = u64::from_le_bytes(sh[24..32].try_into().ok()?) as usize;
+        let s_size = u64::from_le_bytes(sh[32..40].try_into().ok()?) as usize;
+        let s_link = u32::from_le_bytes(sh[40..44].try_into().ok()?) as usize;
+        let s_entsize = u64::from_le_bytes(sh[56..64].try_into().ok()?) as usize;
+        if s_entsize < 24 || s_off + s_size > b.len() {
+            continue;
+        }
+        let str_sh = sec_hdr(s_link)?;
+        let str_off = u64::from_le_bytes(str_sh[24..32].try_into().ok()?) as usize;
+        let str_size = u64::from_le_bytes(str_sh[32..40].try_into().ok()?) as usize;
+        let strtab = b.get(str_off..str_off.checked_add(str_size)?)?;
+        let count = s_size / s_entsize;
+        for k in 0..count {
+            let e = &b[s_off + k * s_entsize..s_off + (k + 1) * s_entsize];
+            let st_name = u32::from_le_bytes(e[0..4].try_into().ok()?) as usize;
+            let st_info = e[4];
+            let st_shndx = u16::from_le_bytes([e[6], e[7]]);
+            let bind = st_info >> 4;
+            let ty = st_info & 0xf;
+            // STB_GLOBAL (1) | STB_WEAK (2) and defined section (not SHN_UNDEF)
+            if (bind == 1 || bind == 2) && st_shndx != 0 && st_name < strtab.len() {
+                let end = strtab[st_name..].iter().position(|&c| c == 0).map_or(strtab.len(), |p| st_name + p);
+                let name = String::from_utf8_lossy(&strtab[st_name..end]);
+                if !name.is_empty() {
+                    exports.push(format!("{name}:{bind}:{ty}"));
+                }
+            }
+        }
+    }
+    exports.sort();
+    exports.dedup();
+    let joined = exports.join("\n");
+    Some(crate::cas::khash64(joined.as_bytes()))
+}
+
+// ---------------------------------------------------------------------------
+// Historical Timing & RSS Telemetry (`.kaon/timings.txt`) + Critical-Path Priority
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TargetTiming {
+    pub duration_ms: u64,
+    pub peak_rss_mb: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TimingStore {
+    pub entries: HashMap<String, TargetTiming>,
+}
+
+impl TimingStore {
+    pub fn load(build_dir: &str) -> Self {
+        let path = join(&join(build_dir, ".kaon"), "timings.txt");
+        let mut entries = HashMap::new();
+        if let Ok(text) = fs::read_to_string(&path) {
+            for line in text.lines() {
+                let mut parts = line.split('\t');
+                let Some(target) = parts.next() else { continue };
+                let Some(ms_s) = parts.next() else { continue };
+                let rss_s = parts.next().unwrap_or("0");
+                if let Ok(duration_ms) = ms_s.parse::<u64>() {
+                    let peak_rss_mb = rss_s.parse::<u64>().unwrap_or(0);
+                    entries.insert(target.to_string(), TargetTiming { duration_ms, peak_rss_mb });
+                }
+            }
+        }
+        Self { entries }
+    }
+
+    #[allow(dead_code)]
+    pub fn record(&mut self, target: &str, duration_ms: u64, peak_rss_mb: u64) {
+        let e = self.entries.entry(target.to_string()).or_default();
+        // Exponential moving average so recent timings adapt smoothly without jitter.
+        e.duration_ms = if e.duration_ms == 0 { duration_ms } else { (e.duration_ms * 3 + duration_ms) / 4 };
+        e.peak_rss_mb = e.peak_rss_mb.max(peak_rss_mb);
+    }
+
+    #[allow(dead_code)]
+    pub fn save(&self, build_dir: &str) {
+        let dir = join(build_dir, ".kaon");
+        let _ = mkdir(&dir);
+        let path = join(&dir, "timings.txt");
+        let mut rows: Vec<(&String, &TargetTiming)> = self.entries.iter().collect();
+        rows.sort_by(|a, b| a.0.cmp(b.0));
+        let body: String = rows
+            .into_iter()
+            .map(|(k, v)| format!("{k}\t{}\t{}\n", v.duration_ms, v.peak_rss_mb))
+            .collect();
+        let _ = fs::write(&path, body);
+    }
+
+    /// Computes bottom-up critical-path priority weights (ms) for every edge in `graph`,
+    /// so the longest remaining dependency chains launch first.
+    pub fn critical_path_weights(&self, graph: &BuildGraph) -> Vec<u64> {
+        let n = graph.edges.len();
+        let mut own = vec![10u64; n];
+        for (i, e) in graph.edges.iter().enumerate() {
+            if let Some(out) = e.outputs.first() {
+                if let Some(t) = self.entries.get(out) {
+                    own[i] = t.duration_ms.max(1);
+                }
+            }
+        }
+        let mut cp = own.clone();
+        // Propagate bottom-up over edges (up to 16 relaxations for DAGs).
+        for _ in 0..16 {
+            let mut changed = false;
+            for (i, e) in graph.edges.iter().enumerate() {
+                let w_i = cp[i];
+                for inp in e.all_inputs() {
+                    if let Some(&pred) = graph.out_to_edge.get(inp) {
+                        let cand = own[pred].saturating_add(w_i);
+                        if cand > cp[pred] {
+                            cp[pred] = cand;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        cp
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn abi_interface_hash_and_timing_store_critical_path() {
+        // 1. Live COFF/ELF ABI-signature early cutoff check with system clang++
+        if let Some(clang_pp) = crate::clang_sema::ClangToolchain::discover().clang_pp.as_ref() {
+            let dir = slashes(&std::env::temp_dir().join(format!("kaon-abi-cutoff-{}", std::process::id())).to_string_lossy());
+            let _ = fs::remove_dir_all(&dir);
+            mkdir(&dir).unwrap();
+            let src = join(&dir, "unit.cpp");
+            let obj1 = join(&dir, "u1.o");
+            let obj2 = join(&dir, "u2.o");
+            let obj3 = join(&dir, "u3.o");
+
+            fs::write(&src, "int exported_api(int x) { return x + 1; }\n").unwrap();
+            assert!(Command::new(clang_pp).args(["-c", &src, "-o", &obj1]).status().unwrap().success());
+            // Change internal body only -> ABI interface hash MUST stay identical!
+            fs::write(&src, "int exported_api(int x) { return x * 42 - 7; }\n").unwrap();
+            assert!(Command::new(clang_pp).args(["-c", &src, "-o", &obj2]).status().unwrap().success());
+            // Change exported ABI signature -> ABI interface hash MUST change!
+            fs::write(&src, "int exported_api(int x, int y) { return x + y; }\n").unwrap();
+            assert!(Command::new(clang_pp).args(["-c", &src, "-o", &obj3]).status().unwrap().success());
+
+            let h1 = abi_interface_hash(&fs::read(&obj1).unwrap()).expect("COFF/ELF ABI hash 1");
+            let h2 = abi_interface_hash(&fs::read(&obj2).unwrap()).expect("COFF/ELF ABI hash 2");
+            let h3 = abi_interface_hash(&fs::read(&obj3).unwrap()).expect("COFF/ELF ABI hash 3");
+            assert_eq!(h1, h2, "internal body edit must preserve ABI interface hash");
+            assert_ne!(h1, h3, "exported ABI signature change must change ABI interface hash");
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // 2. TimingStore persistence + critical-path weighting
+        let dir = slashes(&std::env::temp_dir().join(format!("kaon-timing-{}", std::process::id())).to_string_lossy());
+        let _ = fs::remove_dir_all(&dir);
+        mkdir(&dir).unwrap();
+        let mut ts = TimingStore::default();
+        ts.record("heavy.o", 5000, 512);
+        ts.record("app.exe", 2000, 1024);
+        ts.record("fast.o", 50, 64);
+        ts.save(&dir);
+        let loaded = TimingStore::load(&dir);
+        assert_eq!(loaded.entries.get("heavy.o").unwrap().duration_ms, 5000);
+        assert_eq!(loaded.entries.get("app.exe").unwrap().peak_rss_mb, 1024);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn parse_build_and_binary_snapshot_roundtrip() {

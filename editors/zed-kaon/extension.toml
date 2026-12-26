@@ -1,9 +1,9 @@
 id = "kaon"
 name = "Kaon C/C++23 & Build"
-version = "0.3.0"
+version = "0.4.0"
 schema_version = 1
 authors = ["lsfnts <lsfnts96@gmail.com>"]
-description = "Zero-dependency C/C++23 & Kaon build LSP 3.18 extension backed by Kaon's resident multi-client daemon, KCAS v3 index, Clang Sema AST + constexpr + ABI layout analyzer, clang-tidy quick-fixes, speculative Clang-verified refactorings, Godot C++23 support, and Zed Assistant slash commands."
+description = "Zero-dependency C/C++23 & Kaon build LSP 3.18 extension backed by Kaon's resident multi-client daemon, KCAS v3 index, Clang Sema AST + constexpr + ABI layout + SIMD remarks + time-trace analyzer, clang-tidy quick-fixes, cross-TU speculative Clang-verified refactorings, Godot C++23 support, and Zed Assistant slash commands."
 repository = "https://github.com/lsfnts/kaon"
 
 [language_servers.kaon-lsp]
@@ -15,6 +15,11 @@ kind = "process:exec"
 command = "kaon"
 args = ["index", "**"]
 
+[[capabilities]]
+kind = "process:exec"
+command = "kaon"
+args = ["inspect", "**"]
+
 [grammars.meson]
 repository = "https://github.com/Decodetalkers/tree-sitter-meson"
 rev = "3c4304db4aca0498c5c6e238b5e1c0050bd986da"
@@ -22,3 +27,19 @@ rev = "3c4304db4aca0498c5c6e238b5e1c0050bd986da"
 [slash_commands.kaon-index]
 description = "Summarize workspace C/C++23 symbols, modules, and KCAS v3 index stats"
 requires_argument = false
+
+[slash_commands.kaon-layout]
+description = "Inspect Clang ABI struct/class layout, padding, cache lines, and optimal field packing for a file"
+requires_argument = true
+
+[slash_commands.kaon-bloat]
+description = "Rank direct #include directives by transitive header fanout and depth for a file"
+requires_argument = true
+
+[slash_commands.kaon-time]
+description = "Run Clang -ftime-trace flamegraph analysis (top headers & template instantiations) for a file"
+requires_argument = true
+
+[slash_commands.kaon-remarks]
+description = "Show live LLVM -O2 SIMD loop-vectorization and inlining remarks for a file"
+requires_argument = true

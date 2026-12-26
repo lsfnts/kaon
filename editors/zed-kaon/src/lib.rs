@@ -122,16 +122,44 @@ impl zed::Extension for KaonExtension {
     fn run_slash_command(
         &self,
         command: SlashCommand,
-        _args: Vec<String>,
+        args: Vec<String>,
         worktree: Option<&Worktree>,
     ) -> Result<SlashCommandOutput, String> {
         let wt = worktree.ok_or_else(|| "No active worktree for Kaon slash command".to_string())?;
         let root = wt.root_path();
+        let file_arg = || {
+            let raw = args
+                .first()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("`/{}` requires a file path argument", command.name))?;
+            if raw.starts_with('/') || raw.contains(':') {
+                Ok(raw.to_string())
+            } else {
+                Ok(format!("{root}/{raw}"))
+            }
+        };
 
         let (label, cmd_args) = match command.name.as_str() {
             "kaon-index" => (
                 "Kaon Workspace Index".to_string(),
                 vec!["index".to_string(), "stats".to_string(), "--workspace".to_string(), root, "--json".to_string()],
+            ),
+            "kaon-layout" => (
+                "Kaon Clang ABI Layout".to_string(),
+                vec!["inspect".to_string(), "layout".to_string(), file_arg()?, "--workspace".to_string(), root],
+            ),
+            "kaon-bloat" => (
+                "Kaon #include Bloat".to_string(),
+                vec!["inspect".to_string(), "includes".to_string(), file_arg()?, "--workspace".to_string(), root],
+            ),
+            "kaon-time" => (
+                "Kaon Compile-Time Flamegraph".to_string(),
+                vec!["inspect".to_string(), "time".to_string(), file_arg()?, "--workspace".to_string(), root],
+            ),
+            "kaon-remarks" => (
+                "Kaon LLVM SIMD & Inline Remarks".to_string(),
+                vec!["inspect".to_string(), "remarks".to_string(), file_arg()?, "--workspace".to_string(), root],
             ),
             other => return Err(format!("unknown slash command `{other}`")),
         };

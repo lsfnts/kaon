@@ -1566,6 +1566,216 @@ pub fn generate_godot_bind_methods(file: &str, text: &str, line: usize) -> Optio
     })
 }
 
+// ---------------------------------------------------------------------------
+// 13. Clang-Verified Unused `#include` Pruning
+// ---------------------------------------------------------------------------
+
+/// Speculatively removes each non-main `#include` directive and verifies with Clang that zero
+/// new diagnostics are introduced, returning a single clean `RefactorAction` removing all unused includes.
+pub fn prune_unused_includes(ws: &CppWorkspaceIndex, file: &str, text: &str) -> Option<RefactorAction> {
+    let lines: Vec<&str> = text.lines().collect();
+    let file_stem = crate::util::slashes(file)
+        .rsplit('/')
+        .next()
+        .unwrap_or(file)
+        .rsplit_once('.')
+        .map(|(s, _)| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let mut removed_lines: Vec<usize> = Vec::new();
+    let mut cur_lines: Vec<Option<&str>> = lines.iter().copied().map(Some).collect();
+    let mut cur_text = text.to_string();
+
+    for (idx, raw) in lines.iter().enumerate() {
+        let t = raw.trim();
+        if !t.starts_with("#include ") && !t.starts_with("#include\t") {
+            continue;
+        }
+        // Skip X-macros (.inc/.def) and TU's own matching main header.
+        let lower = t.to_ascii_lowercase();
+        if lower.contains(".inc") || lower.contains(".def") {
+            continue;
+        }
+        if !file_stem.is_empty() && t.contains('"') {
+            let inner = t.split('"').nth(1).unwrap_or("");
+            let hstem = inner
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(inner)
+                .rsplit_once('.')
+                .map(|(s, _)| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if hstem == file_stem {
+                continue;
+            }
+        }
+        cur_lines[idx] = None;
+        let mut trial = String::with_capacity(cur_text.len());
+        for l in cur_lines.iter().flatten() {
+            trial.push_str(l);
+            trial.push('\n');
+        }
+        let vr = verify_refactor_with_clang(ws, file, &cur_text, &trial);
+        if vr.passed {
+            removed_lines.push(idx);
+            cur_text = trial;
+        } else {
+            cur_lines[idx] = Some(*raw);
+        }
+    }
+    if removed_lines.is_empty() {
+        return None;
+    }
+    let edits: Vec<TextEdit> = removed_lines
+        .iter()
+        .map(|&ln| TextEdit {
+            file: file.to_string(),
+            start_line: ln,
+            start_col: 0,
+            end_line: if ln + 1 < lines.len() { ln + 1 } else { ln },
+            end_col: if ln + 1 < lines.len() { 0 } else { lines[ln].len() },
+            new_text: String::new(),
+        })
+        .collect();
+    Some(RefactorAction {
+        title: format!("Kaon: Prune {} unused `#include`(s) (Clang-verified)", removed_lines.len()),
+        kind: "source.organizeImports.prune_includes",
+        edits,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 14. Cross-TU Atomic Refactoring Verification
+// ---------------------------------------------------------------------------
+
+/// Verifies a refactoring edit against Clang for `file` AND, when `file` is a header,
+/// checks up to 6 direct workspace includers (`ws.header_includers`) so header edits
+/// cannot silently break downstream translation units.
+pub fn verify_refactor_cross_tu(
+    ws: &CppWorkspaceIndex,
+    file: &str,
+    before: &str,
+    after: &str,
+) -> VerifyResult {
+    let mut vr = verify_refactor_with_clang(ws, file, before, after);
+    if !vr.passed {
+        return vr;
+    }
+    let norm = crate::util::normalize(&crate::util::slashes(file));
+    let base_name = norm.rsplit('/').next().unwrap_or(&norm).to_ascii_lowercase();
+    let mut inc_set: Vec<String> = ws
+        .header_includers
+        .get(&norm)
+        .cloned()
+        .unwrap_or_default();
+    if inc_set.is_empty() {
+        for (fpath, fidx) in &ws.files {
+            if fidx.includes.iter().any(|inc| {
+                inc.resolved
+                    .as_deref()
+                    .is_some_and(|r| crate::util::normalize(&crate::util::slashes(r)).eq_ignore_ascii_case(&norm))
+                    || inc.header.rsplit(['/', '\\']).next().unwrap_or(&inc.header).eq_ignore_ascii_case(&base_name)
+            }) {
+                inc_set.push(fpath.clone());
+            }
+        }
+    }
+    let includers: Vec<String> = inc_set
+        .into_iter()
+        .filter(|p| !crate::util::normalize(&crate::util::slashes(p)).eq_ignore_ascii_case(&norm))
+        .take(6)
+        .collect();
+    if includers.is_empty() {
+        return vr;
+    }
+
+    let mut baselines: Vec<(String, String, HashSet<String>)> = Vec::new();
+    for inc in &includers {
+        let Ok(inc_text) = std::fs::read_to_string(inc) else { continue };
+        let diags = crate::lsp::check_syntax(inc, &inc_text, ws).ok().flatten().unwrap_or_default();
+        let errs: HashSet<String> = diags
+            .iter()
+            .filter(|d| d["severity"].as_u64() == Some(1))
+            .filter_map(|d| d["message"].as_str().map(String::from))
+            .collect();
+        baselines.push((inc.clone(), inc_text, errs));
+    }
+
+    let orig_disk = std::fs::read_to_string(file).ok();
+    if std::fs::write(file, after).is_ok() {
+        for (inc, inc_text, base_errs) in &baselines {
+            let after_diags = crate::lsp::check_syntax(inc, inc_text, ws).ok().flatten().unwrap_or_default();
+            for d in &after_diags {
+                if d["severity"].as_u64() == Some(1) {
+                    if let Some(m) = d["message"].as_str() {
+                        if !base_errs.contains(m) {
+                            vr.passed = false;
+                            vr.after_errors += 1;
+                            vr.new_messages.push(format!("[includer {inc}] {m}"));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(orig) = orig_disk {
+            let _ = std::fs::write(file, orig);
+        }
+    }
+    vr
+}
+
+// ---------------------------------------------------------------------------
+// 15. Godot `_bind_methods()` / `ADD_PROPERTY` Consistency Checker
+// ---------------------------------------------------------------------------
+
+/// Checks a Godot C++ source/header for unbound `ADD_PROPERTY` getter/setter method names.
+pub fn check_godot_bind_consistency(text: &str) -> Vec<String> {
+    let mut bound: HashSet<String> = HashSet::new();
+    let mut rest = text;
+    while let Some(pos) = rest.find("D_METHOD(") {
+        let after = &rest[pos + "D_METHOD(".len()..];
+        if let Some(q1) = after.find('"') {
+            if let Some(q2) = after[q1 + 1..].find('"') {
+                let m = &after[q1 + 1..q1 + 1 + q2];
+                if !m.is_empty() {
+                    bound.insert(m.to_string());
+                }
+            }
+        }
+        rest = after;
+    }
+
+    let mut warnings = Vec::new();
+    let mut scan = text;
+    while let Some(pos) = scan.find("ADD_PROPERTY(") {
+        let after = &scan[pos + "ADD_PROPERTY(".len()..];
+        let end = after.find(';').unwrap_or(after.len());
+        let stmt = &after[..end];
+        let mut lits = Vec::new();
+        let mut s = stmt;
+        while let Some(q1) = s.find('"') {
+            if let Some(q2) = s[q1 + 1..].find('"') {
+                lits.push(&s[q1 + 1..q1 + 1 + q2]);
+                s = &s[q1 + 1 + q2 + 1..];
+            } else {
+                break;
+            }
+        }
+        if lits.len() >= 3 {
+            let setter = lits[lits.len() - 2];
+            let getter = lits[lits.len() - 1];
+            if !setter.is_empty() && !bound.contains(setter) {
+                warnings.push(format!("ADD_PROPERTY setter `{setter}` is not bound via `D_METHOD(\"{setter}\", ...)`"));
+            }
+            if !getter.is_empty() && !bound.contains(getter) {
+                warnings.push(format!("ADD_PROPERTY getter `{getter}` is not bound via `D_METHOD(\"{getter}\", ...)`"));
+            }
+        }
+        scan = &after[end..];
+    }
+    warnings
+}
+
 /// Collects all applicable interactive refactoring actions for an LSP `codeAction` range.
 pub fn collect_refactor_actions(
     ws: &CppWorkspaceIndex,
@@ -1609,6 +1819,11 @@ pub fn collect_refactor_actions(
     }
     if sl <= 2 {
         if let Some(a) = modernize_header_guard(file, text) {
+            actions.push(a);
+        }
+    }
+    if text.lines().nth(sl).is_some_and(|l| l.trim_start().starts_with("#include")) {
+        if let Some(a) = prune_unused_includes(ws, file, text) {
             actions.push(a);
         }
     }
@@ -1802,5 +2017,43 @@ int compute(int scale) {
         let gd_ai = auto_include_for_diagnostics("m.h", gd_missing, &["unknown type name 'Vector3'".into()]);
         assert_eq!(gd_ai.len(), 1);
         assert!(apply_text_edits(gd_missing, &gd_ai[0].edits).starts_with("#include \"core/math/vector3.h\"\n"));
+
+        // 9. Godot ADD_PROPERTY consistency checker
+        let gd_props = "ClassDB::bind_method(D_METHOD(\"get_rpm\"), &V::get_rpm);\nADD_PROPERTY(PropertyInfo(Variant::FLOAT, \"rpm\"), \"set_rpm\", \"get_rpm\");\n";
+        let warns = check_godot_bind_consistency(gd_props);
+        assert_eq!(warns.len(), 1, "warns: {:?}", warns);
+        assert!(warns[0].contains("set_rpm"));
+
+        // 10. Clang-verified unused #include pruning + cross-TU atomic verification
+        if crate::clang_sema::ClangToolchain::discover().clang_pp.is_some() {
+            let dir = normalize(&slashes(&format!(
+                "{}/kaon_prune_xtu_{}",
+                std::env::temp_dir().display(),
+                std::process::id()
+            )));
+            let _ = fs::remove_dir_all(&dir);
+            let _ = mkdir(&dir);
+            let used_h = join(&dir, "used.hpp");
+            let unused_h = join(&dir, "unused.hpp");
+            let main_c = join(&dir, "main.cpp");
+            fs::write(&used_h, "#pragma once\ninline int used_fn() { return 42; }\n").unwrap();
+            fs::write(&unused_h, "#pragma once\ninline int unused_fn() { return 99; }\n").unwrap();
+            let main_src = "#include \"used.hpp\"\n#include \"unused.hpp\"\nint main() { return used_fn(); }\n";
+            fs::write(&main_c, main_src).unwrap();
+
+            let mut ws2 = CppWorkspaceIndex::new(&dir);
+            ws2.index_workspace();
+            let pruned = prune_unused_includes(&ws2, &main_c, main_src).expect("prune unused include");
+            let out_p = apply_text_edits(main_src, &pruned.edits);
+            assert!(out_p.contains("#include \"used.hpp\""), "out_p:\n{out_p}");
+            assert!(!out_p.contains("#include \"unused.hpp\""), "out_p:\n{out_p}");
+
+            // Breaking used.hpp must be caught by cross-TU verification on main.cpp!
+            let orig_used = "#pragma once\ninline int used_fn() { return 42; }\n";
+            let broken_used = "#pragma once\ninline int renamed_fn() { return 42; }\n";
+            let xtu = verify_refactor_cross_tu(&ws2, &used_h, orig_used, broken_used);
+            assert!(!xtu.passed, "cross-TU verify must catch broken includer main.cpp: {:?}", xtu);
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }

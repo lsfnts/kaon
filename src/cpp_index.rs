@@ -1897,6 +1897,23 @@ pub fn index_cpp_text(file: &str, text: &str, include_dirs: &[String], root: &st
             if is_def {
                 entered_scope = Some((None, idx));
             }
+        } else if let Some(rest) = code.strip_prefix("GDCLASS(") {
+            if let Some(inner) = rest.split(')').next() {
+                let mut parts = inner.split(',');
+                let derived = parts.next().map(str::trim).unwrap_or("");
+                let base = parts.next().map(str::trim).unwrap_or("");
+                if !derived.is_empty() && !base.is_empty() {
+                    if let Some(sym) = symbols
+                        .iter_mut()
+                        .rev()
+                        .find(|s| (s.kind == SYM_CLASS || s.kind == SYM_STRUCT) && s.name == derived)
+                    {
+                        if !sym.base_types.iter().any(|b| b == base) {
+                            sym.base_types.push(base.to_string());
+                        }
+                    }
+                }
+            }
         }
 
         let (opens, closes) = count_braces(code);
@@ -2256,6 +2273,148 @@ fn scan_ident_refs(file: &str, text: &str, ident: &str, out: &mut Vec<(String, u
     }
 }
 
+// ---------------------------------------------------------------------------
+// Workspace Call-Graph Effect Analysis (`allocates`, `throws`, `locks`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FunctionEffects {
+    pub name: String,
+    pub qualified: String,
+    pub file: String,
+    pub line: usize,
+    pub allocates: bool,
+    pub throws: bool,
+    pub locks: bool,
+    pub via: Vec<String>,
+}
+
+impl CppWorkspaceIndex {
+    /// Transitively propagates `allocates`, `throws`, and `locks` across the workspace call graph,
+    /// returning per-function effect summaries for all functions/methods defined in `file_path`.
+    pub fn analyze_effects(&self, file_path: &str) -> Vec<FunctionEffects> {
+        let norm_target = normalize(&slashes(file_path));
+        let mut direct: HashMap<String, (bool, bool, bool)> = HashMap::new(); // fn_name -> (alloc, throw, lock)
+        let mut callees: HashMap<String, Vec<String>> = HashMap::new();
+        let mut defs_in_target: Vec<(String, String, usize)> = Vec::new();
+
+        for (fpath, fidx) in &self.files {
+            let Ok(text) = fs::read_to_string(fpath) else { continue };
+            let lines: Vec<&str> = text.lines().collect();
+            for sym in &fidx.symbols {
+                if (sym.kind != SYM_FUNCTION && sym.kind != SYM_METHOD) || !sym.is_definition {
+                    continue;
+                }
+                let end_ln = sym.body_end_line.min(lines.len().saturating_sub(1));
+                if sym.line > end_ln {
+                    continue;
+                }
+                let body = lines[sym.line..=end_ln].join("\n");
+                let alloc = body.contains("new ")
+                    || body.contains("new[")
+                    || body.contains("malloc(")
+                    || body.contains("calloc(")
+                    || body.contains("realloc(")
+                    || body.contains("make_unique")
+                    || body.contains("make_shared")
+                    || body.contains("memnew")
+                    || body.contains("push_back(")
+                    || body.contains("emplace_back(");
+                let thrw = body.contains("throw ") || body.contains("throw;");
+                let lck = body.contains("lock_guard")
+                    || body.contains("unique_lock")
+                    || body.contains("scoped_lock")
+                    || body.contains(".lock(");
+
+                let e = direct.entry(sym.name.clone()).or_insert((false, false, false));
+                e.0 |= alloc;
+                e.1 |= thrw;
+                e.2 |= lck;
+
+                // Extract identifier calls `ident(` in body
+                let mut calls = Vec::new();
+                let bytes = body.as_bytes();
+                let mut i = 0;
+                while i < bytes.len() {
+                    if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+                        let st = i;
+                        while i < bytes.len() && is_ident_byte(bytes[i]) {
+                            i += 1;
+                        }
+                        let ident = &body[st..i];
+                        let mut k = i;
+                        while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                            k += 1;
+                        }
+                        if k < bytes.len() && bytes[k] == b'(' && ident != sym.name {
+                            if !matches!(ident, "if" | "for" | "while" | "switch" | "catch" | "return" | "sizeof") {
+                                calls.push(ident.to_string());
+                            }
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                calls.sort();
+                calls.dedup();
+                callees.entry(sym.name.clone()).or_default().extend(calls);
+
+                if normalize(&slashes(fpath)) == norm_target {
+                    defs_in_target.push((sym.name.clone(), sym.qualified.clone(), sym.line));
+                }
+            }
+        }
+
+        // Fixed-point transitive closure over workspace call graph
+        let mut eff = direct.clone();
+        let mut via_map: HashMap<String, Vec<String>> = HashMap::new();
+        for _ in 0..16 {
+            let mut changed = false;
+            for (caller, kids) in &callees {
+                let mut cur = eff.get(caller).copied().unwrap_or((false, false, false));
+                for kid in kids {
+                    if let Some(&ke) = eff.get(kid) {
+                        let before = cur;
+                        cur.0 |= ke.0;
+                        cur.1 |= ke.1;
+                        cur.2 |= ke.2;
+                        if cur != before {
+                            changed = true;
+                            let v = via_map.entry(caller.clone()).or_default();
+                            if !v.contains(kid) {
+                                v.push(kid.clone());
+                            }
+                        }
+                    }
+                }
+                eff.insert(caller.clone(), cur);
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        defs_in_target.sort_by_key(|d| d.2);
+        defs_in_target
+            .into_iter()
+            .map(|(name, qualified, line)| {
+                let (allocates, throws, locks) = eff.get(&name).copied().unwrap_or((false, false, false));
+                let via = via_map.get(&name).cloned().unwrap_or_default();
+                FunctionEffects {
+                    name,
+                    qualified,
+                    file: norm_target.clone(),
+                    line,
+                    allocates,
+                    throws,
+                    locks,
+                    via,
+                }
+            })
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2384,6 +2543,44 @@ int add(int a, int b) {
             ws.rebuild_derived_maps();
             assert_eq!(now, show(&ws), "{file}: {text}");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gdclass_and_call_graph_effects() {
+        let dir = normalize(&slashes(&std::env::temp_dir().join(format!("kaon-eff-{}", std::process::id())).to_string_lossy()));
+        let _ = fs::remove_dir_all(&dir);
+        mkdir(&dir).unwrap();
+        let hdr = join(&dir, "player.hpp");
+        fs::write(
+            &hdr,
+            "class Player : public Node3D {\n  GDCLASS(Player, Node3D)\n};\nclass CustomRes {\n  GDCLASS(CustomRes, Resource)\n};\n",
+        )
+        .unwrap();
+        let cpp = join(&dir, "sim.cpp");
+        fs::write(
+            &cpp,
+            "\
+void leaf_alloc() { auto p = std::make_unique<int>(1); }
+void leaf_lock() { std::lock_guard<std::mutex> g(m); }
+void mid_step() { leaf_alloc(); leaf_lock(); }
+void outer_tick() { mid_step(); }
+int pure_add(int a, int b) { return a + b; }
+",
+        )
+        .unwrap();
+        let mut ws = CppWorkspaceIndex::new(&dir);
+        ws.index_workspace();
+        let fidx = ws.files.get(&hdr).expect("player.hpp indexed");
+        let cres = fidx.symbols.iter().find(|s| s.name == "CustomRes").expect("CustomRes");
+        assert!(cres.base_types.iter().any(|b| b == "Resource"), "base_types: {:?}", cres.base_types);
+
+        let effects = ws.analyze_effects(&cpp);
+        let outer = effects.iter().find(|e| e.name == "outer_tick").expect("outer_tick");
+        assert!(outer.allocates && outer.locks && !outer.throws, "outer: {:?}", outer);
+        assert!(outer.via.iter().any(|v| v == "mid_step"), "via: {:?}", outer.via);
+        let pure = effects.iter().find(|e| e.name == "pure_add").expect("pure_add");
+        assert!(!pure.allocates && !pure.locks && !pure.throws);
         let _ = fs::remove_dir_all(&dir);
     }
 
