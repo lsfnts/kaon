@@ -86,6 +86,8 @@ This works as with SCons: there is no step to set anything up, and what you don'
   buildtype = 'debugoptimized'
   ```
 - `test`, `watch`, `clean`, `graph`, `doctor` and so on take the same options, to say which build they are about.
+- `kaon TARGET` builds only that: a file (`sub/app.exe`), or the name in the build file (`app`, or `sub/app` if there are
+  several).
 - Folders inside of the project work too. `-C FOLDER`, or being in a build folder, uses that one. Cross builds need
   `kaon setup --cross-file`.
 
@@ -114,6 +116,27 @@ b_lto = true
 
 `kaon setup --profile NAME BUILD_FOLDER` uses one for a build folder of your own. Options that the folder was given with
 `-D` count more. `--wipe` forgets those.
+
+### Comparing with other versions
+
+To benchmark a new algorithm against the old one, keep the programs of both:
+
+```
+kaon profile=release --save before      # what is there now, in build/saved/before
+kaon profile=release --rev HEAD~3       # an older commit, in build/saved/COMMIT
+kaon profile=release --rev v1.2 --save old app.exe   # only one program, in build/saved/old
+kaon profile=release --save D:/bench/new             # anything with a / is a path
+kaon test --benchmark --rev v1.2        # the benchmarks of the project itself, as they were then
+```
+
+- `--rev` takes any commit, branch or tag, and doesn't touch the checkout or the index: uncommitted work stays as it is.
+  The files are in `build/commits`, each with its own build folders, so building one again is quick. That folder can be
+  removed at any time.
+- Options, profiles and `custom.ini` are those of today, so that only the code differs.
+- Submodules are taken at the commit that belongs to the version, if they are checked out. Subprojects that git doesn't
+  know, such as downloaded ones, are used as they are now.
+- Programs and shared libraries are saved, in the same places as in the build folder. On Windows, the libraries are
+  also next to each program. Other files that the programs read aren't copied. Saving under a name again replaces it.
 
 ## Embedded Lithify compiler cache
 
@@ -160,6 +183,7 @@ set the project up with both, with the same options, and run `tools/compare.py M
 | File | |
 |---|---|
 | `src/project.rs` | finds the build folder for a command given in the project's folder |
+| `src/versions.rs` | `--rev` and `--save`: programs of other versions, to compare with |
 | `src/profile.rs` | build profiles: the built-in ones, and what those of a project start from |
 | `src/parse.rs` | the language: words, expressions, statements |
 | `src/interp.rs` | runs it: variables, operators, methods of values |

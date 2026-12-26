@@ -387,6 +387,104 @@ fn kaon_files() {
     assert!(p.kaon(&["setup", "build"], &[]).1.contains("`kaon` can't be assigned"));
 }
 
+/// `--rev` and `--save`: programs of other versions, next to those of today.
+#[test]
+fn other_versions() {
+    if !can_build() || !has("git") {
+        return;
+    }
+    let build = "project('versions', 'c')\nlib = shared_library('part', 'lib/part.c')\n\
+                 exe = executable('app', 'main.c', link_with: lib)\nexecutable('other', 'other.c')\ntest('t', exe)\n";
+    let part = |n: u8| {
+        let export = "#ifdef _WIN32\n__declspec(dllexport)\n#endif\n";
+        format!("{export}int part(void) {{ return {n}; }}\n")
+    };
+    let main = "#include <stdio.h>\nint part(void);\nint main(void) { printf(\"%d\\n\", part()); return 0; }\n";
+    let p = Project::new(
+        "other versions",
+        // The project is not at the top of the repository.
+        &[
+            ("code/meson.build", build),
+            ("code/lib/part.c", &part(1)),
+            ("code/main.c", main),
+            ("code/other.c", "int main(void) { return 0; }\n"),
+        ],
+    );
+    let git = |dir: &str, args: &[&str]| {
+        let user = ["-c", "user.name=t", "-c", "user.email=t@localhost", "-c", "commit.gpgsign=false"];
+        let o = Command::new("git").args(user).args(args).current_dir(p.dir.join(dir)).output().unwrap();
+        assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    };
+    git(".", &["init", "-q"]);
+    git(".", &["add", "code"]);
+    git(".", &["commit", "-q", "-m", "one"]);
+    p.write("code/lib/part.c", &part(2));
+    git(".", &["commit", "-q", "-a", "-m", "two"]);
+    // Neither committed, nor known to the first commit.
+    p.write("code/lib/part.c", &part(3));
+    p.write("code/profiles/fast.ini", "[built-in options]\noptimization = '2'\n");
+    let before = git(".", &["status", "--porcelain"]);
+
+    let code = p.dir.join("code");
+    let ok = |args: &[&str]| {
+        let (ok, out) = kaon(&code, args, &[]);
+        assert!(ok, "kaon {args:?} failed:\n{out}");
+        out
+    };
+    let exe = |name: &str| format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    let says = |folder: &Path| {
+        let o = Command::new(folder.join(exe("app"))).output().unwrap();
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    };
+    let saved = code.join("build/saved");
+    ok(&["--save", "now"]);
+    ok(&["--rev", "HEAD~1", "--save=old", "profile=fast"]);
+    ok(&["--rev", "HEAD"]);
+    let short = &git(".", &["rev-parse", "HEAD"])[..10];
+    assert_eq!([says(&saved.join("now")), says(&saved.join("old")), says(&saved.join(short))], ["3", "1", "2"]);
+    assert!(saved.join("old").join(exe("other")).exists());
+
+    // Only one program, in another folder. What was built is still there.
+    let out = ok(&["--rev", "HEAD~1", "profile=fast", "--save", "../bench/x", &exe("app")]);
+    assert!(out.contains("no work to do"), "{out}");
+    assert_eq!(says(&p.dir.join("bench/x")), "1");
+    assert!(!p.dir.join("bench/x").join(exe("other")).exists());
+    std::fs::remove_dir_all(p.dir.join("bench")).unwrap();
+
+    let out = ok(&["test", "-v", "--rev", "HEAD~1"]);
+    assert!(out.lines().any(|l| l == "1"), "{out}");
+    // Later builds don't change what was saved, and git sees nothing of all this.
+    p.write("code/lib/part.c", &part(4));
+    ok(&[]);
+    assert_eq!(says(&saved.join("now")), "3");
+    assert_eq!(git(".", &["status", "--porcelain"]), before);
+
+    for (args, what) in [
+        (&["--rev", "nothing"][..], "there is no commit `nothing`"),
+        (&["--rev", "HEAD", "-C", "build/default"], "without -C"),
+        (&["--save", "build/default"], "the build folder itself"),
+        (&["--save"], "--save needs a value"),
+    ] {
+        let (ok, out) = kaon(&code, args, &[]);
+        assert!(!ok && out.contains(what), "{args:?}: {out}");
+    }
+
+    // A submodule has the files of the version that belongs to the commit.
+    p.write("sub/value.h", "#define VALUE 10\n");
+    git("sub", &["init", "-q"]);
+    git("sub", &["add", "."]);
+    git("sub", &["commit", "-q", "-m", "ten"]);
+    p.write("code/lib/part.c", &("#include \"../../sub/value.h\"\n".to_string() + &part(5).replace('5', "VALUE")));
+    git(".", &["add", "sub", "code/lib"]);
+    git(".", &["commit", "-q", "-m", "with a submodule"]);
+    p.write("sub/value.h", "#define VALUE 20\n");
+    git("sub", &["commit", "-q", "-a", "-m", "twenty"]);
+    ok(&["--rev", "HEAD", "--save", "ten"]);
+    ok(&["--save", "twenty"]);
+    assert_eq!([says(&saved.join("ten")), says(&saved.join("twenty"))], ["10", "20"]);
+}
+
 /// Building from the project's folder, without naming a build folder.
 #[test]
 fn from_project_folder() {
@@ -1126,6 +1224,46 @@ executable('use_both', 'main.c', link_with: [bl, auto_b])
     let b_compiles = build.lines().filter(|l| l.contains(": c_COMPILER ") && l.contains("b.c")).count();
     assert_eq!(a_compiles, 1, "expected 1 compile edge for a.c (shared objects), got {a_compiles}:\n{build}");
     assert_eq!(b_compiles, 1, "expected 1 compile edge for b.c (shared objects), got {b_compiles}:\n{build}");
+}
+
+/// Targets can be given by their name in the build file, not only by their output.
+#[test]
+fn targets_by_name() {
+    if !can_build() {
+        return;
+    }
+    let p = Project::new(
+        "targets by name",
+        &[
+            (
+                "meson.build",
+                "project('names', 'c')\nexecutable('app', 'main.c')\nboth_libraries('twice', 'lib.c')\n\
+                 custom_target('text', output: 'text.txt', input: 'lib.c', command: [find_program('python3', 'python'),\n  \
+                 '-c', 'import shutil, sys; shutil.copy(*sys.argv[1:])', '@INPUT@', '@OUTPUT@'])\nsubdir('sub')\n",
+            ),
+            ("sub/meson.build", "executable('inner', '../main.c')\nexecutable('app', '../main.c')\n"),
+            ("lib.c", "int lib(void) { return 1; }\n"),
+            ("main.c", "int main(void) { return 0; }\n"),
+        ],
+    );
+    let dir = p.dir.join("build/default");
+    let exe = |name: &str| dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    assert_eq!(count(&p.ok(&["inner"]), "Linking"), 1);
+    assert!(exe("sub/inner").exists() && !exe("app").exists());
+    p.ok(&["text"]);
+    assert!(dir.join("text.txt").exists() && !exe("sub/app").exists());
+    p.ok(&["sub/app"]);
+    assert!(exe("sub/app").exists() && !exe("app").exists());
+    assert!(p.ok(&["inner", "sub/inner"]).contains("no work to do"));
+
+    let (ok, out) = p.kaon(&["twice"], &[]);
+    assert!(!ok && out.contains("`twice` can be several targets: ") && out.contains("libtwice.a"), "{out}");
+    let (ok, out) = p.kaon(&["nothing"], &[]);
+    assert!(!ok && out.contains("unknown target `nothing`"), "{out}");
+
+    p.ok(&["sub/inner", "--save", "one"]);
+    let saved = p.dir.join("build/saved/one/sub");
+    assert!(saved.join(exe("inner").file_name().unwrap()).exists() && !saved.join(exe("app").file_name().unwrap()).exists());
 }
 
 #[test]

@@ -216,10 +216,36 @@ pub fn write_metadata(i: &Interp, objects: &HashMap<*const Target, Rc<Vec<String
     Ok(())
 }
 
-fn load_introspect(build: &str) -> Result<Json, String> {
+pub fn load_introspect(build: &str) -> Result<Json, String> {
     let p = join(build, "kaon-private/introspect.json");
     let text = read(&p).map_err(|_| format!("{build} isn't a configured Kaon build folder"))?;
     json::from_str(&text).map_err(|e| format!("{p}: {e}"))
+}
+
+/// Whether someone can mean this target with `wanted`: its first output, its name in the build file, or that with the
+/// folder of the build file in front.
+pub fn is_named(target: &Json, wanted: &str) -> bool {
+    let s = |k: &str| target[k].as_str().unwrap_or_default();
+    wanted == s("id") || wanted == s("name") || !s("subdir").is_empty() && wanted == join(s("subdir"), s("name"))
+}
+
+/// The first output of the target called `wanted`. Several can have the same name, as a library that is built both ways.
+pub fn output_named(build: &str, wanted: &str) -> Result<String, String> {
+    let unknown = || format!("unknown target `{wanted}`");
+    let meta = load_introspect(build).map_err(|_| unknown())?;
+    let mut found: Vec<&str> = ["targets", "custom_targets"]
+        .iter()
+        .flat_map(|k| meta[*k].as_array().into_iter().flatten())
+        .filter(|t| is_named(t, wanted))
+        .filter_map(|t| t["id"].as_str())
+        .collect();
+    found.sort_unstable();
+    found.dedup();
+    match found[..] {
+        [] => Err(unknown()),
+        [one] => Ok(one.to_string()),
+        _ => Err(format!("`{wanted}` can be several targets: {}", found.join(", "))),
+    }
 }
 
 fn load_options(build: &str) -> Json {

@@ -32,6 +32,7 @@ mod value;
 mod versions;
 mod watch_os;
 mod worker;
+mod xclang;
 
 use interp::Interp;
 use json::Value as Json;
@@ -88,6 +89,7 @@ With build folders of your own:
        kaon inspect <FILE> [--json]
        kaon command [FILE | --configs | --switch NAME] [SOURCE_DIR] [--json]
        kaon scan [SOURCE_DIR] [--json]
+       kaon toolchain <xclang --target TRIPLE [options] | info [--json]>
 
 setup options:
   -Doption=value         set an option of the project, or a built-in one
@@ -136,7 +138,7 @@ fn main() -> ExitCode {
 
 fn dispatch(args: &[String]) -> Result<u8, String> {
     // These don't work on a build folder that could be found here.
-    let others = ["setup", "diff", "fmt", "cache", "lsif", "lsp", "index", "query", "refactor", "lint", "modularize", "inspect", "command", "scan", "profiles", "regenerate", "exec", "copy", "--version", "-V", "--help", "-h", "help"];
+    let others = ["setup", "diff", "fmt", "cache", "lsif", "lsp", "index", "query", "refactor", "lint", "modularize", "inspect", "command", "scan", "toolchain", "profiles", "regenerate", "exec", "copy", "--version", "-V", "--help", "-h", "help"];
     if args.first().is_some_and(|a| others.contains(&a.as_str())) {
         return command(args);
     }
@@ -173,6 +175,7 @@ fn command(args: &[String]) -> Result<u8, String> {
         Some("inspect") => clice_cli::inspect_cmd(&args[1..]),
         Some("command") => clice_cli::command_cmd(&args[1..]),
         Some("scan") => clice_cli::scan_cmd(&args[1..]),
+        Some("toolchain") => xclang::toolchain_cmd(&args[1..]),
         Some("profiles") => profile::list(&args[1..]),
         Some("regenerate") if args.len() == 2 => {
             let build = absolute(&args[1]);

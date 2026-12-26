@@ -1513,7 +1513,7 @@ fn wrap(
     out
 }
 
-fn git(src_dir: &str, args: &[&str]) -> Result<String, String> {
+pub fn git(src_dir: &str, args: &[&str]) -> Result<String, String> {
     let out = std::process::Command::new("git")
         .arg("-C")
         .arg(src_dir)
