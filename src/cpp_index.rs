@@ -7,10 +7,13 @@ use crate::cas::{CompressionProfile, decode_kcas, encode_kcas_profile, khash64};
 use crate::fmt::is_cpp_file;
 use crate::json;
 use crate::json::Value as Json;
+use crate::live::timed;
 use crate::util::{dirname, is_file, join, mkdir, normalize, slashes};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, SystemTime};
 
 /// LSP SymbolKind numeric codes.
 pub const SYM_MODULE: i64 = 2;
@@ -108,6 +111,14 @@ pub struct FileIndex {
     pub module_imports: Vec<ModuleImportRef>,
 }
 
+impl FileIndex {
+    /// The module, or part of one, that others get by importing it.
+    pub fn provides(&self) -> Option<&String> {
+        let is_exported = || self.symbols.iter().any(|s| s.kind == SYM_MODULE && s.is_definition);
+        self.module_name.as_ref().filter(|m| m.contains(':') || is_exported())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct FoldingRange {
     pub start_line: usize,
@@ -133,6 +144,8 @@ pub struct IndexStats {
     pub total_modules: usize,
     pub persisted_bytes: usize,
     pub index_path: String,
+    /// Whether the saved index was up to date.
+    pub is_saved: bool,
 }
 
 #[derive(Default)]
@@ -158,9 +171,175 @@ pub struct CppWorkspaceIndex {
     pub indexed: bool,
 }
 
-fn path_key(p: &str) -> String {
+/// At the start of a saved index, with the version of its format.
+const INDEX_MAGIC: &[u8] = b"KIDX3\n";
+
+/// Compresses what `pack` gave, and writes it. Returns the size.
+pub fn save_packed(path: &str, packed: &[u8]) -> Result<usize, String> {
+    let parent = dirname(path);
+    if !parent.is_empty() {
+        let _ = mkdir(parent);
+    }
+    let encoded = timed("compressing the index", || encode_kcas_profile(packed, CompressionProfile::Deep));
+    let tmp = format!("{path}.tmp.{}", std::process::id());
+    fs::write(&tmp, &encoded).map_err(|e| format!("write {tmp}: {e}"))?;
+    let _ = fs::rename(&tmp, path);
+    let _ = fs::remove_file(&tmp);
+    Ok(encoded.len())
+}
+
+/// Writes numbers, 7 bits at a time, and texts after their lengths.
+struct Packer(Vec<u8>);
+
+impl Packer {
+    fn number(&mut self, mut n: usize) {
+        while n > 0x7f {
+            self.0.push(n as u8 | 0x80);
+            n >>= 7;
+        }
+        self.0.push(n as u8);
+    }
+
+    fn text(&mut self, s: &str) {
+        self.number(s.len());
+        self.0.extend_from_slice(s.as_bytes());
+    }
+
+    fn list(&mut self, l: &[String]) {
+        self.number(l.len());
+        l.iter().for_each(|s| self.text(s));
+    }
+}
+
+/// Reads that again. Everything is `None` if it doesn't fit.
+struct Unpacker<'a>(&'a [u8]);
+
+impl Unpacker<'_> {
+    fn number(&mut self) -> Option<usize> {
+        let mut n = 0;
+        for shift in (0..usize::BITS).step_by(7) {
+            let (&b, rest) = self.0.split_first()?;
+            self.0 = rest;
+            n |= usize::from(b & 0x7f) << shift;
+            if b < 0x80 {
+                return Some(n);
+            }
+        }
+        None
+    }
+
+    fn text(&mut self) -> Option<String> {
+        let n = self.number()?;
+        let (s, rest) = self.0.split_at_checked(n)?;
+        self.0 = rest;
+        std::str::from_utf8(s).ok().map(String::from)
+    }
+
+    fn many<T>(&mut self, mut one: impl FnMut(&mut Self) -> Option<T>) -> Option<Vec<T>> {
+        (0..self.number()?).map(|_| one(self)).collect()
+    }
+
+    fn files(&mut self) -> Option<HashMap<String, FileIndex>> {
+        let all = self.many(|r| {
+            let file = r.text()?;
+            let (hash, rest) = r.0.split_at_checked(8)?;
+            r.0 = rest;
+            let content_hash = u64::from_le_bytes(hash.try_into().ok()?);
+            let module_name = r.text().map(|m| Some(m).filter(|m| !m.is_empty()))?;
+            let symbols = r.many(|r| {
+                let (name, qualified) = (r.text()?, r.text()?);
+                Some(CppSymbol {
+                    qualified: if qualified.is_empty() { name.clone() } else { qualified },
+                    name,
+                    file: file.clone(),
+                    kind: r.number()? as i64,
+                    line: r.number()?,
+                    col: r.number()?,
+                    end_col: r.number()?,
+                    body_end_line: r.number()?,
+                    is_definition: r.number()? != 0,
+                    signature: r.text()?,
+                    doc: r.text()?,
+                    base_types: r.many(Self::text)?,
+                    params: r.many(Self::text)?,
+                })
+            })?;
+            let includes = r.many(|r| {
+                Some(IncludeRef {
+                    line: r.number()?,
+                    header: r.text()?,
+                    is_system: r.number()? != 0,
+                    resolved: r.text().map(|p| Some(p).filter(|p| !p.is_empty()))?,
+                })
+            })?;
+            let module_imports = r.many(|r| {
+                Some(ModuleImportRef { line: r.number()?, module_name: r.text()?, is_export: r.number()? != 0, resolved: None })
+            })?;
+            Some((file, FileIndex { content_hash, module_name, symbols, includes, module_imports }))
+        })?;
+        Some(all.into_iter().collect())
+    }
+}
+
+pub fn path_key(p: &str) -> String {
     let n = normalize(&slashes(p));
     if cfg!(windows) { n.to_ascii_lowercase() } else { n }
+}
+
+/// A file as an editor has it.
+#[derive(Clone)]
+pub struct OpenFile {
+    pub path: String,
+    pub text: Arc<str>,
+    pub hash: u64,
+}
+
+/// All open files of an editor, by `path_key`.
+pub type Open = HashMap<String, OpenFile>;
+
+impl OpenFile {
+    pub fn new(path: &str, text: &Arc<str>) -> OpenFile {
+        OpenFile { path: path.into(), text: text.clone(), hash: text_hash(text.as_bytes()) }
+    }
+
+    /// Whether the file on disk is the same.
+    pub fn is_saved(&self) -> bool {
+        file_hash(&self.path) == Some(self.hash)
+    }
+}
+
+/// What a file depends on.
+pub struct Uses {
+    pub stamp: u64,
+    /// Those of them that are open.
+    pub open: Vec<String>,
+}
+
+/// How a line ends doesn't count, as some editors change that.
+fn text_hash(text: &[u8]) -> u64 {
+    if text.contains(&b'\r') {
+        return khash64(&text.iter().copied().filter(|b| *b != b'\r').collect::<Vec<u8>>());
+    }
+    khash64(text)
+}
+
+/// The same of a file on disk, which is only read again if its size or time changed.
+pub fn file_hash(path: &str) -> Option<u64> {
+    type Known = HashMap<String, (u64, SystemTime, u64)>;
+    static KNOWN: LazyLock<Mutex<Known>> = LazyLock::new(Mutex::default);
+    let m = fs::metadata(path).ok().filter(|m| m.is_file())?;
+    let (len, time) = (m.len(), m.modified().ok()?);
+    if let Some((l, t, hash)) = KNOWN.lock().unwrap().get(path)
+        && (*l, *t) == (len, time)
+    {
+        return Some(*hash);
+    }
+    let hash = text_hash(&fs::read(path).ok()?);
+    // The time of one that was written just now may stay the same with the next change.
+    if time.elapsed().is_ok_and(|t| t > Duration::from_millis(50)) {
+        KNOWN.lock().unwrap().insert(path.into(), (len, time, hash));
+    }
+    Some(hash)
 }
 
 impl CppWorkspaceIndex {
@@ -190,34 +369,37 @@ impl CppWorkspaceIndex {
         if self.root.is_empty() || !Path::new(&self.root).is_dir() {
             return stats;
         }
-        self.load_compile_commands();
-        let _ = self.load_persisted_index();
+        timed("reading the compile commands", || self.load_compile_commands());
+        let was_saved = timed("reading the index", || self.read_persisted_index().unwrap_or(false));
 
         let mut source_files = Vec::new();
-        collect_cpp_files(&self.root, &mut source_files);
+        timed("finding sources", || collect_cpp_files(&self.root, &mut source_files));
         source_files.sort();
         source_files.dedup();
 
-        let existing_hashes: HashMap<String, u64> = self
-            .files
-            .iter()
-            .map(|(k, v)| (k.clone(), v.content_hash))
-            .collect();
-
-        let mut to_index: Vec<(String, String, u64)> = Vec::new();
-        let mut live_set: HashSet<String> = HashSet::with_capacity(source_files.len());
-        for f in &source_files {
-            live_set.insert(f.clone());
-            let Ok(text) = fs::read_to_string(f) else { continue };
+        // Reads all files, and keeps the text of those that changed.
+        let known = &self.files;
+        let threads = std::thread::available_parallelism().map_or(4, |p| p.get()).min(16);
+        let changed = |f: &String| {
+            let text = fs::read_to_string(f).ok()?;
             let h = khash64(text.as_bytes());
-            if existing_hashes.get(f).copied() == Some(h) && h != 0 {
-                stats.reused_files += 1;
-            } else {
-                to_index.push((f.clone(), text, h));
-            }
-        }
+            (h == 0 || known.get(f).is_none_or(|k| k.content_hash != h)).then(|| (f.clone(), text, h))
+        };
+        let to_index: Vec<(String, String, u64)> = timed("looking for changes", || {
+            std::thread::scope(|s| {
+                let parts: Vec<_> = source_files
+                    .chunks(source_files.len().div_ceil(threads).max(1))
+                    .map(|part| s.spawn(move || part.iter().filter_map(changed).collect::<Vec<_>>()))
+                    .collect();
+                parts.into_iter().flat_map(|p| p.join().unwrap_or_default()).collect()
+            })
+        });
+        let live_set: HashSet<&String> = source_files.iter().collect();
+        let before = self.files.len();
         self.files.retain(|k, _| live_set.contains(k));
+        let is_saved = was_saved && to_index.is_empty() && self.files.len() == before;
         stats.reindexed_files = to_index.len();
+        stats.reused_files = source_files.len() - to_index.len();
 
         let inc_dirs = &self.all_include_dirs;
         let root = &self.root;
@@ -261,14 +443,15 @@ impl CppWorkspaceIndex {
         for (f, idx) in results {
             self.files.insert(f, idx);
         }
-        self.rebuild_derived_maps();
+        timed("making the maps", || self.rebuild_derived_maps());
         self.indexed = true;
 
         stats.total_files = self.files.len();
         stats.total_symbols = self.files.values().map(|f| f.symbols.len()).sum();
         stats.total_includes = self.files.values().map(|f| f.includes.len()).sum();
         stats.total_modules = self.module_map.len();
-        if persist {
+        stats.is_saved = is_saved;
+        if persist && !is_saved {
             if let Ok((_, sz)) = self.save_persisted_index() {
                 stats.persisted_bytes = sz;
             }
@@ -288,7 +471,7 @@ impl CppWorkspaceIndex {
             for (i, sym) in fi.symbols.iter().enumerate() {
                 self.by_name.entry(sym.name.clone()).or_default().push((file.clone(), i));
             }
-            if let Some(m) = &fi.module_name {
+            if let Some(m) = fi.provides() {
                 self.module_map.insert(m.clone(), file.clone());
             }
             for inc in &fi.includes {
@@ -303,148 +486,73 @@ impl CppWorkspaceIndex {
         for list in self.header_includers.values_mut() {
             list.sort();
         }
-        let mod_map = self.module_map.clone();
         for fi in self.files.values_mut() {
-            let cur_mod = fi.module_name.as_deref().and_then(|m| m.split(':').next()).unwrap_or("");
-            for imp in &mut fi.module_imports {
-                let lookup = if let Some(part) = imp.module_name.strip_prefix(':') {
-                    format!("{cur_mod}:{part}")
-                } else {
-                    imp.module_name.clone()
-                };
-                imp.resolved = mod_map.get(&lookup).cloned();
-            }
+            Self::resolve_imports(&self.module_map, fi);
         }
     }
 
     /// Persists the workspace index to `.kaon/index.kidx` compressed with KCAS v3 (`KAON-DEEP`).
     pub fn save_persisted_index(&self) -> Result<(String, usize), String> {
         let path = self.index_file_path();
-        let parent = dirname(&path);
-        if !parent.is_empty() {
-            let _ = mkdir(parent);
-        }
-        let mut files_arr = Vec::with_capacity(self.files.len());
+        let size = save_packed(&path, &self.pack())?;
+        Ok((path, size))
+    }
+
+    /// All that is saved, before it's compressed, which takes much longer.
+    pub fn pack(&self) -> Vec<u8> {
+        let mut w = Packer(INDEX_MAGIC.to_vec());
+        w.number(self.files.len());
         for (file, fi) in &self.files {
-            let syms: Vec<Json> = fi
-                .symbols
-                .iter()
-                .map(|s| {
-                    json!({
-                        "n": s.name, "q": s.qualified, "k": s.kind, "l": s.line,
-                        "c": s.col, "ec": s.end_col, "be": s.body_end_line,
-                        "sig": s.signature, "doc": s.doc, "def": s.is_definition,
-                        "bases": s.base_types, "params": s.params
-                    })
-                })
-                .collect();
-            let incs: Vec<Json> = fi
-                .includes
-                .iter()
-                .map(|inc| {
-                    json!({
-                        "l": inc.line, "h": inc.header, "sys": inc.is_system,
-                        "r": inc.resolved.clone().unwrap_or_default()
-                    })
-                })
-                .collect();
-            let imps: Vec<Json> = fi
-                .module_imports
-                .iter()
-                .map(|m| json!({"l": m.line, "m": m.module_name, "e": m.is_export}))
-                .collect();
-            files_arr.push(json!({
-                "f": file,
-                "h": format!("{:016x}", fi.content_hash),
-                "mod": fi.module_name.clone().unwrap_or_default(),
-                "syms": syms,
-                "incs": incs,
-                "imps": imps
-            }));
+            w.text(file);
+            w.0.extend_from_slice(&fi.content_hash.to_le_bytes());
+            w.text(fi.module_name.as_deref().unwrap_or_default());
+            w.number(fi.symbols.len());
+            for s in &fi.symbols {
+                w.text(&s.name);
+                // Mostly the same.
+                w.text(if s.qualified == s.name { "" } else { &s.qualified });
+                for n in [s.kind as usize, s.line, s.col, s.end_col, s.body_end_line, usize::from(s.is_definition)] {
+                    w.number(n);
+                }
+                w.text(&s.signature);
+                w.text(&s.doc);
+                w.list(&s.base_types);
+                w.list(&s.params);
+            }
+            w.number(fi.includes.len());
+            for i in &fi.includes {
+                w.number(i.line);
+                w.text(&i.header);
+                w.number(usize::from(i.is_system));
+                w.text(i.resolved.as_deref().unwrap_or_default());
+            }
+            w.number(fi.module_imports.len());
+            for m in &fi.module_imports {
+                w.number(m.line);
+                w.text(&m.module_name);
+                w.number(usize::from(m.is_export));
+            }
         }
-        let payload = json!({"v": 1, "root": self.root, "files": files_arr}).to_string();
-        let encoded = encode_kcas_profile(payload.as_bytes(), CompressionProfile::Deep);
-        let tmp = format!("{path}.tmp.{}", std::process::id());
-        fs::write(&tmp, &encoded).map_err(|e| format!("write {tmp}: {e}"))?;
-        let _ = fs::rename(&tmp, &path);
-        let _ = fs::remove_file(&tmp);
-        Ok((path, encoded.len()))
+        w.0
     }
 
     /// Loads persisted `.kaon/index.kidx` into memory if present and valid.
     pub fn load_persisted_index(&mut self) -> Result<bool, String> {
+        let found = self.read_persisted_index()?;
+        if found {
+            self.rebuild_derived_maps();
+        }
+        Ok(found)
+    }
+
+    /// The same without the maps that are made from it.
+    fn read_persisted_index(&mut self) -> Result<bool, String> {
         let path = self.index_file_path();
         let Ok(bytes) = fs::read(&path) else { return Ok(false) };
         let raw = decode_kcas(&bytes)?;
-        let text = String::from_utf8(raw).map_err(|e| format!("utf8 index: {e}"))?;
-        let val: Json = json::from_str(&text).map_err(|e| format!("parse index: {e}"))?;
-        let Some(arr) = val["files"].as_array() else { return Ok(false) };
-        self.files.clear();
-        for item in arr {
-            let Some(file) = item["f"].as_str() else { continue };
-            let hash = item["h"].as_str().and_then(|s| u64::from_str_radix(s, 16).ok()).unwrap_or(0);
-            let module_name = item["mod"].as_str().filter(|s| !s.is_empty()).map(String::from);
-            let mut symbols = Vec::new();
-            if let Some(sa) = item["syms"].as_array() {
-                for s in sa {
-                    symbols.push(CppSymbol {
-                        name: s["n"].as_str().unwrap_or_default().to_string(),
-                        qualified: s["q"].as_str().unwrap_or_default().to_string(),
-                        kind: s["k"].as_i64().unwrap_or(SYM_FUNCTION),
-                        file: file.to_string(),
-                        line: s["l"].as_u64().unwrap_or(0) as usize,
-                        col: s["c"].as_u64().unwrap_or(0) as usize,
-                        end_col: s["ec"].as_u64().unwrap_or(0) as usize,
-                        body_end_line: s["be"].as_u64().unwrap_or(0) as usize,
-                        signature: s["sig"].as_str().unwrap_or_default().to_string(),
-                        doc: s["doc"].as_str().unwrap_or_default().to_string(),
-                        is_definition: s["def"].as_bool().unwrap_or(true),
-                        base_types: s["bases"]
-                            .as_array()
-                            .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
-                            .unwrap_or_default(),
-                        params: s["params"]
-                            .as_array()
-                            .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
-                            .unwrap_or_default(),
-                    });
-                }
-            }
-            let mut includes = Vec::new();
-            if let Some(ia) = item["incs"].as_array() {
-                for inc in ia {
-                    let r = inc["r"].as_str().unwrap_or_default();
-                    includes.push(IncludeRef {
-                        line: inc["l"].as_u64().unwrap_or(0) as usize,
-                        header: inc["h"].as_str().unwrap_or_default().to_string(),
-                        is_system: inc["sys"].as_bool().unwrap_or(false),
-                        resolved: if r.is_empty() { None } else { Some(r.to_string()) },
-                    });
-                }
-            }
-            let mut module_imports = Vec::new();
-            if let Some(ma) = item["imps"].as_array() {
-                for m in ma {
-                    module_imports.push(ModuleImportRef {
-                        line: m["l"].as_u64().unwrap_or(0) as usize,
-                        module_name: m["m"].as_str().unwrap_or_default().to_string(),
-                        is_export: m["e"].as_bool().unwrap_or(false),
-                        resolved: None,
-                    });
-                }
-            }
-            self.files.insert(
-                file.to_string(),
-                FileIndex {
-                    content_hash: hash,
-                    module_name,
-                    symbols,
-                    includes,
-                    module_imports,
-                },
-            );
-        }
-        self.rebuild_derived_maps();
+        // One of an older version is made again.
+        let Some(data) = raw.strip_prefix(INDEX_MAGIC) else { return Ok(false) };
+        self.files = Unpacker(data).files().ok_or("the index is damaged")?;
         Ok(true)
     }
 
@@ -453,39 +561,119 @@ impl CppWorkspaceIndex {
         let norm = normalize(&slashes(file));
         let mut idx = index_cpp_text(&norm, text, &self.all_include_dirs, &self.root);
         idx.content_hash = khash64(text.as_bytes());
-        self.files.insert(norm, idx);
-        self.rebuild_derived_maps();
+        self.put_file(norm, idx);
     }
 
-    /// Changes with the files that `file` includes and imports, also through others, as they are on disk.
-    /// Of files outside of the workspace, only those included directly from it count.
+    /// Replaces what is known about one file, also in the maps, without looking at the others.
+    pub fn put_file(&mut self, file: String, mut idx: FileIndex) {
+        let old = self.files.remove(&file).unwrap_or_default();
+        if old.module_name != idx.module_name || old.provides() != idx.provides() {
+            // Others import it.
+            self.files.insert(file, idx);
+            self.rebuild_derived_maps();
+            return;
+        }
+        for name in old.symbols.iter().map(|s| &s.name).collect::<HashSet<_>>() {
+            if let Some(list) = self.by_name.get_mut(name) {
+                list.retain(|(f, _)| *f != file);
+                if list.is_empty() {
+                    self.by_name.remove(name);
+                }
+            }
+        }
+        for (i, s) in idx.symbols.iter().enumerate() {
+            self.by_name.entry(s.name.clone()).or_default().push((file.clone(), i));
+        }
+        let headers = |fi: &FileIndex| fi.includes.iter().filter_map(|i| i.resolved.as_deref().map(path_key)).collect();
+        let (before, now): (HashSet<String>, HashSet<String>) = (headers(&old), headers(&idx));
+        for h in before.difference(&now) {
+            if let Some(list) = self.header_includers.get_mut(h) {
+                list.retain(|f| *f != file);
+                if list.is_empty() {
+                    self.header_includers.remove(h);
+                }
+            }
+        }
+        for h in now.difference(&before) {
+            let list = self.header_includers.entry(h.clone()).or_default();
+            if let Err(i) = list.binary_search(&file) {
+                list.insert(i, file.clone());
+            }
+        }
+        Self::resolve_imports(&self.module_map, &mut idx);
+        self.files.insert(file, idx);
+    }
+
+    fn resolve_imports(module_map: &HashMap<String, String>, fi: &mut FileIndex) {
+        let own = fi.module_name.as_deref().and_then(|m| m.split(':').next()).unwrap_or("");
+        for imp in &mut fi.module_imports {
+            let lookup = match imp.module_name.strip_prefix(':') {
+                Some(part) => format!("{own}:{part}"),
+                None => imp.module_name.clone(),
+            };
+            imp.resolved = module_map.get(&lookup).cloned();
+        }
+    }
+
+    /// Changes with the text of the files that `file` includes and imports, also through others, as it is on disk.
     pub fn dependency_stamp(&self, file: &str) -> u64 {
+        self.uses(file, &Open::new()).stamp
+    }
+
+    /// The same with the text that open files have in an editor. It doesn't change when they are saved.
+    /// Of files outside of the workspace, only those included directly from it count.
+    pub fn uses(&self, file: &str, open: &Open) -> Uses {
         let first = normalize(&slashes(file));
         let mut seen: HashSet<String> = HashSet::from([first.clone()]);
         let mut todo = vec![first];
         let mut found: Vec<String> = Vec::new();
+        let mut used = Vec::new();
+        // What wasn't there when this was indexed may be now. Most of these are headers of the system, which are nowhere
+        // here, so each name is only looked for once. Not with `is_file`, which remembers what folders had.
+        let mut folders = crate::shadow::Folders::default();
+        let mut elsewhere: HashMap<&str, Option<String>> = HashMap::new();
         while let Some(f) = todo.pop() {
             let Some(fi) = self.files.get(&f) else { continue };
-            // What wasn't there when this was indexed may be now.
-            let includes = fi.includes.iter().filter_map(|i| match &i.resolved {
-                Some(r) => Some(r.clone()),
-                // Not with `is_file`, which remembers what folders had.
-                None => find_include(dirname(&f), &i.header, &self.all_include_dirs, &self.root, |p| Path::new(p).is_file()),
+            let includes = fi.includes.iter().filter_map(|i| {
+                let place = |d: &str| normalize(&slashes(&join(d, &i.header)));
+                if i.resolved.is_some() {
+                    return i.resolved.clone();
+                }
+                if folders.has_file(dirname(&f), &i.header) {
+                    return Some(place(dirname(&f)));
+                }
+                let search = || {
+                    let mut dirs = self.all_include_dirs.iter().chain([&self.root]);
+                    dirs.find(|d| folders.has_file(d, &i.header)).map(|d| place(d))
+                };
+                elsewhere.entry(&i.header).or_insert_with(search).clone()
             });
             let imports = fi.module_imports.iter().filter_map(|m| {
                 m.resolved.clone().or_else(|| self.module_map.get(&m.module_name).cloned())
             });
             for dep in includes.chain(imports) {
                 if seen.insert(dep.clone()) {
-                    let meta = fs::metadata(&dep).ok();
-                    let time = meta.as_ref().and_then(|m| m.modified().ok());
-                    found.push(format!("{dep}\0{:?}\0{time:?}\n", meta.map(|m| m.len())));
+                    let k = path_key(&dep);
+                    let hash = match open.get(&k) {
+                        Some(o) => {
+                            used.push(k);
+                            Some(o.hash)
+                        }
+                        None => file_hash(&dep),
+                    };
+                    found.push(format!("{dep}\0{hash:?}\n"));
                     todo.push(dep);
                 }
             }
         }
         found.sort();
-        khash64(found.concat().as_bytes())
+        Uses { stamp: khash64(found.concat().as_bytes()), open: used }
+    }
+
+    /// Whether other files may change with this one.
+    pub fn has_dependents(&self, file: &str) -> bool {
+        self.header_includers.contains_key(&path_key(file))
+            || self.files.get(&normalize(&slashes(file))).is_some_and(|f| f.provides().is_some())
     }
 
     /// Returns all translation units that `#include` the given header (available compilation contexts).
@@ -1536,6 +1724,15 @@ pub fn index_cpp_text(file: &str, text: &str, include_dirs: &[String], root: &st
             if !mname.is_empty() && !mname.starts_with(':') && !mname.contains(' ') {
                 if module_name.is_none() {
                     module_name = Some(mname.to_string());
+                    // `module m;` is in a file that implements m, and knows all that m declares.
+                    if !is_export_line && !mname.contains(':') {
+                        module_imports.push(ModuleImportRef {
+                            line: line_idx,
+                            module_name: mname.to_string(),
+                            is_export: false,
+                            resolved: None,
+                        });
+                    }
                 }
                 let col = line.find(mname).unwrap_or(0);
                 symbols.push(CppSymbol {
@@ -1959,16 +2156,6 @@ fn parse_include_target(s: &str) -> Option<(String, bool)> {
 }
 
 fn resolve_include(file_dir: &str, header: &str, include_dirs: &[String], root: &str) -> Option<String> {
-    find_include(file_dir, header, include_dirs, root, is_file)
-}
-
-fn find_include(
-    file_dir: &str,
-    header: &str,
-    include_dirs: &[String],
-    root: &str,
-    is_file: impl Fn(&str) -> bool,
-) -> Option<String> {
     let local = normalize(&slashes(&join(file_dir, header)));
     if is_file(&local) {
         return Some(local);
@@ -2132,6 +2319,75 @@ int add(int a, int b) {
     }
 
     #[test]
+    fn a_saved_index_is_the_same() {
+        let dir = normalize(&slashes(&std::env::temp_dir().join(format!("kaon-saved-{}", std::process::id())).to_string_lossy()));
+        let _ = fs::remove_dir_all(&dir);
+        mkdir(&dir).unwrap();
+        fs::write(join(&dir, "a.h"), "namespace n {\n/// Año.\nstruct A : public B, C { int f(int one, char* two); };\n}\n#define M 1\n").unwrap();
+        fs::write(join(&dir, "m.cppm"), "export module m;\n#include \"a.h\"\n#include <vector>\nexport import x;\nint g() { return 1; }\n").unwrap();
+        let mut ws = CppWorkspaceIndex::new(&dir);
+        assert_eq!(ws.index_workspace_resumable(true).reindexed_files, 2);
+        let show = |ws: &CppWorkspaceIndex| {
+            let mut v: Vec<_> = ws.files.iter().map(|(f, i)| format!("{f}: {i:?}")).collect();
+            v.sort();
+            v
+        };
+        let mut again = CppWorkspaceIndex::new(&dir);
+        assert!(again.load_persisted_index().unwrap());
+        assert_eq!(show(&ws), show(&again));
+        let stats = again.index_workspace_resumable(true);
+        assert_eq!((stats.reindexed_files, stats.reused_files), (0, 2));
+        // One that is cut, or of an older version, is made again.
+        let raw = decode_kcas(&fs::read(ws.index_file_path()).unwrap()).unwrap();
+        for end in 0..raw.len() - INDEX_MAGIC.len() {
+            assert!(Unpacker(&raw[INDEX_MAGIC.len()..][..end]).files().is_none(), "{end}");
+        }
+        fs::write(ws.index_file_path(), encode_kcas_profile(b"{\"v\": 1}", CompressionProfile::Deep)).unwrap();
+        assert_eq!(CppWorkspaceIndex::new(&dir).index_workspace_resumable(true).reindexed_files, 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Updating one file gives the same as building all maps again.
+    #[test]
+    fn an_edit_changes_the_maps_as_a_rebuild() {
+        let dir = normalize(&slashes(&std::env::temp_dir().join(format!("kaon-maps-{}", std::process::id())).to_string_lossy()));
+        let _ = fs::remove_dir_all(&dir);
+        mkdir(&dir).unwrap();
+        for h in ["a.h", "b.h"] {
+            fs::write(join(&dir, h), "int in_header();\n").unwrap();
+        }
+        let mut ws = CppWorkspaceIndex::new(&dir);
+        for (file, text) in [
+            ("m.cppm", "export module m;\nexport int f();\n"),
+            ("one.cpp", "#include \"a.h\"\nimport m;\nint f() { return 1; }\nint g() { return 1; }\n"),
+            ("two.cpp", "#include \"a.h\"\n#include \"b.h\"\nint f();\nint h();\n"),
+            ("one.cpp", "#include \"b.h\"\nimport m;\nint g() { return 1; }\nint h() { return 1; }\nint h(int);\n"),
+            ("two.cpp", "int only;\n"),
+            ("two.cpp", "module m;\nint own;\n"),
+            ("m.cppm", "export module n;\n"),
+            ("one.cpp", ""),
+            ("two.cpp", "export module m;\n"),
+            ("two.cpp", "module m;\n"),
+        ] {
+            ws.update_file(&join(&dir, file), text);
+            let show = |ws: &CppWorkspaceIndex| {
+                let mut names: Vec<_> = ws.by_name.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                names.iter_mut().for_each(|(_, v)| v.sort());
+                names.sort();
+                let headers: BTreeMap<_, _> = ws.header_includers.clone().into_iter().collect();
+                let mut imports: Vec<_> =
+                    ws.files.iter().flat_map(|(f, i)| i.module_imports.iter().map(|m| (f.clone(), m.resolved.clone()))).collect();
+                imports.sort();
+                (names, headers, ws.module_map.clone(), imports)
+            };
+            let now = show(&ws);
+            ws.rebuild_derived_maps();
+            assert_eq!(now, show(&ws), "{file}: {text}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn dependency_stamp_follows_headers() {
         let dir = normalize(&slashes(&std::env::temp_dir().join(format!("kaon_stamp_{}", std::process::id())).to_string_lossy()));
         let _ = fs::remove_dir_all(&dir);
@@ -2151,7 +2407,30 @@ int add(int a, int b) {
         let second = stamp();
         assert_ne!(second, first);
         write("later.h", "");
-        assert_ne!(stamp(), second);
+        let third = stamp();
+        assert_ne!(third, second);
+
+        // Text that isn't saved counts as if it was. How lines end doesn't.
+        let open = |f: &str, t: &str| Open::from([(path_key(&join(&dir, f)), OpenFile::new(&join(&dir, f), &t.into()))]);
+        let with = |o: &Open| ws.uses(&join(&dir, "a.cpp"), o);
+        assert_eq!(with(&open("b.h", "int bb;\r\n")).stamp, third);
+        assert_eq!(with(&open("other.h", "int no;\n")).stamp, third);
+        assert!(with(&open("other.h", "int no;\n")).open.is_empty());
+        let new = open("b.h", "int new_one;\n");
+        assert!(with(&new).open == [path_key(&join(&dir, "b.h"))] && !new.values().all(OpenFile::is_saved));
+        let stamp_before = with(&new).stamp;
+        write("b.h", "int new_one;\n");
+        assert!(stamp() == stamp_before && stamp_before != third && new.values().all(OpenFile::is_saved));
+        assert!(ws.has_dependents(&join(&dir, "b.h")) && !ws.has_dependents(&join(&dir, "a.cpp")));
+
+        // A file that implements a module depends on it, and isn't taken for it.
+        write("m.cppm", "export module m;\nexport int f();\n");
+        write("impl.cpp", "module m;\nint f() { return 1; }\n");
+        ws.index_workspace();
+        assert_eq!(ws.module_map.get("m"), Some(&join(&dir, "m.cppm")));
+        let before = ws.dependency_stamp(&join(&dir, "impl.cpp"));
+        write("m.cppm", "export module m;\nexport long f();\n");
+        assert_ne!(ws.dependency_stamp(&join(&dir, "impl.cpp")), before);
         let _ = fs::remove_dir_all(&dir);
     }
 

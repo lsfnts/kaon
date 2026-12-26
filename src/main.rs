@@ -13,6 +13,7 @@ mod interp;
 mod introspect;
 mod json;
 mod lithify;
+mod live;
 mod lsif;
 mod lsp;
 mod machine_file;
@@ -29,6 +30,7 @@ mod toolchain;
 mod util;
 mod value;
 mod watch_os;
+mod worker;
 
 use interp::Interp;
 use json::Value as Json;

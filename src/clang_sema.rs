@@ -9,6 +9,7 @@ use crate::cas::{CompressionProfile, decode_kcas, encode_kcas_profile, khash64};
 use crate::cpp_index::CppWorkspaceIndex;
 use crate::json;
 use crate::json::Value as Json;
+use crate::live::{CheckCmd, Stop};
 use crate::util::{dirname, is_file, join, mkdir, normalize, slashes, which};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -16,6 +17,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
 
 // ---------------------------------------------------------------------------
 // Toolchain Auto-Discovery (llvm-mingw / LLVM / xclang / PATH)
@@ -158,12 +160,8 @@ fn sema_cache_put(ws_root: &str, namespace: &str, key_hash: u64, payload: &str) 
 }
 
 /// Builds the common compiler arguments for a C/C++ file (respecting compile_commands.json,
-/// header compilation context, `-std=c++23` default, and precompiled `.pcm` module flags).
-fn build_clang_args(
-    ws: &CppWorkspaceIndex,
-    file_path: &str,
-    include_pcm: bool,
-) -> (String, Vec<String>, String, &'static str) {
+/// header compilation context, and `-std=c++23` default). Modules aren't there, except for those that the project built.
+fn build_clang_args(ws: &CppWorkspaceIndex, file_path: &str) -> (String, Vec<String>, String, &'static str) {
     let tc = ClangToolchain::discover();
     let lower = file_path.to_ascii_lowercase();
     let is_c = lower.ends_with(".c");
@@ -174,7 +172,9 @@ fn build_clang_args(
     let cc = ws.compile_cmd_for(file_path);
 
     let compiler = if let Some(entry) = cc {
-        if entry.compiler.to_ascii_lowercase().contains("clang") {
+        // Clang with the options of MSVC doesn't take these here.
+        let name = entry.compiler.to_ascii_lowercase();
+        if name.contains("clang") && !name.contains("clang-cl") {
             entry.compiler.clone()
         } else if is_c {
             tc.clang.clone().unwrap_or_else(|| entry.compiler.clone())
@@ -207,7 +207,9 @@ fn build_clang_args(
 
     let mut cwd = String::new();
     if let Some(entry) = cc {
-        for a in &entry.args {
+        // Clang doesn't know those of GCC for modules, or means something else.
+        let is_clang = entry.compiler.to_ascii_lowercase().contains("clang");
+        for a in entry.args.iter().filter(|a| is_clang || !a.starts_with("-fmodule") && !a.starts_with("-fdeps-")) {
             if !a.ends_with(".c")
                 && !a.ends_with(".cpp")
                 && !a.ends_with(".cc")
@@ -228,11 +230,14 @@ fn build_clang_args(
         args.push("-std=c++23".into());
     }
 
-    if include_pcm && !is_c {
-        args.extend(crate::clice_cli::ensure_module_pcms(ws, file_path));
-    }
-
     (compiler, args, cwd, lang_flag)
+}
+
+/// How to check a file with Clang, if there is one. The modules that it imports come from `clice_cli::module_plan`.
+pub fn clang_cmd(ws: &CppWorkspaceIndex, file_path: &str) -> Option<CheckCmd> {
+    ClangToolchain::discover().clang_pp.as_ref()?;
+    let (compiler, args, cwd, lang) = build_clang_args(ws, file_path);
+    Some(CheckCmd { compiler, args, cwd, lang, ..Default::default() })
 }
 
 fn cache_key_for(
@@ -354,8 +359,8 @@ pub fn query_sema_ast(ws: &CppWorkspaceIndex, file_path: &str, text: &str) -> Op
     let tc = ClangToolchain::discover();
     tc.clang_pp.as_ref()?;
 
-    let (compiler, args, cwd, lang_flag) = build_clang_args(ws, file_path, true);
-    let key = cache_key_for(ws, tc, file_path, text, &args, "ast-v2");
+    let mut cmd = clang_cmd(ws, file_path)?;
+    let key = cache_key_for(ws, tc, file_path, text, &cmd.args, "ast-v3");
 
     if let Some(cached) = sema_cache_get(&ws.root, "ast", key) {
         if let Ok(val) = json::from_str::<Json>(&cached) {
@@ -366,152 +371,16 @@ pub fn query_sema_ast(ws: &CppWorkspaceIndex, file_path: &str, text: &str) -> Op
         }
     }
 
-    let mut cmd = Command::new(&compiler);
-    cmd.args(["-Xclang", "-ast-dump=json", "-fsyntax-only", "-fno-color-diagnostics"]);
-    for a in &args {
-        cmd.arg(a);
+    if let Some(p) = crate::clice_cli::module_plan(ws, file_path, &Default::default()) {
+        cmd.add_modules(&p.build(None, &Stop::default()));
     }
-    if !cwd.is_empty() {
-        cmd.current_dir(&cwd);
-    }
-    cmd.args(["-x", lang_flag, "-"]);
-    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
-
-    let mut child = cmd.spawn().ok()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(text.as_bytes());
-    }
-    let out = child.wait_with_output().ok()?;
-    if out.stdout.is_empty() {
-        return None;
-    }
-
-    let root_val: Json = json::from_str(&String::from_utf8_lossy(&out.stdout)).ok()?;
-    let lines: Vec<&str> = text.lines().collect();
-    let mut symbols = Vec::new();
-    let mut cur_file = String::new();
-    let mut cur_line: usize = 0;
-    extract_ast_nodes(&root_val, &lines, &mut cur_file, &mut cur_line, &mut symbols);
+    let symbols = crate::live::declarations(&cmd, text)?;
 
     // Persist compact symbol table to KCAS v3 cache (orders of magnitude smaller than raw Clang AST)
     let serialized = serialize_sema_symbols(&symbols).to_string();
     sema_cache_put(&ws.root, "ast", key, &serialized);
 
     Some(SemaInfo { symbols, from_cache: false })
-}
-
-fn extract_ast_nodes(
-    node: &Json,
-    lines: &[&str],
-    cur_file: &mut String,
-    cur_line: &mut usize,
-    out: &mut Vec<SemaSymbol>,
-) {
-    // Clang JSON AST uses sticky `file` and `line` inside `loc` / `range.begin`
-    let loc = &node["loc"];
-    if let Some(f) = loc["file"].as_str().or_else(|| node["range"]["begin"]["file"].as_str()) {
-        *cur_file = f.to_string();
-    }
-    if let Some(l) = loc["line"].as_u64().or_else(|| node["range"]["begin"]["line"].as_u64()) {
-        *cur_line = l as usize;
-    }
-
-    let in_main = cur_file.is_empty() || cur_file == "<stdin>" || cur_file == "-";
-    let kind = node["kind"].as_str().unwrap_or_default();
-
-    if in_main && *cur_line > 0 {
-        let interesting = matches!(
-            kind,
-            "VarDecl"
-                | "ParmVarDecl"
-                | "FieldDecl"
-                | "BindingDecl"
-                | "FunctionDecl"
-                | "CXXMethodDecl"
-                | "FunctionTemplateDecl"
-                | "TypeAliasDecl"
-                | "TypedefDecl"
-                | "ConceptDecl"
-                | "CXXRecordDecl"
-                | "ClassTemplateSpecializationDecl"
-        );
-        if interesting {
-            if let Some(name) = node["name"].as_str() {
-                if !name.is_empty() && !name.starts_with("__") {
-                    let qual = node["type"]["qualType"].as_str().unwrap_or_default();
-                    let desug = node["type"]["desugaredQualType"].as_str().map(String::from);
-                    let ln0 = cur_line.saturating_sub(1);
-                    let col1 = loc["col"]
-                        .as_u64()
-                        .or_else(|| node["range"]["begin"]["col"].as_u64())
-                        .unwrap_or(1) as usize;
-                    let col0 = col1.saturating_sub(1);
-                    let line_txt = lines.get(ln0).copied().unwrap_or("");
-                    let is_auto = kind == "VarDecl"
-                        && (line_txt.contains("auto ")
-                            || line_txt.contains("auto&")
-                            || line_txt.contains("auto*")
-                            || line_txt.contains("decltype(auto)"));
-                    let qt = if !qual.is_empty() {
-                        qual.to_string()
-                    } else if kind == "ConceptDecl" {
-                        format!("concept {name}")
-                    } else if kind == "CXXRecordDecl" || kind == "ClassTemplateSpecializationDecl" {
-                        format!("class {name}")
-                    } else {
-                        String::new()
-                    };
-                    if !qt.is_empty() {
-                        let constexpr_val = if kind == "VarDecl" {
-                            extract_const_eval(node)
-                        } else {
-                            None
-                        };
-                        out.push(SemaSymbol {
-                            name: name.to_string(),
-                            kind: kind.to_string(),
-                            line: ln0,
-                            col: col0,
-                            end_col: col0 + name.len(),
-                            qual_type: qt,
-                            desugared_type: desug,
-                            constexpr_val,
-                            is_auto,
-                            is_template_spec: kind == "ClassTemplateSpecializationDecl",
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    if let Some(inner) = node["inner"].as_array() {
-        for child in inner {
-            extract_ast_nodes(child, lines, cur_file, cur_line, out);
-        }
-    }
-}
-
-fn extract_const_eval(node: &Json) -> Option<String> {
-    if let Some(v) = node["value"].as_str() {
-        if !v.is_empty() {
-            return Some(v.to_string());
-        }
-    }
-    if let Some(b) = node["value"].as_bool() {
-        return Some(b.to_string());
-    }
-    if let Some(inner) = node["inner"].as_array() {
-        for c in inner {
-            let k = c["kind"].as_str().unwrap_or_default();
-            if matches!(k, "ConstantExpr" | "IntegerLiteral" | "FloatingLiteral" | "CXXBoolLiteralExpr" | "StringLiteral" | "ImplicitCastExpr") {
-                if let Some(v) = extract_const_eval(c) {
-                    return Some(v);
-                }
-            }
-        }
-    }
-    None
 }
 
 fn serialize_sema_symbols(syms: &[SemaSymbol]) -> Json {
@@ -581,7 +450,7 @@ pub fn query_macros_and_branches(ws: &CppWorkspaceIndex, file_path: &str, text: 
     let tc = ClangToolchain::discover();
     tc.clang_pp.as_ref()?;
 
-    let (compiler, args, cwd, lang_flag) = build_clang_args(ws, file_path, false);
+    let (compiler, args, cwd, lang_flag) = build_clang_args(ws, file_path);
     let key = cache_key_for(ws, tc, file_path, text, &args, "macros-v1");
 
     let raw_dm = if let Some(cached) = sema_cache_get(&ws.root, "macros", key) {
@@ -610,8 +479,13 @@ pub fn query_macros_and_branches(ws: &CppWorkspaceIndex, file_path: &str, text: 
         (s, false)
     };
 
+    Some(MacroInfo { from_cache: raw_dm.1, ..macro_info(text, &raw_dm.0) })
+}
+
+/// `listed` are the `#define` lines that are known at the end of `text`.
+pub fn macro_info(text: &str, listed: &str) -> MacroInfo {
     let mut defines = HashMap::new();
-    for line in raw_dm.0.lines() {
+    for line in listed.lines() {
         if let Some(rest) = line.strip_prefix("#define ") {
             let name_end = rest
                 .find(|c: char| c.is_whitespace() || c == '(')
@@ -624,11 +498,7 @@ pub fn query_macros_and_branches(ws: &CppWorkspaceIndex, file_path: &str, text: 
     }
 
     let inactive_ranges = compute_inactive_branches(text, &defines);
-    Some(MacroInfo {
-        defines,
-        inactive_ranges,
-        from_cache: raw_dm.1,
-    })
+    MacroInfo { defines, inactive_ranges, from_cache: false }
 }
 
 fn eval_pp_cond(expr: &str, defines: &HashMap<String, String>) -> Option<bool> {
@@ -835,51 +705,74 @@ pub fn run_clang_tidy(
     file_path: &str,
     checks: Option<&str>,
 ) -> Option<TidyReport> {
+    tidy_job(ws, file_path, checks)?.run(&AtomicBool::new(false))
+}
+
+/// All that a run of clang-tidy needs, so that it doesn't keep the index.
+pub struct TidyJob {
+    root: String,
+    file: String,
+    exe: String,
+    checks: String,
+    args: Vec<String>,
+    cwd: String,
+    key: u64,
+}
+
+pub fn tidy_job(ws: &CppWorkspaceIndex, file_path: &str, checks: Option<&str>) -> Option<TidyJob> {
     let tc = ClangToolchain::discover();
     let tidy_exe = tc.clang_tidy.as_ref()?;
     let text = fs::read_to_string(file_path).ok()?;
-    let (_, args, cwd, _) = build_clang_args(ws, file_path, false);
+    let (_, args, cwd, _) = build_clang_args(ws, file_path);
 
     let checks_str = checks.unwrap_or("bugprone-*,modernize-use-nullptr,modernize-use-override,performance-*");
     let key = cache_key_for(ws, tc, file_path, &text, &args, &format!("tidy-v1:{checks_str}"));
 
-    if let Some(cached) = sema_cache_get(&ws.root, "tidy", key) {
-        if let Ok(val) = json::from_str::<Json>(&cached) {
-            return Some(deserialize_tidy_report(&val, true));
+    Some(TidyJob {
+        root: ws.root.clone(),
+        file: file_path.into(),
+        exe: tidy_exe.clone(),
+        checks: checks_str.into(),
+        args,
+        cwd,
+        key,
+    })
+}
+
+impl TidyJob {
+    /// `None` if it can't run, or if `cancel` was set before the end.
+    pub fn run(&self, cancel: &AtomicBool) -> Option<TidyReport> {
+        if let Some(cached) = sema_cache_get(&self.root, "tidy", self.key) {
+            if let Ok(val) = json::from_str::<Json>(&cached) {
+                return Some(deserialize_tidy_report(&val, true));
+            }
         }
-    }
 
-    let tmp_yaml = normalize(&slashes(&format!(
-        "{}/kaon_tidy_{:016x}.yaml",
-        std::env::temp_dir().display(),
-        key
-    )));
-    let _ = fs::remove_file(&tmp_yaml);
+        let tmp_yaml = normalize(&slashes(&format!(
+            "{}/kaon_tidy_{:016x}.yaml",
+            std::env::temp_dir().display(),
+            self.key
+        )));
+        let _ = fs::remove_file(&tmp_yaml);
 
-    let mut cmd = Command::new(tidy_exe);
-    cmd.arg(format!("--checks={checks_str}"))
-        .arg(format!("--export-fixes={tmp_yaml}"))
-        .arg("--quiet")
-        .arg(file_path)
-        .arg("--");
-    for a in &args {
-        cmd.arg(a);
-    }
-    if !cwd.is_empty() {
-        cmd.current_dir(&cwd);
-    }
-    let out = cmd.output().ok()?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let diagnostics = parse_tidy_diagnostics(&stdout, file_path);
-    let fixes = fs::read_to_string(&tmp_yaml)
-        .ok()
-        .map(|y| parse_tidy_yaml_fixes(&y))
-        .unwrap_or_default();
-    let _ = fs::remove_file(&tmp_yaml);
+        let mut cmd = Command::new(&self.exe);
+        cmd.arg(format!("--checks={}", self.checks))
+            .arg(format!("--export-fixes={tmp_yaml}"))
+            .arg("--quiet")
+            .arg(&self.file)
+            .arg("--")
+            .args(&self.args);
+        if !self.cwd.is_empty() {
+            cmd.current_dir(&self.cwd);
+        }
+        let stdout = crate::live::output_of(&mut cmd, cancel);
+        let fixes = fs::read_to_string(&tmp_yaml).ok().map(|y| parse_tidy_yaml_fixes(&y)).unwrap_or_default();
+        let _ = fs::remove_file(&tmp_yaml);
 
-    let report = TidyReport { diagnostics, fixes, from_cache: false };
-    sema_cache_put(&ws.root, "tidy", key, &serialize_tidy_report(&report).to_string());
-    Some(report)
+        let report = TidyReport { diagnostics: parse_tidy_diagnostics(&stdout?, &self.file), fixes, from_cache: false };
+        sema_cache_put(&self.root, "tidy", self.key, &serialize_tidy_report(&report).to_string());
+        Some(report)
+    }
 }
 
 fn parse_tidy_diagnostics(stdout: &str, file_path: &str) -> Vec<TidyDiagnostic> {
@@ -1062,7 +955,7 @@ pub fn run_clang_scan_deps(ws: &CppWorkspaceIndex, file_path: &str) -> Option<P1
     let tc = ClangToolchain::discover();
     let scan_exe = tc.clang_scan_deps.as_ref()?;
     let text = fs::read_to_string(file_path).ok()?;
-    let (compiler, args, cwd, _) = build_clang_args(ws, file_path, false);
+    let (compiler, args, cwd, _) = build_clang_args(ws, file_path);
 
     let key = cache_key_for(ws, tc, file_path, &text, &args, "p1689-v1");
     if let Some(cached) = sema_cache_get(&ws.root, "p1689", key) {

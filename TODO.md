@@ -86,6 +86,29 @@ Unit tests in `fmt.rs`. Both formatters also return the original text if any tok
   they could pass the login on to the real one, and then read and change what is sent. The proofs are only good for one
   address now — `only_clients_with_the_token_get_in`
 
+## 10. The language server in big projects
+
+Measured with `scene/main/node.cpp` of Godot, 4340 lines, in a project with 11500 files.
+
+- [x] S1 An edit takes 38 s and up to 6.5 GB, now 2 s and 0.5 GB: headers are compiled once and kept, and Clang's syntax
+  tree is read while it's written — `the_same_with_compiled_headers`, `splits_after_the_headers`
+- [x] S2 Everybody waits while a file is checked or a project is read — `checks_in_the_background`,
+  `answers_requests_for_diagnostics_when_they_are_known`
+- [x] S3 Each edit makes the maps of all symbols again — `an_edit_changes_the_maps_as_a_rebuild`
+- [x] S4 The index is JSON, and is compressed and saved each time that a project is opened — `a_saved_index_is_the_same`
+
+- [x] S5 Files with C++ modules are checked with all their headers each time, and everybody waits while modules are compiled
+  — `modules_with_compiled_headers`
+- [x] S6 The same in projects that are built with GCC. GCC also refused every header, so that each showed an error —
+  `gcc_with_compiled_headers`, `checks_with_gcc`
+- [x] S7 An edit of a header or a module that isn't saved doesn't count for the files that use it —
+  `edits_that_are_not_saved_count_for_others`, `headers_that_are_not_saved`; tried in Gram 3.7.0
+- [x] S8 A file with `module m;` is taken for the module, instead of the one with `export module m;` —
+  `dependency_stamp_follows_headers`
+
+Known limits: GCC doesn't use compiled headers in files with modules, so that it reads all of them each time. It only reads
+what is saved: until then, Clang says what is wrong in files that use the header, or nobody does without Clang.
+
 ## 9. Internal tools and profiles
 
 - [x] I1 Lithify and Shuriken are always those in Kaon. `LITHIFY_EXTERNAL`, `KAON_EXTERNAL_SHURIKEN` and `SHURIKEN` do

@@ -39,6 +39,21 @@ impl Folders {
         self.lists[dir].get(&key(name)).copied()
     }
 
+    /// Whether `dir` has the file `name`, which may have folders in it.
+    pub fn has_file(&mut self, dir: &str, name: &str) -> bool {
+        let first = name.split('/').next().unwrap_or(name);
+        // Most folders don't even have the first part.
+        if !matches!(first, "." | "..") {
+            match self.find(dir, first) {
+                None => return false,
+                Some(is_dir) if first == name => return !is_dir,
+                Some(_) => {}
+            }
+        }
+        let there = normalize(&join(dir, name));
+        self.find(dirname(&there), crate::util::basename(&there)) == Some(false)
+    }
+
     /// The files that could be meant by the same `#include` as `p`, in folders by their full path and as written.
     fn instead_of(&mut self, base: &str, dirs: &[(String, String)], p: &str) -> Vec<String> {
         let own = key(&full(base, p));
