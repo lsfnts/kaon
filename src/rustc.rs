@@ -1,6 +1,6 @@
 //! The Rust compiler: which target it builds for, and what it says about itself.
 
-use crate::toolchain::{Cache, Compiler};
+use crate::toolchain::{Cache, Compiler, without_lithify};
 use crate::util::*;
 use std::rc::Rc;
 
@@ -9,8 +9,6 @@ pub struct Rustc {
     pub cmd: Vec<String>,
     /// Without `--target`, for procedural macros: they run in the compiler.
     pub host_cmd: Vec<String>,
-    /// What crates are compiled through, to cache them: lithify, unless the compiler was given.
-    pub launcher: Option<String>,
     pub version: String,
     pub target: String,
     /// Where the target's standard library is. Programs with a shared one need it to run.
@@ -25,8 +23,7 @@ impl Rustc {
         let env = std::env::var("RUSTC").ok().filter(|v| !v.trim().is_empty() && !cross);
         let env = env.map(|v| v.split_whitespace().map(str::to_string).collect());
         let given = given.or(env);
-        let launcher = if given.is_none() { which("lithify") } else { None };
-        let mut cmd = given.unwrap_or_else(|| vec!["rustc".into()]);
+        let mut cmd = without_lithify(given.unwrap_or_else(|| vec!["rustc".into()]));
         if which(&cmd[0]).is_none() {
             return Err(format!("no Rust compiler found: {} isn't in PATH", cmd[0]));
         }
@@ -68,17 +65,22 @@ impl Rustc {
             stamp: format!("rustc {cmd:?} {}", o.out),
             cmd,
             host_cmd,
-            launcher,
             version,
             target,
             lib_dir: String::new(),
             sysroot: String::new(),
             cache: cache.clone(),
         };
-        let paths = r.cached(&["--print", "sysroot", "--print", "target-libdir"], "")?;
+        // Not from the cache either: the same version can be somewhere else now.
+        let ask = ["--print", "sysroot", "--print", "target-libdir"].map(String::from);
+        let paths = run_readonly(&[r.cmd.as_slice(), &ask].concat(), "", &[], None)?;
+        if paths.code != 0 {
+            return Err(format!("{} doesn't say where its libraries are:\n{}", r.cmd[0], paths.err));
+        }
         let mut lines = paths.out.lines().map(|l| slashes(l.trim()));
         r.sysroot = lines.next().unwrap_or_default();
         r.lib_dir = lines.next().unwrap_or_default();
+        r.stamp.push_str(&r.sysroot);
         Ok(r)
     }
 

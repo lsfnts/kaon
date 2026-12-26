@@ -11,8 +11,10 @@
 //! - Perfetto / Chrome trace export (`--trace FILE`)
 //! - Built-in subtools (`-t clean|cleandead|restat|deps|analyze|audit|targets`)
 
+use crate::backend::quote;
 use crate::cas::{CasStore, fnv1a_64, hash_file_fast};
 use crate::paint;
+use crate::shadow::{self, Folders};
 use crate::util::{WINDOWS, dirname, join, mkdir, normalize, slashes};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
@@ -25,9 +27,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const GRAPH_MAGIC: &[u8; 4] = b"KGRF";
-const GRAPH_VERSION: u32 = 1;
+const GRAPH_VERSION: u32 = 2;
 const DEPS_MAGIC: &[u8; 4] = b"KDEP";
-const DEPS_VERSION: u32 = 1;
+const DEPS_VERSION: u32 = 3;
 
 // ---------------------------------------------------------------------------
 // Data Model
@@ -69,10 +71,33 @@ pub struct Edge {
     pub generator: bool,
     pub pool: String,
     pub dyndep: String,
+    /// Variables of the environment that the command reads (`depend_env`).
+    pub env_deps: Vec<String>,
+    /// Of the command alone. What decides whether to run it is `action_hash()`.
     pub cmd_hash: u64,
 }
 
 impl Edge {
+    /// The command, together with the current values of the variables it depends on.
+    pub fn action_hash(&self) -> u64 {
+        if self.env_deps.is_empty() {
+            return self.cmd_hash;
+        }
+        let mut s = format!("{:016x}", self.cmd_hash);
+        for n in &self.env_deps {
+            s.push_str(&match env_value(n) {
+                Some(v) => format!("\0{n}={v}"),
+                None => format!("\0{n}"),
+            });
+        }
+        fnv1a_64(s.as_bytes())
+    }
+
+    /// Whether the command tells which files it read.
+    fn finds_deps(&self) -> bool {
+        self.deps_kind == "msvc" || !self.depfile.is_empty()
+    }
+
     pub fn is_phony(&self) -> bool {
         self.rule == "phony"
     }
@@ -102,10 +127,12 @@ pub struct BuildGraph {
 }
 
 /// Entry in `.kaon_log` recording execution timing and content/command fingerprints.
+/// An output without one was never finished: its step failed, or was interrupted.
 #[derive(Clone, Debug)]
 pub struct LogEntry {
     pub start_ms: u64,
     pub end_ms: u64,
+    /// When the step started. It is up to date with inputs that aren't newer, also if its output kept an old time stamp.
     pub mtime_ns: u64,
     pub cmd_hash: u64,
     pub content_hash: u64,
@@ -121,6 +148,19 @@ impl LogEntry {
 pub struct DepsEntry {
     pub mtime_ns: u64,
     pub deps: Vec<String>,
+    /// Variables of the environment that the command said it read, and their values back then.
+    pub env: Vec<(String, Option<String>)>,
+    /// Files that were there and could have been meant instead of those in `deps`. One more may change what is read.
+    pub shadows: Vec<String>,
+}
+
+pub fn env_value(name: &str) -> Option<String> {
+    std::env::var_os(name).map(|v| v.to_string_lossy().into_owned())
+}
+
+/// The current time, to compare with the times of files.
+fn now_ns() -> u64 {
+    std::time::SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64)
 }
 
 #[derive(Clone, Debug)]
@@ -167,27 +207,6 @@ pub fn default_jobs() -> usize {
 // Ninja / build.shuriken Parser
 // ---------------------------------------------------------------------------
 
-fn unescape_path(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let b = s.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'$' && i + 1 < b.len() {
-            match b[i + 1] {
-                b'$' | b' ' | b':' => {
-                    out.push(b[i + 1] as char);
-                    i += 2;
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        out.push(b[i] as char);
-        i += 1;
-    }
-    normalize(&slashes(&out))
-}
-
 fn expand_vars(
     s: &str,
     local: &HashMap<String, String>,
@@ -202,8 +221,9 @@ fn expand_vars(
     let mut i = 0;
     while i < b.len() {
         if b[i] != b'$' {
-            out.push(b[i] as char);
-            i += 1;
+            let end = s[i..].find('$').map_or(b.len(), |n| i + n);
+            out.push_str(&s[i..end]);
+            i = end;
             continue;
         }
         if i + 1 >= b.len() {
@@ -292,15 +312,7 @@ fn split_ninja_paths(s: &str, vars: &HashMap<String, String>) -> Vec<String> {
                 i += 1;
             }
         }
-        let tok = &s[start..i];
-        let expanded = if tok.contains('$') {
-            let empty = HashMap::new();
-            let sp = HashMap::new();
-            let raw = expand_vars(tok, &empty, vars, &sp);
-            normalize(&slashes(&raw))
-        } else {
-            unescape_path(tok)
-        };
+        let expanded = normalize(&slashes(&expand_vars(&s[start..i], &HashMap::new(), vars, &HashMap::new())));
         if !expanded.is_empty() {
             out.push(expanded);
         }
@@ -395,14 +407,6 @@ fn split_sections(s: &str) -> (&str, &str, &str) {
         (Some(p1), None) => (&s[..p1], &s[p1 + 1..], ""),
         (None, Some(p2)) => (&s[..p2], "", &s[p2 + 2..]),
         (None, None) => (s, "", ""),
-    }
-}
-
-fn quote_for_shell(p: &str) -> String {
-    if p.contains(' ') || p.contains('\t') {
-        format!("\"{p}\"")
-    } else {
-        p.to_string()
     }
 }
 
@@ -562,19 +566,24 @@ fn parse_into(
                 ..Default::default()
             });
 
-            let in_str = inputs.iter().map(|p| quote_for_shell(p)).collect::<Vec<_>>().join(" ");
-            let in_nl = inputs.iter().map(|p| quote_for_shell(p)).collect::<Vec<_>>().join("\n");
-            let out_str = outputs.iter().map(|p| quote_for_shell(p)).collect::<Vec<_>>().join(" ");
-            let mut sp: HashMap<&str, String> = HashMap::new();
-            sp.insert("in", in_str);
-            sp.insert("in_newline", in_nl);
-            sp.insert("out", out_str);
+            let quoted = |l: &[String], sep: &str| l.iter().map(|p| quote(p)).collect::<Vec<_>>().join(sep);
+            let sp = HashMap::from([
+                ("in", quoted(&inputs, " ")),
+                ("in_newline", quoted(&inputs, "\n")),
+                ("out", quoted(&outputs, " ")),
+            ]);
+            // The names of files, and what is shown, have no quotes.
+            let plain = HashMap::from([
+                ("in", inputs.join(" ")),
+                ("in_newline", inputs.join("\n")),
+                ("out", outputs.join(" ")),
+            ]);
 
             let command = expand_vars(&rule.command, &local, vars, &sp);
-            let description = expand_vars(&rule.description, &local, vars, &sp);
-            let depfile = expand_vars(&rule.depfile, &local, vars, &sp);
+            let description = expand_vars(&rule.description, &local, vars, &plain);
+            let depfile = expand_vars(&rule.depfile, &local, vars, &plain);
             let deps_kind = expand_vars(&rule.deps, &local, vars, &sp);
-            let rspfile = expand_vars(&rule.rspfile, &local, vars, &sp);
+            let rspfile = expand_vars(&rule.rspfile, &local, vars, &plain);
             let rspfile_content = expand_vars(&rule.rspfile_content, &local, vars, &sp);
             let pool = local.get("pool").cloned().unwrap_or_else(|| expand_vars(&rule.pool, &local, vars, &sp));
             let dyndep = local.get("dyndep").cloned().unwrap_or_else(|| expand_vars(&rule.dyndep, &local, vars, &sp));
@@ -587,6 +596,7 @@ fn parse_into(
                 hash_input.push_str(&rspfile_content);
             }
             let cmd_hash = fnv1a_64(hash_input.as_bytes());
+            let env_deps = local.get("env_deps").map_or(Vec::new(), |v| v.split_whitespace().map(String::from).collect());
 
             let id = graph.edges.len();
             graph.edges.push(Edge {
@@ -607,6 +617,7 @@ fn parse_into(
                 generator,
                 pool,
                 dyndep: if dyndep.is_empty() { String::new() } else { normalize(&slashes(&dyndep)) },
+                env_deps,
                 cmd_hash,
             });
             continue;
@@ -725,6 +736,7 @@ pub fn save_graph_snapshot(build_dir: &str, graph: &BuildGraph) -> Result<(), St
         buf.push(u8::from(e.restat) | (u8::from(e.generator) << 1));
         put_str(&mut buf, &e.pool);
         put_str(&mut buf, &e.dyndep);
+        put_vec_str(&mut buf, &e.env_deps);
         put_u64(&mut buf, e.cmd_hash);
     }
     let path = join(build_dir, ".kaon_graph");
@@ -782,6 +794,7 @@ pub fn load_graph_snapshot(build_dir: &str, filename: &str) -> Option<BuildGraph
         let flags = r.u8()?;
         let pool = r.str()?;
         let dyndep = r.str()?;
+        let env_deps = r.vec_str()?;
         let cmd_hash = r.u64()?;
         let e = Edge {
             id,
@@ -801,6 +814,7 @@ pub fn load_graph_snapshot(build_dir: &str, filename: &str) -> Option<BuildGraph
             generator: flags & 2 != 0,
             pool,
             dyndep,
+            env_deps,
             cmd_hash,
         };
         for o in e.all_outputs() {
@@ -837,6 +851,55 @@ fn stat_mtime(build_dir: &str, path: &str) -> Option<u64> {
     fs::metadata(&full).ok().map(|m| mtime_ns_of(&m))
 }
 
+/// In place of the command's hash: the output is being made.
+const STARTED: &str = "-";
+
+fn log_line(output: &str, e: &LogEntry) -> String {
+    format!(
+        "{}\t{}\t{}\t{output}\t{:016x}\t{:016x}\n",
+        e.start_ms, e.end_ms, e.mtime_ns, e.cmd_hash, e.content_hash
+    )
+}
+
+/// Adds to `.kaon_log` and `.kaon_deps` while building, so that an interrupted build keeps what it finished.
+struct Journal {
+    log: fs::File,
+    deps: fs::File,
+}
+
+impl Journal {
+    /// Both files are written anew first: the end of what an interrupted build wrote may be cut off.
+    fn open(
+        build_dir: &str,
+        log: &HashMap<String, LogEntry>,
+        deps: &HashMap<String, DepsEntry>,
+    ) -> Result<Self, String> {
+        save_deps_db(build_dir, deps)?;
+        save_build_log(build_dir, log)?;
+        let open = |name: &str| {
+            let path = join(build_dir, name);
+            fs::File::options().append(true).open(&path).map_err(|e| format!("can't write {path}: {e}"))
+        };
+        Ok(Journal { log: open(".kaon_log")?, deps: open(".kaon_deps")? })
+    }
+
+    fn started(&mut self, outputs: &[&String]) -> std::io::Result<()> {
+        let text: String = outputs.iter().map(|o| format!("0\t0\t0\t{o}\t{STARTED}\n")).collect();
+        self.log.write_all(text.as_bytes())
+    }
+
+    fn finished(&mut self, entries: &[(String, LogEntry)], deps: Option<(&str, &DepsEntry)>) -> std::io::Result<()> {
+        // The files that were read come first: a step in the log has them.
+        if let Some((out, d)) = deps {
+            let mut buf = Vec::new();
+            put_deps(&mut buf, out, d);
+            self.deps.write_all(&buf)?;
+        }
+        let text: String = entries.iter().map(|(o, e)| log_line(o, e)).collect();
+        self.log.write_all(text.as_bytes())
+    }
+}
+
 pub fn load_build_log(build_dir: &str) -> HashMap<String, LogEntry> {
     let mut map = HashMap::new();
     for fname in [".kaon_log", ".shuriken_log", ".ninja_log"] {
@@ -854,6 +917,11 @@ pub fn load_build_log(build_dir: &str) -> HashMap<String, LogEntry> {
             let Ok(end_ms) = parts[1].parse::<u64>() else { continue };
             let Ok(mtime_ns) = parts[2].parse::<u64>() else { continue };
             let output = normalize(&slashes(parts[3]));
+            // The step was started again. What it finished with follows, if it did.
+            if parts[4] == STARTED {
+                map.remove(&output);
+                continue;
+            }
             let cmd_hash = u64::from_str_radix(parts[4], 16).unwrap_or(0);
             let content_hash = parts.get(5).and_then(|s| u64::from_str_radix(s, 16).ok()).unwrap_or(0);
             map.insert(output, LogEntry { start_ms, end_ms, mtime_ns, cmd_hash, content_hash });
@@ -871,11 +939,7 @@ pub fn save_build_log(build_dir: &str, log: &HashMap<String, LogEntry>) -> Resul
     let mut keys: Vec<&String> = log.keys().collect();
     keys.sort();
     for k in keys {
-        let e = &log[k];
-        out.push_str(&format!(
-            "{}\t{}\t{}\t{}\t{:016x}\t{:016x}\n",
-            e.start_ms, e.end_ms, e.mtime_ns, k, e.cmd_hash, e.content_hash
-        ));
+        out.push_str(&log_line(k, &log[k]));
     }
     let path = join(build_dir, ".kaon_log");
     let tmp = format!("{path}.tmp.{}", std::process::id());
@@ -888,33 +952,51 @@ pub fn save_build_log(build_dir: &str, log: &HashMap<String, LogEntry>) -> Resul
 pub fn load_deps_db(build_dir: &str) -> HashMap<String, DepsEntry> {
     let path = join(build_dir, ".kaon_deps");
     let Ok(data) = fs::read(&path) else { return HashMap::new() };
-    if data.len() < 12 || &data[0..4] != DEPS_MAGIC {
+    if data.len() < 8 || &data[0..4] != DEPS_MAGIC {
         return HashMap::new();
     }
     let mut r = BinReader { data: &data, pos: 4 };
     if r.u32() != Some(DEPS_VERSION) {
         return HashMap::new();
     }
-    let count = r.u32().unwrap_or(0) as usize;
-    let mut map = HashMap::with_capacity(count);
-    for _ in 0..count {
-        let Some(out) = r.str() else { break };
-        let Some(mtime_ns) = r.u64() else { break };
-        let Some(deps) = r.vec_str() else { break };
-        map.insert(out, DepsEntry { mtime_ns, deps });
+    // Of an output that is there more than once, the last one counts. The end may be cut off.
+    let mut map = HashMap::new();
+    while let Some((out, e)) = read_deps(&mut r) {
+        map.insert(out, e);
     }
     map
+}
+
+fn put_deps(buf: &mut Vec<u8>, out: &str, e: &DepsEntry) {
+    put_str(buf, out);
+    put_u64(buf, e.mtime_ns);
+    put_vec_str(buf, &e.deps);
+    put_u32(buf, e.env.len() as u32);
+    for (name, value) in &e.env {
+        put_str(buf, name);
+        buf.push(u8::from(value.is_some()));
+        put_str(buf, value.as_deref().unwrap_or_default());
+    }
+    put_vec_str(buf, &e.shadows);
+}
+
+fn read_deps(r: &mut BinReader) -> Option<(String, DepsEntry)> {
+    let out = r.str()?;
+    let mut e = DepsEntry { mtime_ns: r.u64()?, deps: r.vec_str()?, ..Default::default() };
+    for _ in 0..r.u32()? {
+        let (name, is_set, value) = (r.str()?, r.u8()? != 0, r.str()?);
+        e.env.push((name, is_set.then_some(value)));
+    }
+    e.shadows = r.vec_str()?;
+    Some((out, e))
 }
 
 pub fn save_deps_db(build_dir: &str, db: &HashMap<String, DepsEntry>) -> Result<(), String> {
     let mut buf = Vec::with_capacity(db.len() * 128 + 16);
     buf.extend_from_slice(DEPS_MAGIC);
     put_u32(&mut buf, DEPS_VERSION);
-    put_u32(&mut buf, db.len() as u32);
     for (out, entry) in db {
-        put_str(&mut buf, out);
-        put_u64(&mut buf, entry.mtime_ns);
-        put_vec_str(&mut buf, &entry.deps);
+        put_deps(&mut buf, out, entry);
     }
     let path = join(build_dir, ".kaon_deps");
     let tmp = format!("{path}.tmp.{}", std::process::id());
@@ -964,24 +1046,28 @@ pub fn parse_gcc_depfile(text: &str) -> Vec<String> {
             if i >= b.len() {
                 break;
             }
-            let mut tok = String::new();
+            let mut tok = Vec::new();
             while i < b.len() && !b[i].is_ascii_whitespace() {
-                if b[i] == b'\\' && i + 1 < b.len() && b[i + 1] == b' ' {
-                    tok.push(' ');
-                    i += 2;
-                } else {
-                    tok.push(b[i] as char);
+                if matches!(&b[i..], [b'\\', b' ' | b'#', ..] | [b'$', b'$', ..]) {
                     i += 1;
                 }
+                tok.push(b[i]);
+                i += 1;
             }
             if !tok.is_empty() {
-                deps.push(normalize(&slashes(&tok)));
+                deps.push(normalize(&slashes(&String::from_utf8_lossy(&tok))));
             }
         }
     }
     deps.sort();
     deps.dedup();
     deps
+}
+
+/// The variables that rustc read for `env!()` and `option_env!()`: it lists them in the depfile as `# env-dep:NAME=VALUE`.
+pub fn depfile_env(text: &str) -> Vec<(String, Option<String>)> {
+    let names = text.lines().filter_map(|l| l.strip_prefix("# env-dep:"));
+    names.map(|l| l.split_once('=').map_or(l, |(n, _)| n)).map(|n| (n.to_string(), env_value(n))).collect()
 }
 
 /// Parses MSVC `/showIncludes` output lines (`Note: including file: ...`).
@@ -1085,7 +1171,28 @@ fn available_memory_mb() -> Option<u64> {
 // Command Execution (Direct Spawn Fast Path + Shell Fallback)
 // ---------------------------------------------------------------------------
 
+/// On Windows the program gets the command line as it is written: what needs a shell names it.
+#[cfg(windows)]
+fn add_args(c: &mut Command, command: &str, _: &[String]) {
+    use std::os::windows::process::CommandExt;
+    let command = command.trim_start();
+    let mut quoted = false;
+    let end = command.find(|ch: char| {
+        quoted ^= ch == '"';
+        !quoted && (ch == ' ' || ch == '\t')
+    });
+    c.raw_arg(end.map_or("", |n| command[n..].trim_start()));
+}
+
+#[cfg(not(windows))]
+fn add_args(c: &mut Command, _: &str, argv: &[String]) {
+    c.args(&argv[1..]);
+}
+
 fn needs_shell(cmd: &str) -> bool {
+    if WINDOWS {
+        return false;
+    }
     let mut in_single = false;
     let mut in_double = false;
     let bytes = cmd.as_bytes();
@@ -1094,8 +1201,8 @@ fn needs_shell(cmd: &str) -> bool {
             b'\'' if !in_double => in_single = !in_single,
             b'"' if !in_single && (i == 0 || bytes[i - 1] != b'\\') => in_double = !in_double,
             b'|' | b'&' | b';' | b'>' | b'<' | b'`' | b'\n' if !in_single && !in_double => return true,
-            b'$' if !WINDOWS && !in_single && !in_double => return true,
-            b'%' if WINDOWS && !in_single && !in_double => return true,
+            b'$' if !in_single => return true,
+            b'*' | b'?' | b'[' | b'(' | b'~' if !in_single && !in_double => return true,
             _ => {}
         }
     }
@@ -1233,13 +1340,8 @@ fn run_edge_command(
                 }
             }
         }
-        let prog = crate::util::program_path(&argv[0]);
-        let mut c = Command::new(prog);
-        c.args(&argv[1..]);
-        c
-    } else if WINDOWS {
-        let mut c = Command::new("cmd.exe");
-        c.args(["/d", "/s", "/c", &edge.command]);
+        let mut c = Command::new(crate::util::program_path(&argv[0]));
+        add_args(&mut c, &edge.command, &argv);
         c
     } else {
         let mut c = Command::new("/bin/sh");
@@ -1450,49 +1552,169 @@ fn is_edge_dirty(
     log: &HashMap<String, LogEntry>,
     deps: &HashMap<String, DepsEntry>,
 ) -> bool {
+    let mtime = |p: &String| stats.get(p).copied().flatten();
     if e.is_phony() {
-        return e.outputs.iter().any(|o| stats.get(o).and_then(|v| *v).is_none());
+        // One without inputs is for steps that always run. The others are as dirty as their inputs.
+        return e.all_inputs().next().is_none() && e.outputs.iter().any(|o| mtime(o).is_none());
     }
-    let mut oldest_out = u64::MAX;
+    let hash = e.action_hash();
+    let mut since = u64::MAX;
     for o in e.all_outputs() {
-        let Some(Some(mt)) = stats.get(o) else {
-            return true; // Missing output
-        };
-        if let Some(le) = log.get(o) {
-            if le.cmd_hash != e.cmd_hash {
-                return true; // Command changed
-            }
-        }
-        if *mt < oldest_out {
-            oldest_out = *mt;
-        }
+        let Some(mt) = mtime(o) else { return true };
+        since = since.min(match log.get(o) {
+            // Configuring by hand isn't in the log.
+            le if e.generator => le.map_or(mt, |le| le.mtime_ns.max(mt)),
+            Some(le) if le.cmd_hash == hash => le.mtime_ns,
+            _ => return true, // Another command, or it didn't finish.
+        });
     }
-    if oldest_out == u64::MAX {
+    // An input that is missing may be made by another step, or the command will tell.
+    let changed = |p: &String| mtime(p).is_none_or(|mt| mt > since);
+    if e.non_order_inputs().any(changed) {
         return true;
     }
-    for inp in e.non_order_inputs() {
-        let Some(Some(mt)) = stats.get(inp) else {
-            return true; // Missing input (may be generated or error)
-        };
-        if *mt > oldest_out {
-            return true;
-        }
+    if !e.finds_deps() {
+        return false;
     }
-    // Check discovered header dependencies from `.kaon_deps`
-    if let Some(primary) = e.outputs.first() {
-        if let Some(de) = deps.get(primary) {
-            for h in &de.deps {
-                if let Some(Some(mt)) = stats.get(h) {
-                    if *mt > oldest_out {
-                        return true;
-                    }
-                } else {
-                    return true; // Header deleted/renamed -> rebuild
+    let Some(found) = e.outputs.first().and_then(|o| deps.get(o)) else { return !e.generator };
+    found.env.iter().any(|(n, v)| env_value(n) != *v) || found.deps.iter().any(changed)
+}
+
+/// The files that could be meant instead of those that a step read.
+fn shadows_of(build_dir: &str, e: &Edge, read: &[String], folders: &mut Folders) -> Vec<String> {
+    let dirs = shadow::include_dirs(&split_argv(&e.command));
+    shadow::candidates(folders, build_dir, &dirs, &e.inputs, read)
+}
+
+/// Whether a file was added that may be used instead of one that was read.
+fn has_new_shadow(build_dir: &str, e: &Edge, found: &DepsEntry, folders: &mut Folders) -> bool {
+    shadows_of(build_dir, e, &found.deps, folders).iter().any(|s| found.shadows.binary_search(s).is_err())
+}
+
+/// The steps that targets need, and their order.
+struct Plan {
+    /// Those that a step waits for, and those that wait for it. Each is there once.
+    prereqs: HashMap<usize, Vec<usize>>,
+    dependents: HashMap<usize, Vec<usize>>,
+    order: Vec<usize>,
+}
+
+impl Plan {
+    /// `found` has the files that steps turned out to read, which others may make. `None` if there is a cycle.
+    fn new(graph: &BuildGraph, roots: &[usize], found: &HashMap<String, DepsEntry>) -> Option<Plan> {
+        let mut prereqs: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut dependents: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut stack = roots.to_vec();
+        while let Some(eid) = stack.pop() {
+            if prereqs.contains_key(&eid) {
+                continue;
+            }
+            let e = &graph.edges[eid];
+            let mut ps: Vec<usize> = (e.all_inputs().chain(found_deps(e, found)))
+                .filter_map(|p| graph.out_to_edge.get(p).copied())
+                .collect();
+            ps.sort_unstable();
+            ps.dedup();
+            for &p in &ps {
+                dependents.entry(p).or_default().push(eid);
+            }
+            stack.extend(&ps);
+            prereqs.insert(eid, ps);
+        }
+        let mut waits: HashMap<usize, usize> = prereqs.iter().map(|(&e, ps)| (e, ps.len())).collect();
+        let mut ready: Vec<usize> = waits.iter().filter(|(_, n)| **n == 0).map(|(&e, _)| e).collect();
+        let mut order = Vec::with_capacity(prereqs.len());
+        while let Some(u) = ready.pop() {
+            order.push(u);
+            for v in dependents.get(&u).into_iter().flatten() {
+                let n = waits.get_mut(v).unwrap();
+                *n -= 1;
+                if *n == 0 {
+                    ready.push(*v);
                 }
             }
         }
+        (order.len() == prereqs.len()).then_some(Plan { prereqs, dependents, order })
     }
-    false
+}
+
+/// The files that a step turned out to read, when it last ran.
+fn found_deps<'a>(e: &Edge, found: &'a HashMap<String, DepsEntry>) -> impl Iterator<Item = &'a String> + use<'a> {
+    e.outputs.first().and_then(|o| found.get(o)).into_iter().flat_map(|d| &d.deps)
+}
+
+/// Where the outputs of a step are in the store: the key is of everything that it reads. What it found out only while
+/// running is stored under the key of what is known before that.
+struct CasKeys {
+    known: String,
+    outputs: Vec<String>,
+}
+
+impl CasKeys {
+    fn hashes<'a>(build_dir: &str, files: impl Iterator<Item = &'a String>) -> Option<Vec<(String, u64)>> {
+        files.map(|p| Some((p.clone(), hash_file_fast(&full_path(build_dir, p))?))).collect()
+    }
+
+    fn new(build_dir: &str, e: &Edge) -> Option<Self> {
+        let outputs: Vec<String> = e.all_outputs().cloned().collect();
+        let inputs = Self::hashes(build_dir, e.non_order_inputs())?;
+        Some(CasKeys { known: CasStore::action_key(e.action_hash(), &inputs, &outputs), outputs })
+    }
+
+    fn found_path(&self, store: &CasStore) -> String {
+        format!("{}/{}/{}.deps", store.dir, &self.known[..2], self.known)
+    }
+
+    fn with_found(&self, build_dir: &str, found: &DepsEntry) -> Option<String> {
+        let mut s = self.known.clone();
+        for (n, _) in &found.env {
+            s.push_str(&format!("\0{n}={:?}", env_value(n)));
+        }
+        let hashes = Self::hashes(build_dir, found.deps.iter())?;
+        Some(CasStore::action_key(fnv1a_64(s.as_bytes()), &hashes, &self.outputs))
+    }
+
+    /// Restores the outputs. Returns what the step had found out.
+    fn restore(&self, store: &CasStore, build_dir: &str, e: &Edge) -> Option<DepsEntry> {
+        if !e.finds_deps() {
+            return store.restore_bundle(&self.known, build_dir).map(|_| DepsEntry::default());
+        }
+        let data = fs::read(self.found_path(store)).ok()?;
+        let (_, mut found) = read_deps(&mut BinReader { data: &data, pos: 0 })?;
+        if has_new_shadow(build_dir, e, &found, &mut Folders::default()) {
+            return None;
+        }
+        store.restore_bundle(&self.with_found(build_dir, &found)?, build_dir)?;
+        for (n, v) in &mut found.env {
+            *v = env_value(n);
+        }
+        Some(found)
+    }
+
+    fn store(&self, store: &CasStore, build_dir: &str, e: &Edge, found: &DepsEntry) -> Option<()> {
+        let files: Option<Vec<_>> =
+            self.outputs.iter().map(|o| Some((o.clone(), fs::read(full_path(build_dir, o)).ok()?))).collect();
+        if !e.finds_deps() {
+            return store.put_bundle(&self.known, build_dir, &files?).ok();
+        }
+        store.put_bundle(&self.with_found(build_dir, found)?, build_dir, &files?).ok()?;
+        let mut buf = Vec::new();
+        put_deps(&mut buf, "", found);
+        let path = self.found_path(store);
+        mkdir(dirname(&path)).ok()?;
+        fs::write(path, buf).ok()
+    }
+}
+
+/// The path from the build folder, by which the steps know their files, of an absolute one that is in it.
+fn in_build_dir(build_dir: &str, p: &str) -> Option<String> {
+    let start = p.get(..build_dir.len())?;
+    let same = if WINDOWS { start.eq_ignore_ascii_case(build_dir) } else { start == build_dir };
+    p[build_dir.len()..].strip_prefix('/').filter(|_| same).map(String::from)
+}
+
+fn full_path(build_dir: &str, p: &str) -> String {
+    if Path::new(p).is_absolute() { p.to_string() } else { join(build_dir, p) }
 }
 
 fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Result<u8, String> {
@@ -1505,117 +1727,60 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
         graph.edges.iter().filter_map(|e| e.outputs.first().cloned()).collect()
     };
 
-    // Resolve root edge IDs and walk reachable subgraph (DFS with cycle detection).
-    let mut needed_edges: Vec<usize> = Vec::new();
-    let mut visited: HashSet<usize> = HashSet::new();
-    let mut stack: Vec<usize> = Vec::new();
+    let mut root_ids = Vec::with_capacity(roots.len());
     for r in &roots {
-        if let Some(&eid) = graph.out_to_edge.get(r) {
-            if visited.insert(eid) {
-                stack.push(eid);
-            }
-        } else {
-            return Err(format!("unknown target `{r}`"));
-        }
-    }
-    while let Some(eid) = stack.pop() {
-        needed_edges.push(eid);
-        let e = &graph.edges[eid];
-        for inp in e.all_inputs() {
-            if let Some(&dep_eid) = graph.out_to_edge.get(inp) {
-                if visited.insert(dep_eid) {
-                    stack.push(dep_eid);
-                }
-            }
-        }
+        root_ids.push(*graph.out_to_edge.get(r).ok_or_else(|| format!("unknown target `{r}`"))?);
     }
 
     let log = load_build_log(build_dir);
     let deps_db = load_deps_db(build_dir);
 
+    // What was found out in an earlier build may contradict the project as it is now.
+    let Plan { prereqs, dependents, order: topo_order } = Plan::new(graph, &root_ids, &deps_db)
+        .or_else(|| Plan::new(graph, &root_ids, &HashMap::new()))
+        .ok_or("dependency cycle detected in build graph")?;
+
     // Collect all unique paths for parallel batch pre-stat.
-    let mut all_paths: HashSet<String> = HashSet::with_capacity(needed_edges.len() * 4);
-    for &eid in &needed_edges {
+    let mut all_paths: HashSet<String> = HashSet::with_capacity(topo_order.len() * 4);
+    for &eid in &topo_order {
         let e = &graph.edges[eid];
         for p in e.all_outputs().chain(e.all_inputs()) {
             all_paths.insert(p.clone());
         }
-        if let Some(primary) = e.outputs.first() {
-            if let Some(de) = deps_db.get(primary) {
-                for h in &de.deps {
-                    all_paths.insert(h.clone());
-                }
-            }
-        }
+        all_paths.extend(found_deps(e, &deps_db).cloned());
     }
     let path_vec: Vec<String> = all_paths.into_iter().collect();
-    let stats = stat_batch(build_dir, &path_vec);
-
-    // Build reverse adjacency (`dep_eid -> Vec<consumer_eid>`) and compute dirty edges bottom-up.
-    let mut dependents: HashMap<usize, Vec<usize>> = HashMap::new();
-    let mut prereqs: HashMap<usize, Vec<usize>> = HashMap::new();
-    for &eid in &needed_edges {
+    let mut stats = stat_batch(build_dir, &path_vec);
+    // A phony output that isn't a file is as new as the newest input.
+    for &eid in &topo_order {
         let e = &graph.edges[eid];
-        let mut ps = Vec::new();
-        for inp in e.all_inputs() {
-            if let Some(&dep_eid) = graph.out_to_edge.get(inp) {
-                if visited.contains(&dep_eid) {
-                    ps.push(dep_eid);
-                    dependents.entry(dep_eid).or_default().push(eid);
-                }
-            }
+        if !e.is_phony() || e.all_inputs().next().is_none() {
+            continue;
         }
-        ps.sort_unstable();
-        ps.dedup();
-        prereqs.insert(eid, ps);
-    }
-
-    // Topological sort (Kahn) to propagate dirtiness & compute reverse critical-path weights.
-    let mut in_deg: HashMap<usize, usize> = HashMap::with_capacity(needed_edges.len());
-    let mut topo_q = Vec::new();
-    for &eid in &needed_edges {
-        let deg = prereqs.get(&eid).map_or(0, |v| v.len());
-        in_deg.insert(eid, deg);
-        if deg == 0 {
-            topo_q.push(eid);
+        let newest = e.non_order_inputs().try_fold(0, |t, p| Some(stats.get(p).copied().flatten()?.max(t)));
+        for o in &e.outputs {
+            let mt = stats.entry(o.clone()).or_default();
+            *mt = mt.or(newest);
         }
-    }
-    let mut topo_order = Vec::with_capacity(needed_edges.len());
-    while let Some(u) = topo_q.pop() {
-        topo_order.push(u);
-        if let Some(consumers) = dependents.get(&u) {
-            for &v in consumers {
-                if let Some(d) = in_deg.get_mut(&v) {
-                    *d -= 1;
-                    if *d == 0 {
-                        topo_q.push(v);
-                    }
-                }
-            }
-        }
-    }
-    if topo_order.len() != needed_edges.len() {
-        return Err("dependency cycle detected in build graph".into());
     }
 
     // Mark dirty edges (distinguishing locally dirty vs. transitively dirty for content-hashed early cutoff).
     let mut dirty: HashSet<usize> = HashSet::new();
     let mut locally_dirty: HashSet<usize> = HashSet::new();
+    let mut folders = Folders::default();
     for &eid in &topo_order {
         let e = &graph.edges[eid];
-        let local = is_edge_dirty(e, &stats, &log, &deps_db);
+        let found = e.outputs.first().filter(|_| e.finds_deps()).and_then(|o| deps_db.get(o));
+        let local = is_edge_dirty(e, &stats, &log, &deps_db)
+            || found.is_some_and(|f| has_new_shadow(build_dir, e, f, &mut folders));
         if local {
             locally_dirty.insert(eid);
             dirty.insert(eid);
             continue;
         }
-        for inp in e.non_order_inputs() {
-            if let Some(&dep_eid) = graph.out_to_edge.get(inp) {
-                if dirty.contains(&dep_eid) {
-                    dirty.insert(eid);
-                    break;
-                }
-            }
+        let mut read = e.non_order_inputs().chain(found_deps(e, &deps_db));
+        if read.any(|p| graph.out_to_edge.get(p).is_some_and(|d| dirty.contains(d))) {
+            dirty.insert(eid);
         }
     }
 
@@ -1702,6 +1867,7 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
         cutoff_pruned: usize,
         log: HashMap<String, LogEntry>,
         deps_db: HashMap<String, DepsEntry>,
+        journal: Option<Journal>,
         traces: Vec<TraceEvent>,
     }
 
@@ -1735,6 +1901,7 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
         }
     }
 
+    let journal = Some(Journal::open(build_dir, &log, &deps_db)?);
     let shared = Arc::new((
         Mutex::new(Shared {
             ready: ready_heap,
@@ -1750,6 +1917,7 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
             cutoff_pruned: 0,
             log,
             deps_db,
+            journal,
             traces: Vec::new(),
         }),
         Condvar::new(),
@@ -1836,18 +2004,40 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
                     if edge.is_phony() {
                         let mut st = lock.lock().unwrap();
                         st.running -= 1;
-                        st.unlock(eid, dependents, crit_weight, locally_dirty, false);
+                        let unchanged = st.skipped_by_cutoff.contains(&eid);
+                        st.unlock(eid, dependents, crit_weight, locally_dirty, unchanged);
                         cvar.notify_all();
                         continue;
                     }
 
                     // Check if all dirty prerequisites were pruned by content-hashed early cutoff.
-                    let can_prune = {
+                    let step_start = now_ns();
+                    let old_entries: Option<Vec<(String, LogEntry)>> = {
                         let st = lock.lock().unwrap();
-                        st.skipped_by_cutoff.contains(&eid)
+                        let entry = |o: &String| Some((o.clone(), st.log.get(o)?.clone()));
+                        let entries = if st.skipped_by_cutoff.contains(&eid) {
+                            edge.all_outputs().map(entry).collect::<Option<Vec<_>>>()
+                        } else {
+                            None
+                        };
+                        // A source may have changed since the build started.
+                        entries.filter(|l| {
+                            let since = l.iter().map(|(_, e)| e.mtime_ns).min().unwrap_or(0);
+                            (edge.non_order_inputs().chain(found_deps(edge, &st.deps_db)))
+                                .filter(|p| !graph.out_to_edge.contains_key(*p))
+                                .all(|p| stat_mtime(build_dir, p).is_some_and(|mt| mt <= since))
+                        })
                     };
-                    if can_prune {
+                    if let Some(mut entries) = old_entries {
                         let mut st = lock.lock().unwrap();
+                        // The inputs were made again, but are the same: it is up to date with them.
+                        for (o, e) in &mut entries {
+                            e.mtime_ns = step_start;
+                            st.log.insert(o.clone(), e.clone());
+                        }
+                        if let Some(j) = &mut st.journal {
+                            let _ = j.finished(&entries, None);
+                        }
                         st.running -= 1;
                         st.completed += 1;
                         st.cutoff_pruned += 1;
@@ -1862,7 +2052,7 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
                     }
 
                     // Snapshot pre-execution output hashes for early cutoff.
-                    let check_cutoff = opt.content_hash && (edge.restat || edge.rule.contains("CUSTOM") || edge.outputs.iter().any(|o| o.ends_with(".h") || o.ends_with(".hpp")));
+                    let check_cutoff = opt.content_hash && (edge.restat || edge.rule.contains("CUSTOM") || edge.outputs.iter().any(|o| [".h", ".hpp", ".o", ".obj", ".pcm", ".rlib"].iter().any(|e| o.ends_with(e))));
                     let pre_hashes: Vec<(String, Option<u64>)> = if check_cutoff {
                         edge.all_outputs()
                             .map(|o| {
@@ -1874,36 +2064,26 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
                         Vec::new()
                     };
 
+                    {
+                        let mut st = lock.lock().unwrap();
+                        let outs: Vec<&String> = edge.all_outputs().collect();
+                        for o in &outs {
+                            st.log.remove(*o);
+                        }
+                        if let Some(j) = &mut st.journal {
+                            let _ = j.started(&outs);
+                        }
+                    }
+
                     let edge_start = Instant::now();
                     let start_ms = build_start.elapsed().as_millis() as u64;
                     let ts_us = build_start.elapsed().as_micros() as u64;
 
                     // Optional CAS lookup before spawning process.
-                    let mut cas_hit = false;
-                    let mut cas_key = None;
-                    if let Some(store) = cas {
-                        if !edge.generator && edge.pool != "console" {
-                            let mut in_hashes = Vec::new();
-                            let mut all_ok = true;
-                            for inp in edge.non_order_inputs() {
-                                let full = if Path::new(inp).is_absolute() { inp.clone() } else { join(build_dir, inp) };
-                                if let Some(h) = hash_file_fast(&full) {
-                                    in_hashes.push((inp.clone(), h));
-                                } else {
-                                    all_ok = false;
-                                    break;
-                                }
-                            }
-                            if all_ok {
-                                let outs: Vec<String> = edge.all_outputs().cloned().collect();
-                                let key = CasStore::action_key(edge.cmd_hash, &in_hashes, &outs);
-                                if store.restore_bundle(&key, build_dir).is_some() {
-                                    cas_hit = true;
-                                }
-                                cas_key = Some(key);
-                            }
-                        }
-                    }
+                    let cas = cas.as_ref().filter(|_| !edge.generator && edge.pool != "console");
+                    let cas = cas.and_then(|store| Some((store, CasKeys::new(build_dir, edge)?)));
+                    let restored = cas.as_ref().and_then(|(store, keys)| keys.restore(store, build_dir, edge));
+                    let cas_hit = restored.is_some();
 
                     let (code, stdout, stderr, lithify_hit) = if cas_hit {
                         (0, String::new(), String::new(), false)
@@ -1918,50 +2098,51 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
                     let end_ms = build_start.elapsed().as_millis() as u64;
 
                     // Parse depfile or MSVC /showIncludes on success.
-                    let mut discovered_deps = Vec::new();
+                    let mut found = restored.unwrap_or_default();
                     let mut clean_stdout = stdout;
                     if code == 0 && !cas_hit {
+                        let mut found_all = true;
                         if edge.deps_kind == "msvc" {
-                            let (d, filtered) = parse_msvc_includes(&clean_stdout);
-                            discovered_deps = d;
-                            clean_stdout = filtered;
+                            (found.deps, clean_stdout) = parse_msvc_includes(&clean_stdout);
                         } else if !edge.depfile.is_empty() {
-                            let df = join(build_dir, &edge.depfile);
-                            if let Ok(text) = fs::read_to_string(&df) {
-                                discovered_deps = parse_gcc_depfile(&text);
+                            let df = full_path(build_dir, &edge.depfile);
+                            if let Ok(data) = fs::read(&df) {
+                                let text = String::from_utf8_lossy(&data);
+                                found.deps = parse_gcc_depfile(&text);
+                                found.env = depfile_env(&text);
                                 let _ = fs::remove_file(&df);
+                            } else {
+                                found_all = false;
                             }
                         }
-                    }
+                        for d in &mut found.deps {
+                            if let Some(rel) = in_build_dir(build_dir, d) {
+                                *d = rel;
+                            }
+                        }
+                        found.deps.retain(|d| !edge.all_outputs().any(|o| o == d));
+                        if edge.finds_deps() {
+                            let there = shadows_of(build_dir, edge, &found.deps, &mut Folders::default());
+                            found.shadows = shadow::seen_by(build_dir, step_start, there);
+                        }
 
-                    // Populate CAS on miss.
-                    if code == 0 && !cas_hit {
-                        if let (Some(store), Some(key)) = (cas, cas_key.as_ref()) {
-                            let mut bundle = Vec::new();
-                            let mut ok = true;
-                            for o in edge.all_outputs() {
-                                let full = if Path::new(o).is_absolute() { o.clone() } else { join(build_dir, o) };
-                                if let Ok(bytes) = fs::read(&full) {
-                                    bundle.push((o.clone(), bytes));
-                                } else {
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                            if ok && !bundle.is_empty() {
-                                let _ = store.put_bundle(key, &bundle);
-                            }
+                        // Populate CAS on miss, unless an input changed after the step started.
+                        let is_old = |p: &String| stat_mtime(build_dir, p).is_some_and(|mt| mt <= step_start);
+                        if let Some((store, keys)) = &cas
+                            && found_all
+                            && edge.non_order_inputs().chain(&found.deps).all(is_old)
+                        {
+                            let _ = keys.store(store, build_dir, edge, &found);
                         }
                     }
 
                     // Check content-hashed early cutoff.
                     let mut unchanged = false;
-                    let mut out_hashes: Vec<(String, u64, u64)> = Vec::new();
+                    let mut entries: Vec<(String, LogEntry)> = Vec::new();
                     if code == 0 {
                         unchanged = check_cutoff && !pre_hashes.is_empty();
                         for o in edge.all_outputs() {
-                            let full = if Path::new(o).is_absolute() { o.clone() } else { join(build_dir, o) };
-                            let mt = fs::metadata(&full).ok().map_or(0, |m| mtime_ns_of(&m));
+                            let full = full_path(build_dir, o);
                             let ch = if check_cutoff { hash_file_fast(&full).unwrap_or(0) } else { 0 };
                             if unchanged {
                                 let prev = pre_hashes.iter().find(|(k, _)| k == o).and_then(|(_, h)| *h);
@@ -1969,7 +2150,8 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
                                     unchanged = false;
                                 }
                             }
-                            out_hashes.push((o.clone(), mt, ch));
+                            let (mtime_ns, cmd_hash) = (step_start, edge.action_hash());
+                            entries.push((o.clone(), LogEntry { start_ms, end_ms, mtime_ns, cmd_hash, content_hash: ch }));
                         }
                     }
 
@@ -2034,23 +2216,15 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
                             stop_flag.store(true, AtomOrd::Relaxed);
                         }
                     } else {
-                        for (o, mt, ch) in &out_hashes {
-                            st.log.insert(
-                                o.clone(),
-                                LogEntry {
-                                    start_ms,
-                                    end_ms,
-                                    mtime_ns: *mt,
-                                    cmd_hash: edge.cmd_hash,
-                                    content_hash: *ch,
-                                },
-                            );
+                        found.mtime_ns = step_start;
+                        let primary = edge.outputs.first().filter(|_| edge.finds_deps());
+                        if let Some(j) = &mut st.journal {
+                            let _ = j.finished(&entries, primary.map(|o| (o.as_str(), &found)));
                         }
-                        if !discovered_deps.is_empty() {
-                            if let Some((primary, mt, _)) = out_hashes.first() {
-                                st.deps_db.insert(primary.clone(), DepsEntry { mtime_ns: *mt, deps: discovered_deps });
-                            }
+                        if let Some(o) = primary {
+                            st.deps_db.insert(o.clone(), found);
                         }
+                        st.log.extend(entries);
                         st.unlock(eid, dependents, crit_weight, locally_dirty, unchanged);
                     }
                     cvar.notify_all();
@@ -2066,7 +2240,8 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
     if let Some(ref l) = lithify {
         l.flush_stats();
     }
-    let st = shared.0.lock().unwrap();
+    let mut st = shared.0.lock().unwrap();
+    st.journal = None;
     let _ = save_build_log(build_dir, &st.log);
     let _ = save_deps_db(build_dir, &st.deps_db);
     if let Some(ref trace_path) = opt.trace_file {
@@ -2135,14 +2310,14 @@ fn run_subtool(build_dir: &str, graph: &BuildGraph, tool: &str, targets: &[Strin
                 if let Some(mt) = stat_mtime(build_dir, &f) {
                     if let Some(entry) = log.get_mut(&f) {
                         entry.mtime_ns = mt;
-                    } else if let Some(&eid) = graph.out_to_edge.get(&f) {
+                    } else if let Some(&eid) = graph.out_to_edge.get(&f).filter(|&&id| graph.edges[id].generator) {
                         log.insert(
                             f,
                             LogEntry {
                                 start_ms: 0,
                                 end_ms: 0,
                                 mtime_ns: mt,
-                                cmd_hash: graph.edges[eid].cmd_hash,
+                                cmd_hash: graph.edges[eid].action_hash(),
                                 content_hash: 0,
                             },
                         );

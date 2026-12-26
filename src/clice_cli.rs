@@ -3,7 +3,7 @@
 //! Commands:
 //! - `kaon index [stats] [--workspace DIR] [--json]`       — Resumable KCAS-v3 persisted disk index
 //! - `kaon query <symbols|references|callgraph|includers|modules> [NAME] [--workspace DIR] [--json]`
-//! - `kaon refactor rename <OLD> <NEW> [--workspace DIR] [--dry-run] [--json]`
+//! - `kaon refactor rename <OLD> <NEW> [SOURCE_DIR] [--apply] [--json]`
 //! - `kaon lint [--workspace DIR] [-j N] [--checks LIST] [--fix]`
 //! - `kaon modularize <FILE> [--module NAME] [--out DIR] [--dry-run]`
 //! - `kaon inspect <hover|symbols|references|tokens|inlay|links|modules> <FILE> [LINE:COL] [--workspace DIR]`
@@ -125,6 +125,8 @@ pub fn ensure_module_pcms(ws: &CppWorkspaceIndex, file: &str) -> Vec<String> {
 
     let mut built_any = false;
     for (mod_name, mod_file) in &order {
+        // A module also depends on what it includes and imports.
+        let deps = ws.dependency_stamp(mod_file);
         let Ok(src_bytes) = fs::read(mod_file) else { continue };
         let std_flag = ws
             .compile_cmd_for(mod_file)
@@ -132,22 +134,23 @@ pub fn ensure_module_pcms(ws: &CppWorkspaceIndex, file: &str) -> Vec<String> {
             .unwrap_or("-std=c++23");
         let safe_mod = mod_name.replace(':', "-");
         let pcm_path = join(&pcm_dir, &format!("{safe_mod}.pcm"));
-        let key_hash = khash64(&src_bytes) ^ khash64(std_flag.as_bytes());
-        let cas_blob = join(&cas_dir, &format!("{safe_mod}-{key_hash:016x}.kcas"));
+        let key_hash = khash64(format!("{:016x} {std_flag} {deps:016x}", khash64(&src_bytes)).as_bytes());
+        let key_text = format!("{key_hash:016x}");
+        let cas_blob = join(&cas_dir, &format!("{safe_mod}-{key_text}.kcas"));
+        // Says which version of the module the `.pcm` is of.
+        let key_path = format!("{pcm_path}.key");
 
         // Reuse cached KCAS v3 `.pcm` across sessions if available.
-        if is_file(&cas_blob) {
-            if !is_file(&pcm_path) {
-                if let Ok(enc) = fs::read(&cas_blob) {
-                    if let Ok(raw) = decode_kcas(&enc) {
-                        let _ = fs::write(&pcm_path, raw);
-                    }
-                }
-            }
-            if is_file(&pcm_path) {
-                built_any = true;
-                continue;
-            }
+        if is_file(&pcm_path) && fs::read_to_string(&key_path).is_ok_and(|k| k == key_text) {
+            built_any = true;
+            continue;
+        }
+        let _ = fs::remove_file(&key_path);
+        let cached = fs::read(&cas_blob).ok().and_then(|enc| decode_kcas(&enc).ok());
+        if cached.is_some_and(|raw| fs::write(&pcm_path, raw).is_ok()) {
+            let _ = fs::write(&key_path, &key_text);
+            built_any = true;
+            continue;
         }
 
         let mut cmd = Command::new(&clang);
@@ -165,6 +168,7 @@ pub fn ensure_module_pcms(ws: &CppWorkspaceIndex, file: &str) -> Vec<String> {
                 let enc = encode_kcas_profile(&raw_pcm, CompressionProfile::Deep);
                 let _ = fs::write(&cas_blob, enc);
             }
+            let _ = fs::write(&key_path, &key_text);
             built_any = true;
         }
     }
@@ -405,7 +409,7 @@ pub fn query_cmd(args: &[String]) -> Result<u8, String> {
 }
 
 // ---------------------------------------------------------------------------
-// `kaon refactor rename <OLD> <NEW> [--workspace DIR] [--dry-run] [--json]`
+// `kaon refactor rename <OLD> <NEW> [SOURCE_DIR] [--apply] [--json]`
 // ---------------------------------------------------------------------------
 
 pub fn refactor_cmd(args: &[String]) -> Result<u8, String> {
@@ -424,16 +428,18 @@ pub fn refactor_cmd(args: &[String]) -> Result<u8, String> {
         return refactor_ast_cmd(op, &args[1..]);
     }
     if op != "rename" || args.len() < 3 {
-        return Err("usage: kaon refactor <rename OLD NEW | extract-var FILE SL:SC-EL:EC [--name X] | extract-fn FILE SL:SC-EL:EC [--name F] | inline-var FILE LINE:COL | gen-def FILE LINE | pragma-once FILE | implement-overrides FILE LINE | deducing-this FILE LINE | range-for FILE LINE> [--workspace DIR] [--verify] [--apply|--dry-run] [--json]".into());
+        return Err("usage: kaon refactor <rename OLD NEW [SOURCE_DIR] | extract-var FILE SL:SC-EL:EC [--name X] | extract-fn FILE SL:SC-EL:EC [--name F] | inline-var FILE LINE:COL | gen-def FILE LINE | pragma-once FILE | implement-overrides FILE LINE | deducing-this FILE LINE | range-for FILE LINE> [--workspace DIR] [--verify] [--apply|--dry-run] [--json]".into());
     }
     let old_name = &args[1];
     let new_name = &args[2];
     let mut workspace_arg: Option<String> = None;
-    let mut dry_run = false;
+    // As with the other refactorings, files are only written with `--apply`.
+    let mut dry_run = true;
     let mut as_json = false;
     let mut i = 3;
     while i < args.len() {
         match args[i].as_str() {
+            "--apply" => dry_run = false,
             "--dry-run" => dry_run = true,
             "--json" => as_json = true,
             "--workspace" | "-C" => {
@@ -442,6 +448,12 @@ pub fn refactor_cmd(args: &[String]) -> Result<u8, String> {
             }
             a if a.starts_with("--workspace=") => {
                 workspace_arg = Some(a.trim_start_matches("--workspace=").to_string());
+            }
+            a if !a.starts_with('-') && workspace_arg.is_none() => {
+                if !Path::new(a).is_dir() {
+                    return Err(format!("refactor: there is no folder `{a}`"));
+                }
+                workspace_arg = Some(a.to_string());
             }
             other => return Err(format!("unknown refactor option `{other}`")),
         }
@@ -466,8 +478,7 @@ pub fn refactor_cmd(args: &[String]) -> Result<u8, String> {
         let mut file_edits = 0usize;
         for (ln, col, end_col) in edits {
             if let Some(line) = lines.get_mut(ln) {
-                let clean_len = line.trim_end_matches('\r').len();
-                if end_col <= clean_len && &line[col..end_col] == old_name {
+                if line.get(col..end_col) == Some(old_name.as_str()) {
                     line.replace_range(col..end_col, new_name);
                     file_edits += 1;
                 }
@@ -494,12 +505,12 @@ pub fn refactor_cmd(args: &[String]) -> Result<u8, String> {
             })
         );
     } else {
-        let mode = if dry_run { " (dry-run)" } else { "" };
+        let (done, mode) = if dry_run { ("Would rename", "; pass --apply to write") } else { ("Renamed", "") };
         for (f, n) in &touched_files {
             println!("  {f}: {n} edit(s)");
         }
         println!(
-            "{} Renamed `{old_name}` -> `{new_name}` ({total_edits} edits across {} file(s)){mode}",
+            "{} {done} `{old_name}` -> `{new_name}` ({total_edits} edits across {} file(s)){mode}",
             paint("OK:", 32),
             touched_files.len()
         );

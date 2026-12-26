@@ -1,18 +1,25 @@
+; Where several patterns fit, the last one counts.
+(identifier) @variable
 (comment) @comment
-(string) @string
 (number) @number
 (bool) @boolean
+(string) @string
+(escape_sequence) @string.escape
 
 [
   "if" "elif" "else" "endif"
-  "foreach" "endforeach"
-  "break" "continue"
-  "and" "or" "not" "in"
+  "foreach" "endforeach" "in"
+  "and" "or" "not"
+  (keyword_break)
+  (keyword_continue)
 ] @keyword
 
-(normal_command
-  command: (identifier) @function.builtin
-  (#match? @function.builtin "^(project|executable|library|static_library|shared_library|both_libraries|custom_target|generator|dependency|declare_dependency|subdir|subproject|test|benchmark|add_test_setup|add_project_arguments|add_project_dependencies|include_directories|configure_file|option|get_option|import|find_program|summary|message|warning|error|files)$"))
+["=" "==" "!=" "+" "+=" "-=" "/" "/=" "<" ">" ">=" "?"] @operator
+["(" ")" "[" "]" "{" "}"] @punctuation.bracket
+["," "." ":"] @punctuation.delimiter
 
-(keyword_item key: (identifier) @property)
-(identifier) @variable
+(normal_command command: (identifier) @function)
+(pair key: (identifier) @property)
+
+((identifier) @variable.special
+  (#match? @variable.special "^(kaon|meson|build_machine|host_machine|target_machine)$"))

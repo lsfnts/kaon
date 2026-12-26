@@ -2,14 +2,14 @@
 //! from what is on the command line, so that nobody has to name it, and nothing typed earlier is remembered.
 
 use crate::util::*;
-use crate::{State, generate};
+use crate::{State, generate, profile};
 
 /// Options and compilers of the person who builds, for all their builds of a project.
 const PERSONAL: &str = "custom.ini";
 
 /// Commands that work on a build folder.
 const COMMANDS: &[&str] =
-    &["compile", "test", "watch", "clean", "configure", "introspect", "graph", "analyze", "doctor"];
+    &["compile", "test", "watch", "clean", "configure", "introspect", "graph", "analyze", "doctor", "ide"];
 
 pub enum Meaning {
     /// The command with its build folder.
@@ -25,7 +25,7 @@ fn is_build_folder(d: &str) -> bool {
 }
 
 /// The innermost folder from here upwards whose build file has a `project()`.
-fn find_project() -> Option<String> {
+pub fn find_project() -> Option<String> {
     let is_call = |l: &str| l.trim_start().strip_prefix("project").is_some_and(|r| r.trim_start().starts_with('('));
     let mut dir = std::path::PathBuf::from(absolute("."));
     loop {
@@ -45,19 +45,6 @@ fn option(a: &str) -> Option<(&str, &str)> {
     let ok = k.starts_with(|c: char| c.is_ascii_alphabetic())
         && k.chars().all(|c| c.is_ascii_alphanumeric() || "_-.:".contains(c));
     ok.then_some((k, v))
-}
-
-fn find_profile(src: &str, name: &str) -> Result<String, String> {
-    let tries = [name.to_string(), format!("{name}.ini"), format!("profiles/{name}.ini")];
-    if let Some(p) = tries.iter().map(|t| join(src, t)).find(|p| is_file(p)) {
-        return Ok(p);
-    }
-    let files = std::fs::read_dir(join(src, "profiles")).into_iter().flatten().flatten();
-    let mut known: Vec<String> =
-        files.filter_map(|e| e.file_name().to_string_lossy().strip_suffix(".ini").map(String::from)).collect();
-    known.sort();
-    let known = if known.is_empty() { "there is no profiles/*.ini".into() } else { format!("there is {}", known.join(", ")) };
-    Err(format!("no profile `{name}`: {known}"))
 }
 
 /// The name of the build folder: the profile and the options, so that each set of them keeps its own objects.
@@ -136,11 +123,10 @@ pub fn resolve(args: &[String]) -> Result<Meaning, String> {
     }
 
     let mut want = State { src: src.clone(), ..State::default() };
-    let mut profile = None;
     let mut kept = Vec::new();
     for a in rest {
         match option(&a) {
-            Some(("profile", v)) => profile = Some(v.to_string()),
+            Some(("profile", v)) => want.profile = Some(v.to_string()),
             Some((k, v)) => drop(want.options.insert(k.into(), v.into())),
             None => kept.push(a),
         }
@@ -149,10 +135,10 @@ pub fn resolve(args: &[String]) -> Result<Meaning, String> {
     if is_file(&personal) {
         want.native.push(personal);
     }
-    if let Some(p) = &profile {
-        want.native.push(find_profile(&src, p)?);
+    if let Some(p) = &want.profile {
+        want.layers = profile::layers(&src, p)?.iter().map(|l| l.name().to_string()).collect();
     }
-    let build = join(&src, &format!("build/{}", folder_name(profile.as_deref(), &want.options)));
+    let build = join(&src, &format!("build/{}", folder_name(want.profile.as_deref(), &want.options)));
     if command != "clean" {
         set_up(&build, &want)?;
     } else if !is_build_folder(&build) {

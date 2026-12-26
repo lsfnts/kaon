@@ -10,7 +10,7 @@
 use crate::cpp_index::{CppSymbol, CppWorkspaceIndex};
 use crate::json;
 use crate::json::Value as Json;
-use crate::lsp::path_to_uri;
+use crate::lsp::{Columns, PositionEncoding, path_to_uri};
 use crate::util::{absolute, is_dir, normalize, slashes};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
@@ -179,6 +179,7 @@ pub fn emit_lsif<W: Write>(ws: &CppWorkspaceIndex, writer: &mut W) -> Result<Lsi
 
     let mut total_ranges = 0usize;
     let empty_live: HashMap<String, String> = HashMap::new();
+    let mut columns = Columns::new(PositionEncoding::Utf16, &empty_live);
     // Deduplicate `(file, line, col, end_col)` range vertices so each span is emitted once.
     let mut range_cache: HashMap<(String, usize, usize, usize), usize> = HashMap::new();
 
@@ -233,8 +234,8 @@ pub fn emit_lsif<W: Write>(ws: &CppWorkspaceIndex, writer: &mut W) -> Result<Lsi
                 let r = em.vertex(
                     "range",
                     json!({
-                        "start": {"line": sym.line, "character": sym.col},
-                        "end": {"line": sym.line, "character": sym.end_col}
+                        "start": {"line": sym.line, "character": columns.col(&sym.file, sym.line, sym.col)},
+                        "end": {"line": sym.line, "character": columns.col(&sym.file, sym.line, sym.end_col)}
                     }),
                 )?;
                 range_cache.insert(rkey.clone(), r);
@@ -284,8 +285,8 @@ pub fn emit_lsif<W: Write>(ws: &CppWorkspaceIndex, writer: &mut W) -> Result<Lsi
                 let r = em.vertex(
                     "range",
                     json!({
-                        "start": {"line": ln, "character": col},
-                        "end": {"line": ln, "character": end_col}
+                        "start": {"line": ln, "character": columns.col(&f, ln, col)},
+                        "end": {"line": ln, "character": columns.col(&f, ln, end_col)}
                     }),
                 )?;
                 range_cache.insert(rkey, r);

@@ -10,38 +10,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-fn find_shuriken() -> Result<String, String> {
-    if let Ok(s) = std::env::var("SHURIKEN") {
-        return which(&s).ok_or_else(|| format!("the program {s} in the variable SHURIKEN doesn't exist"));
-    }
-    which("shuriken").ok_or_else(|| {
-        "shuriken isn't in PATH. Get it from https://github.com/lsfnts/shuriken, or set the variable SHURIKEN".into()
-    })
-}
-
-/// Runs the native in-process Rust Shuriken executor by default.
-/// Set `KAON_EXTERNAL_SHURIKEN=1` to delegate to an external `shuriken` binary.
+/// Builds with the Shuriken that is part of Kaon.
 pub fn shuriken(build: &str, args: &[String]) -> Result<u8, String> {
     if !is_file(&join(build, "build.shuriken")) {
         return Err(format!("{build} isn't a build folder of Kaon"));
-    }
-    if std::env::var("KAON_EXTERNAL_SHURIKEN").is_ok_and(|v| v == "1") {
-        let status = Command::new(find_shuriken()?).arg("-C").arg(build).args(args).status();
-        let code = status.map_err(|e| format!("can't run shuriken: {e}"))?.code().unwrap_or(1);
-        return Ok(u8::try_from(code).unwrap_or(1));
     }
     crate::exec::run_build(build, args)
 }
 
 /// Housekeeping, which the build works without.
 pub fn shuriken_quiet(build: &str, args: &[&str]) {
-    if std::env::var("KAON_EXTERNAL_SHURIKEN").is_ok_and(|v| v == "1") {
-        if let Ok(s) = find_shuriken() {
-            let null = Stdio::null;
-            let _ = Command::new(s).arg("-C").arg(build).args(args).stdout(null()).stderr(null()).status();
-        }
-        return;
-    }
     let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
     let _ = crate::exec::run_build(build, &owned);
 }
@@ -339,7 +317,8 @@ pub fn test(args: &[String]) -> Result<u8, String> {
     });
     if affected {
         let total_before = tests.len();
-        let impacted = compute_affected_outputs(&build, since_ref.as_deref());
+        let impacted = compute_affected_outputs(&build, since_ref.as_deref())
+            .map_err(|e| format!("can't tell which tests are affected: {e}"))?;
         if !impacted.is_empty() {
             tests.retain(|t| {
                 t.cmd.iter().any(|arg| {
@@ -506,31 +485,18 @@ pub fn test(args: &[String]) -> Result<u8, String> {
 }
 
 /// Computes the set of build outputs transitively affected by git/working-tree edits using `.kaon_deps` + DAG.
-fn compute_affected_outputs(build: &str, since_ref: Option<&str>) -> std::collections::HashSet<String> {
+/// Without an answer from git, this is an error: no tests at all would look as if they passed.
+fn compute_affected_outputs(build: &str, since_ref: Option<&str>) -> Result<std::collections::HashSet<String>, String> {
     use std::collections::{HashMap, HashSet};
-    let Ok(state) = crate::State::load(build) else { return HashSet::new() };
-    let mut changed = crate::backend::git_dirty_files(&state.src);
+    let state = crate::State::load(build)?;
+    let mut changed = crate::backend::git_dirty_files(&state.src)?;
     if let Some(git_ref) = since_ref {
-        if let Ok(out) = Command::new("git")
-            .args(["-C", &state.src, "diff", "--name-only", git_ref])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
-        {
-            if out.status.success() {
-                for line in String::from_utf8_lossy(&out.stdout).lines() {
-                    let t = line.trim();
-                    if !t.is_empty() {
-                        changed.insert(normalize(&slashes(&join(&state.src, t))));
-                    }
-                }
-            }
-        }
+        changed.extend(crate::backend::git_changed_since(&state.src, git_ref)?);
     }
     if changed.is_empty() {
-        return HashSet::new();
+        return Ok(HashSet::new());
     }
-    let Ok(graph) = crate::exec::load_graph(build) else { return HashSet::new() };
+    let graph = crate::exec::load_graph(build)?;
     let deps_db = crate::exec::load_deps_db(build);
 
     let matches_changed = |p: &str| -> bool {
@@ -574,7 +540,7 @@ fn compute_affected_outputs(build: &str, since_ref: Option<&str>) -> std::collec
             impacted.insert(o.clone());
         }
     }
-    impacted
+    Ok(impacted)
 }
 
 /// `kaon ide [-C BUILD_FOLDER | BUILD_FOLDER]` — syncs `compile_commands.json` and `rust-project.json` to project root.

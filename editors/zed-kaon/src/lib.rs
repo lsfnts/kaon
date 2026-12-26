@@ -2,8 +2,7 @@
 //!
 //! Launches or attaches to Kaon's single-process multi-client LSP 3.18 daemon (`kaon lsp --daemon`)
 //! so all open Zed windows share ONE warm KCAS-v3 workspace index, `.pcm` module cache, and
-//! Clang Sema / macro / clang-tidy cache. Also provides Zed Assistant slash commands
-//! (`/kaon-toolchain`, `/kaon-index`).
+//! Clang Sema / macro / clang-tidy cache. Also provides the slash command `/kaon-index` where the editor has those.
 
 use zed_extension_api::{
     self as zed,
@@ -32,7 +31,7 @@ impl zed::Extension for KaonExtension {
             .and_then(|b| b.path.clone())
             .or_else(|| worktree.which("kaon"))
             .ok_or_else(|| {
-                "kaon binary not found on PATH. Build Kaon (`cargo build --release`) and add it to PATH or set `lsp.kaon-lsp.binary.path` in Zed settings.".to_string()
+                "kaon binary not found on PATH. Install it with `cargo install --path .` in Kaon's folder, or set `lsp.kaon-lsp.binary.path` in the settings.".to_string()
             })?;
 
         let args = binary_settings
@@ -127,14 +126,9 @@ impl zed::Extension for KaonExtension {
         worktree: Option<&Worktree>,
     ) -> Result<SlashCommandOutput, String> {
         let wt = worktree.ok_or_else(|| "No active worktree for Kaon slash command".to_string())?;
-        let kaon = wt.which("kaon").ok_or_else(|| "kaon binary not found on PATH".to_string())?;
         let root = wt.root_path();
 
         let (label, cmd_args) = match command.name.as_str() {
-            "kaon-toolchain" => (
-                "Kaon Toolchain".to_string(),
-                vec!["inspect".to_string(), "toolchain".to_string(), root],
-            ),
             "kaon-index" => (
                 "Kaon Workspace Index".to_string(),
                 vec!["index".to_string(), "stats".to_string(), "--workspace".to_string(), root, "--json".to_string()],
@@ -142,7 +136,8 @@ impl zed::Extension for KaonExtension {
             other => return Err(format!("unknown slash command `{other}`")),
         };
 
-        let out = zed::process::Command::new(kaon)
+        // By its name, as the capability in `extension.toml` has it.
+        let out = zed::process::Command::new("kaon")
             .args(cmd_args)
             .output()?;
         let text = String::from_utf8_lossy(&out.stdout).trim().to_string();

@@ -270,6 +270,24 @@ pub struct ModuleGraph {
     pub topo_interfaces: Vec<String>,
 }
 
+impl ModuleGraph {
+    /// The modules that a source needs, also those that only its modules import: Clang wants to be told about all.
+    pub fn all_requires(&self, source: &str) -> Vec<String> {
+        let mut found: Vec<String> = Vec::new();
+        let mut next = vec![source];
+        while let Some(s) = next.pop() {
+            for name in self.scans.get(s).into_iter().flat_map(|s| &s.requires) {
+                if !found.contains(name) {
+                    found.push(name.clone());
+                    next.extend(self.providers.get(name).map(String::as_str));
+                }
+            }
+        }
+        found.sort();
+        found
+    }
+}
+
 /// Builds a topological C++20/23 module graph from a list of `(rel_or_key, abs_disk_path)` sources.
 pub fn analyze_target_modules(sources: &[(String, String)]) -> Result<ModuleGraph, String> {
     let mut mg = ModuleGraph::default();

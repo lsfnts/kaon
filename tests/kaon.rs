@@ -1,4 +1,4 @@
-//! Runs Kaon on whole projects. Those that compile need Clang and Shuriken in `PATH`, and are skipped without them.
+//! Runs Kaon on whole projects. Those that compile need Clang in `PATH`, and are skipped without it.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -57,9 +57,9 @@ fn has(program: &str) -> bool {
 }
 
 fn can_build() -> bool {
-    let ok = has("clang") && has("clang++") && has("shuriken");
+    let ok = has("clang") && has("clang++");
     if !ok {
-        eprintln!("skipped: needs clang and shuriken");
+        eprintln!("skipped: needs clang");
     }
     ok
 }
@@ -438,7 +438,7 @@ fn from_project_folder() {
     says(&["profile=fast", "loud=no"], "fast false false");
     assert!(p.dir.join("build/fast.loud-no/build.shuriken").exists());
     let out = p.kaon(&["profile=slow"], &[]).1;
-    assert!(out.contains("no profile `slow`: there is fast"), "{out}");
+    assert!(out.contains("no profile `slow`: there is debug, fast, minsize"), "{out}");
     std::fs::remove_file(p.dir.join("custom.ini")).unwrap();
     says(&[], "nobody false false");
 
@@ -453,14 +453,189 @@ fn from_project_folder() {
     assert!(p.ok(&["configure"]).contains("who"));
 }
 
-/// Without a compiler in the environment, Kaon compiles through lithify, and building from nothing again stores nothing new.
+/// Objects come from the built-in cache if all they were made from is the same, also in another build folder or project.
 #[test]
-fn lithify() {
-    if !can_build() || !has("lithify") {
+fn built_in_cache() {
+    if !can_build() {
+        return;
+    }
+    let build = "project('cached', 'c', 'cpp')\nexecutable('app', 'main.cpp', 'part.c')\n";
+    let main = "extern \"C\" int part(void);\nint main() { return part(); }\n";
+    let part = "#include \"value.h\"\nint part(void) { return V; }\n";
+    let p = Project::new(
+        "built-in cache",
+        &[
+            ("a/meson.build", build),
+            ("a/main.cpp", main),
+            ("a/part.c", part),
+            ("a/value.h", "#define V 1\n"),
+            ("b/meson.build", build),
+            ("b/main.cpp", main),
+            ("b/part.c", part),
+            ("b/value.h", "#define V 2\n"),
+        ],
+    );
+    let cache = p.dir.join("cache").to_string_lossy().into_owned();
+    let env = [("CC", ""), ("CXX", ""), ("LITHIFY_DIR", cache.as_str())];
+    // A source that was just written isn't stored.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    // `b` has the same sources, but another header.
+    for (project, build, hits) in [("a", "one", 0), ("a", "one", 2), ("a", "two", 2), ("b", "one", 1)] {
+        let dir = format!("{project}/{build}");
+        let _ = std::fs::remove_dir_all(p.dir.join(&dir));
+        p.ok_env(&["setup", &dir, project, "-Dbuildtype=release"], &env);
+        let out = p.ok_env(&["compile", "-C", &dir], &env);
+        assert_eq!((count(&out, "Compiling"), count(&out, "[CACHE]")), (2, hits), "{dir}: {out}");
+        let exe = p.dir.join(&dir).join(format!("app{}", std::env::consts::EXE_SUFFIX));
+        assert_eq!(Command::new(exe).status().unwrap().code(), Some(if project == "a" { 1 } else { 2 }), "{dir}");
+    }
+}
+
+/// A header that is added in front of one that was used is noticed, by the build, the cache and the store.
+#[test]
+fn new_header_in_front() {
+    if !can_build() {
         return;
     }
     let p = Project::new(
-        "lithify",
+        "new header",
+        &[
+            (
+                "meson.build",
+                "project('p', 'c')\nexecutable('app', 'src/main.c', include_directories: include_directories('first', 'second'))\n",
+            ),
+            ("src/main.c", "#include <lib/value.h>\n#include <stdio.h>\nint main(void) { return V; }\n"),
+            ("first/other.h", ""),
+            ("second/lib/value.h", "#define V 1\n"),
+        ],
+    );
+    let dir = |d: &str| p.dir.join(d).to_string_lossy().into_owned();
+    let (cache, store) = (dir("cache"), dir("store"));
+    let runs: [(&[(&str, &str)], &[&str]); 3] =
+        [(&NO_CACHE, &[]), (&[("LITHIFY_DIR", &cache)], &[]), (&NO_CACHE, &["--cas-dir", &store])];
+    for (env, args) in runs {
+        let compile = |fresh: bool| {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            if fresh {
+                let _ = std::fs::remove_dir_all(p.dir.join("build"));
+                p.ok_env(&["setup", "build"], env);
+            }
+            let out = p.ok_env(&[&["compile", "-C", "build"], args].concat(), env);
+            (count(&out, "Compiling"), result_of(&p))
+        };
+        assert_eq!(compile(true), (1, 1), "{args:?}");
+        assert_eq!(compile(false), (0, 1), "{args:?}");
+        p.write("first/lib/value.h", "#define V 2\n");
+        assert_eq!(compile(false), (1, 2), "{args:?}");
+        assert_eq!(compile(false), (0, 2), "{args:?}");
+        std::fs::remove_file(p.dir.join("first/lib/value.h")).unwrap();
+        assert_eq!(compile(true), (1, 1), "{args:?}");
+        p.write("first/lib/value.h", "#define V 3\n");
+        // From nothing, only the cache or the store could have the old one.
+        assert_eq!(compile(true), (1, 3), "{args:?}");
+        std::fs::remove_file(p.dir.join("first/lib/value.h")).unwrap();
+        // The name of a header of the system.
+        assert_eq!(compile(true), (1, 1), "{args:?}");
+        p.write("first/stdio.h", "#undef V\n#define V 4\n");
+        assert_eq!(compile(false), (1, 4), "{args:?}");
+        std::fs::remove_file(p.dir.join("first/stdio.h")).unwrap();
+    }
+}
+
+/// After an edit in a comment nothing is compiled or linked, and after one of the code it is.
+#[test]
+fn comment_edits() {
+    if !can_build() {
+        return;
+    }
+    let p = Project::new(
+        "comment edits",
+        &[
+            ("meson.build", "project('p', 'cpp', default_options: ['buildtype=release'])\nexecutable('app', 'main.cpp')\n"),
+            ("main.cpp", "#include \"value.h\"\nint main() { return V; } // one\n"),
+            ("value.h", "#define V 1 // one\n"),
+        ],
+    );
+    let cache = p.dir.join("cache").to_string_lossy().into_owned();
+    let env = [("LITHIFY_DIR", cache.as_str())];
+    let compile = || {
+        // A source that was just written isn't stored.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let out = p.ok_env(&["compile", "-C", "build"], &env);
+        (count(&out, "Compiling"), count(&out, "[CACHE]"), count(&out, "Linking"))
+    };
+    p.ok(&["setup", "build"]);
+    assert_eq!(compile(), (1, 0, 1));
+    p.write("main.cpp", "#include \"value.h\"\nint main() { return V; } // it's \"another\"\n");
+    assert_eq!(compile(), (1, 1, 0));
+    p.write("value.h", "#define V 1 /* another */\n");
+    assert_eq!(compile(), (1, 1, 0));
+    p.write("value.h", "#define V 2 /* another */\n");
+    assert_eq!(compile(), (1, 0, 1));
+    assert_eq!(result_of(&p), 2);
+}
+
+/// Modules that import others, and crates that use others, come from the cache until one of them changes.
+#[test]
+fn cached_modules_and_crates() {
+    if !can_build() {
+        return;
+    }
+    let with_rust = has("rustc") && Command::new("rustc").args(["--print", "target-libdir", "--target", "x86_64-pc-windows-gnullvm"])
+        .output().is_ok_and(|o| Path::new(String::from_utf8_lossy(&o.stdout).trim()).is_dir() || !cfg!(windows));
+    let mut build = String::from(
+        "project('p', 'cpp', default_options: ['cpp_std=c++20'])\n\
+         executable('app', 'low.cppm', 'mid.cppm', 'main.cpp')\n",
+    );
+    if with_rust {
+        build += "add_languages('rust')\nlow = static_library('low', 'low.rs')\nmid = static_library('mid', 'mid.rs', link_with: low)\n\
+                  test('rust', executable('rust', 'main.rs', link_with: mid))\n";
+    }
+    let p = Project::new(
+        "cached modules",
+        &[
+            ("meson.build", &build),
+            ("low.h", "#define LOW 1\n"),
+            ("low.cppm", "module;\n#include \"low.h\"\nexport module low;\nexport inline int low() { return LOW; }\n"),
+            ("mid.cppm", "export module mid;\nimport low;\nexport inline int mid() { return low(); }\n"),
+            ("main.cpp", "import mid;\nint main() { return mid(); }\n"),
+            ("low.rs", "pub fn low() -> &'static str { option_env!(\"KAON_TEST\").unwrap_or(\"unset\") }\n"),
+            ("mid.rs", "pub fn mid() -> &'static str { low::low() }\n"),
+            ("main.rs", "fn main() { println!(\"says {}\", mid::mid()); }\n"),
+        ],
+    );
+    let cache = p.dir.join("cache").to_string_lossy().into_owned();
+    let rust = usize::from(with_rust) * 2;
+    let again = |value: &str, hits: usize, result: i32| {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let _ = std::fs::remove_dir_all(p.dir.join("build"));
+        let env = [("LITHIFY_DIR", cache.as_str()), ("KAON_TEST", value)];
+        p.ok_env(&["setup", "build"], &env);
+        let out = p.ok_env(&["compile", "-C", "build"], &env);
+        assert_eq!((count(&out, "[CACHE]"), result_of(&p)), (hits, result), "{out}");
+        if with_rust {
+            let out = p.ok_env(&["test", "-C", "build", "-v"], &env);
+            assert!(out.contains(&format!("says {value}")), "{out}");
+        }
+        assert!(p.ok_env(&["compile", "-C", "build"], &env).contains("no work to do"));
+    };
+    again("a", 0, 1);
+    again("a", 5 + rust, 1);
+    p.write("low.h", "#define LOW 2\n");
+    again("a", rust, 2);
+    // Another value makes another library, and the crates that use it.
+    again("b", 5, 2);
+    again("a", 5 + rust, 2);
+}
+
+/// Lithify and Shuriken are those in Kaon, also if a compiler is given with lithify in front of it.
+#[test]
+fn only_internal_tools() {
+    if !can_build() {
+        return;
+    }
+    let p = Project::new(
+        "internal tools",
         &[
             ("meson.build", "project('cached', 'c', 'cpp')\nexecutable('app', 'main.cpp', 'part.c')\n"),
             ("main.cpp", "extern \"C\" int part(void);\nint main() { return part(); }\n"),
@@ -470,13 +645,16 @@ fn lithify() {
         ],
     );
     let cache = p.dir.join("cache").to_string_lossy().into_owned();
-    let env = [("CC", ""), ("CXX", ""), ("LITHIFY_DIR", cache.as_str()), ("LITHIFY_DAEMON", "0")];
-    let stored = || {
-        let o = Command::new("lithify").args(["stats", "--json"]).envs(env).output().unwrap();
-        let out = String::from_utf8_lossy(&o.stdout).into_owned();
-        let line = out.lines().find(|l| l.contains("\"entry_count\"")).unwrap_or_else(|| panic!("{out}"));
-        line.chars().filter(char::is_ascii_digit).collect::<String>().parse::<usize>().unwrap()
-    };
+    // The last three did something once.
+    let env = [
+        ("CC", "lithify clang"),
+        ("CXX", "/none/lithify clang++"),
+        ("RUSTC", "lithify rustc"),
+        ("LITHIFY_DIR", cache.as_str()),
+        ("LITHIFY_EXTERNAL", "1"),
+        ("KAON_EXTERNAL_SHURIKEN", "1"),
+        ("SHURIKEN", "/none/shuriken"),
+    ];
     // A source that was just written isn't stored.
     std::thread::sleep(std::time::Duration::from_millis(50));
     // Without debug information, objects don't have the path of the build folder, so that all of them share these.
@@ -484,22 +662,340 @@ fn lithify() {
         let _ = std::fs::remove_dir_all(p.dir.join(build));
         p.ok_env(&["setup", build, "-Dbuildtype=release"], &env);
         let out = p.ok_env(&["compile", "-C", build], &env);
-        assert_eq!((count(&out, "Compiling"), stored()), (2, 2), "build {i}: {out}");
+        assert_eq!((count(&out, "Compiling"), count(&out, "[CACHE]")), (2, if i == 0 { 0 } else { 2 }), "build {i}: {out}");
+        assert!(!p.read(&format!("{build}/build.shuriken")).contains("lithify"));
     }
-    let text = p.read("one/build.shuriken");
-    let rule = |text: &str, name: &str| {
-        let at = text.find(&format!("rule {name}_COMPILER\n")).unwrap();
-        text[at..].lines().nth(1).unwrap().to_string()
-    };
-    assert!(rule(&text, "c").contains("lithify") && rule(&text, "cpp").contains("lithify"), "{text}");
     if has("rustc") {
         p.ok_env(&["setup", "rs/build", "rs"], &env);
-        assert!(rule(&p.read("rs/build/build.shuriken"), "rust").contains("lithify"));
+        assert!(!p.read("rs/build/build.shuriken").contains("lithify"));
+    }
+}
+
+/// Profiles that are built in, those of the project, and which value counts if several are given.
+#[test]
+fn profiles() {
+    if !can_build() {
+        return;
+    }
+    let p = Project::new(
+        "profiles",
+        &[
+            ("meson.build", "project('p', 'c', default_options: ['optimization=g'])\nexecutable('app', 'main.c')\n"),
+            ("main.c", "#include <assert.h>\nint main(void) { assert(0 && \"asserts are on\"); return 0; }\n"),
+        ],
+    );
+    // The arguments of the compiler that profiles are about.
+    let args_in = |build: &str| {
+        let text = p.read(&format!("{build}/build.shuriken"));
+        let known = |w: &&str| {
+            matches!(*w, "-g" | "-DNDEBUG" | "-Oz" | "-Os") || w.starts_with("-O") || w.starts_with("-fsanitize")
+        };
+        let line = text.lines().find(|l| l.contains("-Winvalid-pch")).unwrap();
+        line.split_whitespace().filter(known).collect::<Vec<_>>().join(" ")
+    };
+    let has_args = |args: &[&str], build: &str, expected: &str| {
+        // `configure` sets the folder up without building.
+        p.ok(&[&["configure"], args].concat());
+        assert_eq!(args_in(&format!("build/{build}")), expected, "{args:?}");
+    };
+    has_args(&[], "default", "-Og -g");
+    has_args(&["profile=debug"], "debug", "-O0 -g");
+    has_args(&["profile=release"], "release", "-DNDEBUG -O3");
+    has_args(&["profile=profiling"], "profiling", "-DNDEBUG -O2 -g");
+    has_args(&["profile=minsize"], "minsize", "-DNDEBUG -Oz");
+    has_args(&["profile=sanitize"], "sanitize", "-fsanitize=address,undefined -O1 -g");
+    let out = p.ok(&["profile=release"]);
+    assert_eq!(count(&out, "Compiling"), 1, "{out}");
+    assert!(!out.contains("Source folder") && result_in(&p, "build/release") == Some(0), "{out}");
+
+    // The command line counts over the profile, and that over custom.ini, also for what a build type sets.
+    p.write("custom.ini", "[built-in options]\noptimization = '1'\ndebug = true\n");
+    has_args(&[], "default", "-O1 -g");
+    has_args(&["profile=release"], "release", "-DNDEBUG -O3");
+    has_args(&["buildtype=release"], "buildtype-release", "-O3");
+    has_args(&["profile=release", "buildtype=debug"], "release.buildtype-debug", "-DNDEBUG -O0 -g");
+    has_args(&["profile=release", "debug=yes"], "release.debug-yes", "-DNDEBUG -O3 -g");
+    std::fs::remove_file(p.dir.join("custom.ini")).unwrap();
+
+    // One of the project starts from another, and can replace a built-in one.
+    p.write("profiles/quick.ini", "[profile]\ninherits = 'release'\n\n[built-in options]\noptimization = '1'\n");
+    has_args(&["profile=quick"], "quick", "-DNDEBUG -O1");
+    p.write("profiles/release.ini", "[profile]\ninherits = 'release'\n[built-in options]\ndebug = true\n");
+    has_args(&["profile=release"], "release", "-DNDEBUG -O3 -g");
+    has_args(&["profile=quick"], "quick", "-DNDEBUG -O1 -g");
+    // An edit of one that it starts from counts.
+    p.write("profiles/release.ini", "[built-in options]\nbuildtype = 'release'\n");
+    p.ok(&["profile=quick"]);
+    assert_eq!(args_in("build/quick"), "-O1");
+    let out = p.ok(&["profiles"]);
+    assert!(out.contains("sanitize") && out.contains("profiles/quick.ini from release"), "{out}");
+
+    // With a build folder of one's own, options that are given later count.
+    p.ok(&["setup", "mine", "--profile", "quick"]);
+    assert_eq!(args_in("mine"), "-O1");
+    p.ok(&["configure", "mine", "-Doptimization=2"]);
+    assert_eq!(args_in("mine"), "-O2");
+    p.ok(&["configure", "mine", "-Dbuildtype=debug"]);
+    assert_eq!(args_in("mine"), "-O0 -g");
+
+    for (text, error) in [
+        ("[profile]\ninherits = 'loop'\n", "the profile `loop` starts from itself"),
+        ("[profile]\ninherits = 'nope'\n", "no profile `nope`: there is debug, loop, minsize"),
+        ("[profile]\nbase = 'debug'\n", "[profile] only has `inherits`"),
+        ("[built-in options]\noptimisation = '1'\n", "unknown option `optimisation`"),
+    ] {
+        p.write("profiles/loop.ini", text);
+        let (ok, out) = p.kaon(&["profile=loop"], &[]);
+        assert!(!ok && out.contains(error) && !p.dir.join("build/loop").exists(), "{out}");
+    }
+}
+
+fn result_in(p: &Project, build: &str) -> Option<i32> {
+    let exe = p.dir.join(build).join(format!("app{}", std::env::consts::EXE_SUFFIX));
+    Command::new(exe).status().unwrap().code()
+}
+
+const NO_CACHE: [(&str, &str); 1] = [("KAON_NO_CACHE", "1")];
+
+/// What the program returns that `compile` made.
+fn result_of(p: &Project) -> i32 {
+    let exe = p.dir.join(format!("build/app{}", std::env::consts::EXE_SUFFIX));
+    Command::new(exe).status().unwrap().code().unwrap()
+}
+
+/// A second build does what is left, all of it, and nothing else.
+#[test]
+fn builds_again_what_changed() {
+    if !can_build() {
+        return;
+    }
+    let p = Project::new(
+        "builds again",
+        &[
+            (
+                "meson.build",
+                r#"project('again', 'c')
+py = import('python').find_installation()
+two = custom_target(output: ['one.h', 'two.h'], input: ['gen.py', 'value.txt'], command: [py, '@INPUT@', '@OUTPUT@'])
+executable('app', 'main.c', two[0], two[1])
+custom_target(output: 'same.txt', input: ['same.py', 'list.txt'], command: [py, '@INPUT@', '@OUTPUT@'], build_by_default: true)
+custom_target(output: 'args.txt', command: [py, '-c', 'import sys; print("|".join(sys.argv[1:]))',
+  'a&b=2', '%PATH%', '<x>', 'a;b', 'two words&', 'ñ €'], capture: true, build_by_default: true, env: {'PYTHONUTF8': '1'})
+"#,
+            ),
+            (
+                "gen.py",
+                "import sys\nv = open(sys.argv[1]).read().strip()\nfor f, n in zip(sys.argv[2:], ('ONE', 'TWO')):\n  \
+                 open(f, 'w').write(f'#define {n} {v}\\n')\n",
+            ),
+            ("same.py", "import os, sys\nif not os.path.exists(sys.argv[2]): open(sys.argv[2], 'w').write('same')\n"),
+            ("value.txt", "1"),
+            ("list.txt", "1"),
+            ("main.c", "#include \"one.h\"\n#include \"two.h\"\n#include \"señal.h\"\nint main(void) { return ONE + TWO + H; }\n"),
+            ("señal.h", "#define H 0\n"),
+        ],
+    );
+    let compile = || p.ok_env(&["compile", "-C", "build"], &NO_CACHE);
+    p.ok(&["setup", "build"]);
+    compile();
+    assert_eq!(result_of(&p), 2);
+    assert_eq!(p.read("build/args.txt").trim(), "a&b=2|%PATH%|<x>|a;b|two words&|ñ €");
+    assert!(compile().contains("no work to do"));
+
+    // The first build after the change has all of it.
+    p.write("value.txt", "2");
+    compile();
+    assert_eq!(result_of(&p), 4);
+    p.write("señal.h", "#define H 1\n");
+    compile();
+    assert_eq!(result_of(&p), 5);
+    // The headers are made again, but nothing changed for the program.
+    p.write("value.txt", "2 ");
+    let out = compile();
+    assert_eq!((count(&out, "Generating"), count(&out, "Compiling")), (1, 0), "{out}");
+    assert!(compile().contains("no work to do"));
+    // A step may leave its output as it was.
+    p.write("list.txt", "2");
+    assert_eq!(count(&compile(), "Generating"), 1);
+    assert!(compile().contains("no work to do"));
+}
+
+/// What a step left that failed, or was interrupted, doesn't count as made.
+#[test]
+fn unfinished_steps() {
+    if !can_build() {
+        return;
+    }
+    let p = Project::new(
+        "unfinished",
+        &[
+            (
+                "meson.build",
+                "project('unfinished', 'c')\npy = import('python').find_installation()\n\
+                 custom_target(output: 't.txt', input: ['t.py', 'mode.txt'], command: [py, '@INPUT@', '@OUTPUT@'], build_by_default: true)\n\
+                 executable('app', 'main.c')\n",
+            ),
+            (
+                "t.py",
+                "import sys, time\nmode = open(sys.argv[1]).read()\nopen(sys.argv[2], 'w').write('partial')\n\
+                 if mode == 'slow': time.sleep(5)\nif mode == 'fail': sys.exit(3)\nopen(sys.argv[2], 'w').write('whole')\n",
+            ),
+            ("mode.txt", "fail"),
+            ("main.c", "#include \"value.h\"\nint main(void) { return V; }\n"),
+            ("value.h", "#define V 1\n"),
+        ],
+    );
+    let compile = &["compile", "-C", "build"];
+    p.ok(&["setup", "build"]);
+    for _ in 0..2 {
+        let (ok, out) = p.kaon(compile, &NO_CACHE);
+        assert!(!ok && out.contains("t.txt"), "{out}");
     }
 
-    // One that was named is used as it is.
-    p.ok(&["setup", "named"]);
-    assert!(!rule(&p.read("named/build.shuriken"), "c").contains("lithify"));
+    let _ = std::fs::remove_dir_all(p.dir.join("build"));
+    p.write("mode.txt", "slow");
+    p.ok(&["setup", "build"]);
+    let mut c = Command::new(env!("CARGO_BIN_EXE_kaon"));
+    let mut c = c.args(compile).current_dir(&p.dir).envs(NO_CACHE).stdout(std::process::Stdio::null()).spawn().unwrap();
+    let start = std::time::Instant::now();
+    while !p.dir.join("build/t.txt").exists() || !p.dir.join("build/app.exe").exists() && !p.dir.join("build/app").exists() {
+        assert!(start.elapsed().as_secs() < 5, "too slow to interrupt");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    c.kill().unwrap();
+    c.wait().unwrap();
+    // Only what wasn't finished is made again, and the headers of the rest are known.
+    p.write("mode.txt", "well");
+    let out = p.ok_env(compile, &NO_CACHE);
+    assert_eq!((count(&out, "Generating"), count(&out, "Compiling")), (1, 0), "{out}");
+    p.write("value.h", "#define V 2\n");
+    p.ok_env(compile, &NO_CACHE);
+    assert_eq!(result_of(&p), 2);
+}
+
+/// `--cas` restores what was built from the same headers only.
+#[test]
+fn cas_knows_headers() {
+    if !can_build() {
+        return;
+    }
+    let p = Project::new(
+        "cas",
+        &[
+            ("meson.build", "project('cas', 'c')\nexecutable('app', 'main.c')\n"),
+            ("main.c", "#include \"value.h\"\nint main(void) { return V; }\n"),
+        ],
+    );
+    let store = p.dir.join("store").to_string_lossy().into_owned();
+    for (i, v) in [1, 2, 1].into_iter().enumerate() {
+        p.write("value.h", &format!("#define V {v}\n"));
+        // An input that was just written isn't stored.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        if i == 0 {
+            p.ok(&["setup", "build"]);
+        }
+        let out = p.ok_env(&["compile", "-C", "build", "--cas-dir", &store], &NO_CACHE);
+        assert_eq!(result_of(&p), v, "{out}");
+        assert_eq!(out.contains("[CAS]"), i == 2, "{out}");
+    }
+}
+
+/// A file that can't be formatted is reported, and the others are formatted.
+#[test]
+fn formats_the_rest() {
+    let p = Project::new("fmt", &[("z.cpp", "int  a;\n")]);
+    std::fs::write(p.dir.join("a.cpp"), b"// \xf1\nint  a;\n").unwrap();
+    let (ok, out) = p.kaon(&["fmt", "."], &[]);
+    assert!(!ok && out.contains("a.cpp"), "{out}");
+    assert_eq!(p.read("z.cpp"), "int a;\n");
+    assert_eq!(std::fs::read(p.dir.join("a.cpp")).unwrap(), b"// \xf1\nint  a;\n");
+}
+
+/// Renaming only writes when told to.
+#[test]
+fn rename_needs_apply() {
+    let text = "int size; int f() { return size; }\n";
+    let p = Project::new("rename", &[("sub/m.cpp", text)]);
+    assert!(p.ok(&["refactor", "rename", "size", "count", "sub"]).contains("--apply"));
+    assert_eq!(p.read("sub/m.cpp"), text);
+    p.ok(&["refactor", "rename", "size", "count", "sub", "--apply"]);
+    assert_eq!(p.read("sub/m.cpp"), text.replace("size", "count"));
+    assert!(!p.kaon(&["refactor", "rename", "a", "b", "nowhere"], &[]).0);
+}
+
+#[test]
+fn ide_finds_the_build_folder() {
+    if !can_build() {
+        return;
+    }
+    let p = Project::new(
+        "ide",
+        &[("meson.build", "project('p', 'c')\nexecutable('app', 'm.c')\n"), ("m.c", "int main(void) { return 0; }\n")],
+    );
+    p.ok(&["ide"]);
+    assert!(p.read("compile_commands.json").contains("m.c"));
+}
+
+/// The project is in a folder of the repository, and without an answer from git no test counts as passed.
+#[test]
+fn affected_tests() {
+    if !can_build() || !has("git") {
+        return;
+    }
+    let main = "int main(void) { return 0; }\n";
+    let p = Project::new(
+        "affected",
+        &[
+            ("in/meson.build", "project('p', 'c')\ntest('ta', executable('a', 'a.c'))\ntest('tb', executable('b', 'b.c'))\n"),
+            ("in/a.c", main),
+            ("in/b.c", main),
+        ],
+    );
+    let git = |args: &[&str]| {
+        let id = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+        assert!(Command::new("git").args(id).args(args).current_dir(&p.dir).output().unwrap().status.success());
+    };
+    git(&["init", "-q"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "x"]);
+    let dir = p.dir.join("in");
+    assert!(kaon(&dir, &["compile"], &[]).0);
+    p.write("in/a.c", "int main(void) { return 0; } // changed\n");
+    let affected = |args: &[&str]| kaon(&dir, &[&["test", "--affected", "--list"], args].concat(), &[]);
+    let only_a = |out: &str| out.lines().any(|l| l == "ta") && !out.lines().any(|l| l == "tb");
+    let (ok, out) = affected(&[]);
+    assert!(ok && only_a(&out), "{out}");
+    git(&["commit", "-qam", "y"]);
+    let (ok, out) = affected(&["--since", "HEAD~1"]);
+    assert!(ok && only_a(&out), "{out}");
+    let (ok, out) = affected(&["--since", "nope"]);
+    assert!(!ok && out.contains("can't tell which tests are affected"), "{out}");
+}
+
+/// A new import needs other arguments, so it configures again.
+#[test]
+fn new_module_import() {
+    if !can_build() {
+        return;
+    }
+    let p = Project::new(
+        "module import",
+        &[
+            (
+                "meson.build",
+                "project('p', 'cpp', default_options: ['cpp_std=c++20'])\n\
+                 test('t', executable('app', 'two.cppm', 'main.cpp'))\n",
+            ),
+            ("two.cppm", "export module two;\nexport int two() { return 2; }\n"),
+            ("main.cpp", "int main() { return 0; }\n"),
+        ],
+    );
+    p.ok(&["compile"]);
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    p.write("main.cpp", "import two;\nint main() { return two() - 2; }\n");
+    p.ok(&["test"]);
+    assert!(p.ok(&["compile"]).contains("no work to do"));
 }
 
 /// A program that runs while building, and gets neither the arguments of the project nor, in a cross build, its compiler.
@@ -927,6 +1423,9 @@ fn meson_tests(set: &str, only_windows: &[&str]) {
         println!("{} of {} projects work", ok.len(), names.len());
         return;
     }
-    let failed: Vec<String> = results.into_iter().filter_map(|(_, f)| f).collect();
+    // Some don't want to run with what is installed here.
+    let (skipped, failed): (Vec<String>, Vec<String>) =
+        results.into_iter().filter_map(|(_, f)| f).partition(|f| f.contains("MESON_SKIP_TEST"));
+    skipped.iter().for_each(|s| println!("skipped {s}"));
     assert!(failed.is_empty(), "{} of {} projects failed:\n\n{}", failed.len(), names.len(), failed.join("\n\n"));
 }

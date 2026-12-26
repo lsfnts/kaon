@@ -15,7 +15,7 @@
 //!   `Class::method(...)` stub in the paired `.cpp` file (or below the class).
 
 use crate::clang_sema::{SemaInfo, query_sema_ast};
-use crate::cpp_index::CppWorkspaceIndex;
+use crate::cpp_index::{CppWorkspaceIndex, is_ident_byte};
 use std::collections::{HashMap, HashSet};
 
 /// A single 0-indexed LSP-compatible text edit.
@@ -74,6 +74,10 @@ pub fn apply_text_edits(text: &str, edits: &[TextEdit]) -> String {
 fn line_slice(text: &str, sl: usize, sc: usize, el: usize, ec: usize) -> Option<String> {
     let lines: Vec<&str> = text.lines().collect();
     if sl >= lines.len() || el >= lines.len() || (sl, sc) >= (el, ec) {
+        return None;
+    }
+    // A column inside of a character isn't one to cut at.
+    if !lines[sl].is_char_boundary(sc.min(lines[sl].len())) || !lines[el].is_char_boundary(ec.min(lines[el].len())) {
         return None;
     }
     if sl == el {
@@ -286,9 +290,9 @@ fn scan_identifiers(src: &str) -> Vec<(String, usize, usize)> {
             i += 1;
             continue;
         }
-        if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+        if is_ident_byte(b[i]) && !b[i].is_ascii_digit() {
             let s = i;
-            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+            while i < b.len() && is_ident_byte(b[i]) {
                 i += 1;
             }
             let w = &src[s..i];
@@ -613,6 +617,127 @@ pub fn extract_function(
 // 3. Inline Variable (`refactor.inline.variable`) — Mutation-Safe
 // ---------------------------------------------------------------------------
 
+/// The code without comments, and without what is in strings and characters.
+fn without_literals(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut chars = src.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '/' if chars.peek() == Some(&'/') => {
+                while chars.next_if(|&n| n != '\n').is_some() {}
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                let mut last = ' ';
+                chars.next();
+                for n in chars.by_ref() {
+                    if last == '*' && n == '/' {
+                        break;
+                    }
+                    last = n;
+                }
+                out.push(' ');
+            }
+            // Not the separator in 1'000.
+            '"' | '\'' if c == '"' || !out.ends_with(|p: char| p.is_ascii_hexdigit()) => {
+                out.push(c);
+                while let Some(n) = chars.next() {
+                    if n == '\\' {
+                        chars.next();
+                    } else if n == c {
+                        break;
+                    }
+                }
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Whether code without literals calls something. `if (` and the like aren't calls, nor are parentheses for grouping.
+fn has_call(code: &str) -> bool {
+    code.match_indices(['(', '{']).any(|(at, open)| {
+        let before = code[..at].trim_end();
+        let word_start = before.rfind(|c: char| !(c.is_alphanumeric() || c == '_')).map_or(0, |p| {
+            p + before[p..].chars().next().map_or(1, char::len_utf8)
+        });
+        let word = &before[word_start..];
+        if open == "{" {
+            // `Point{1, 2}` constructs one, and the rest are blocks.
+            return !word.is_empty() && !matches!(word, "else" | "do" | "try" | "const" | "noexcept" | "override");
+        }
+        match word {
+            "if" | "for" | "while" | "switch" | "catch" | "return" | "sizeof" | "alignof" | "decltype" => false,
+            "" => before.ends_with(['>', ')', ']']),
+            _ => true,
+        }
+    })
+}
+
+/// Whether code without literals assigns, increments, or decrements anything.
+fn has_write(code: &str) -> bool {
+    let b = code.as_bytes();
+    code.contains("++")
+        || code.contains("--")
+        || b.iter().enumerate().any(|(i, &c)| {
+            let before = i.checked_sub(1).map_or(b' ', |p| b[p]);
+            let shift = i >= 2 && matches!(&b[i - 2..i], b"<<" | b">>");
+            c == b'=' && b.get(i + 1) != Some(&b'=') && (shift || !matches!(before, b'=' | b'!' | b'<' | b'>'))
+        })
+}
+
+/// Whether evaluating `init` at each use of `name`, instead of once in line `line`, gives the same and does nothing else.
+/// Says no when that can't be told.
+fn same_value_later(lines: &[&str], line: usize, block_end: usize, name: &str, init: &str) -> bool {
+    let code = without_literals(init);
+    let ids: HashSet<String> = scan_identifiers(&code).into_iter().map(|(w, _, _)| w).collect();
+    let words: HashSet<&str> = code.split(|c: char| !(c.is_alphanumeric() || c == '_')).collect();
+    if has_call(&code)
+        || has_write(&code)
+        || code.trim_start().starts_with(['[', '{'])
+        || ["new", "delete", "throw", "co_await", "co_yield"].iter().any(|w| words.contains(w))
+    {
+        return false;
+    }
+    let rest = without_literals(&lines[(line + 1)..block_end].join("\n"));
+    let redeclared = collect_local_decls(lines, line + 1, block_end, None);
+    if redeclared.contains_key(name) || ids.iter().any(|id| is_mutated_in(&rest, id) || redeclared.contains_key(id)) {
+        return false;
+    }
+
+    // Only variables of this function that nothing else refers to are certain to stay the same during calls and writes.
+    let (known, before) = match find_enclosing_function(lines, line) {
+        Some((sig, _, header)) => {
+            let mut known: HashSet<String> = collect_local_decls(lines, sig, line.saturating_sub(1), None)
+                .into_iter()
+                .filter(|(_, (ty, _))| !ty.contains(['&', '*']) && !ty.contains("static"))
+                .map(|(n, _)| n)
+                .collect();
+            let params = header.split_once('(').map_or("", |(_, r)| r.rsplit_once(')').map_or(r, |(p, _)| p));
+            for p in params.split(',').filter(|p| !p.contains(['&', '*'])) {
+                known.extend(scan_identifiers(p.split('=').next().unwrap_or(p)).pop().map(|(w, _, _)| w));
+            }
+            (known, without_literals(&lines[sig + 1..line.max(sig + 1)].join("\n")))
+        }
+        None => (HashSet::new(), String::new()),
+    };
+    let shared = |id: &String| {
+        let mut uses = scan_identifiers(&before).into_iter().filter(|(w, _, _)| w == id);
+        uses.any(|(_, s, _)| {
+            let b = before[..s].trim_end();
+            b.ends_with('&') && !b.ends_with("&&")
+        }) || before.contains("[&")
+    };
+    let through_memory = code.contains("->")
+        || code.contains('[')
+        || code.trim_start().starts_with('*')
+        || code.match_indices('*').any(|(at, _)| code[..at].trim_end().ends_with(|c| "+-*/%?:<>&|^!~=,(".contains(c)))
+        || code.match_indices('.').any(|(at, _)| code[at + 1..].starts_with(|c: char| c.is_alphabetic() || c == '_'));
+    let stays = !through_memory && ids.iter().all(|id| known.contains(id) && !shared(id));
+    stays || !(has_call(&rest) || has_write(&rest))
+}
+
 pub fn inline_variable(file: &str, text: &str, line: usize, _col: usize) -> Option<RefactorAction> {
     let lines: Vec<&str> = text.lines().collect();
     let raw = *lines.get(line)?;
@@ -644,18 +769,15 @@ pub fn inline_variable(file: &str, text: &str, line: usize, _col: usize) -> Opti
     }
     let rest_block = lines[(line + 1)..block_end].join("\n");
     // Safety check: refuse to inline if mutated or address-taken!
-    if is_mutated_in(&rest_block, name) {
+    if is_mutated_in(&rest_block, name) || lhs.contains("static ") || lhs.contains("volatile ") {
+        return None;
+    }
+    if !same_value_later(&lines, line, block_end, name, init) {
         return None;
     }
 
-    let needs_parens = init.contains(' ')
-        && (init.contains('+')
-            || init.contains('-')
-            || init.contains('*')
-            || init.contains('/')
-            || init.contains('?')
-            || init.contains("<<")
-            || init.contains(">>"));
+    // Anything but a name, a number, or a literal may bind less tightly than what is around the use.
+    let needs_parens = without_literals(init).replace("->", ".").contains(|c: char| "+-*/%?<>&|^!~=,".contains(c));
     let replacement = if needs_parens {
         format!("({init})")
     } else {
@@ -822,8 +944,14 @@ pub fn verify_refactor_with_clang(
     original: &str,
     refactored: &str,
 ) -> VerifyResult {
-    let before = crate::lsp::run_cpp_diagnostics(file, original, ws);
-    let after = crate::lsp::run_cpp_diagnostics(file, refactored, ws);
+    let check = |text: &str| {
+        crate::lsp::check_syntax(file, text, ws)?.ok_or_else(|| "there is no compiler to check this with".to_string())
+    };
+    // What couldn't be checked isn't verified.
+    let (before, after) = match check(original).and_then(|b| Ok((b, check(refactored)?))) {
+        Ok(both) => both,
+        Err(e) => return VerifyResult { passed: false, before_errors: 0, after_errors: 0, new_messages: vec![e] },
+    };
     let before_errs: HashSet<String> = before
         .iter()
         .filter(|d| d["severity"].as_u64() == Some(1))
@@ -1213,8 +1341,9 @@ pub fn auto_include_for_diagnostics(file: &str, text: &str, diag_messages: &[Str
             for h in hdrs {
                 merged.push(format!("#include {h}"));
             }
-            merged.sort_by(|a, b| crate::fmt::compare_includes(a, b));
-            merged.dedup();
+            if crate::fmt::sorts_includes(file) {
+                crate::fmt::sort_include_block(&mut merged);
+            }
             let mut new_text = merged.join("\n");
             new_text.push('\n');
             TextEdit {
@@ -1335,6 +1464,34 @@ mod tests {
     }
 
     #[test]
+    fn inline_variable_only_where_the_value_stays_the_same() {
+        let inline = |decl: &str, rest: &str| {
+            let src = format!("int f(int x, int& r, P* p) {{\n  {decl}\n  {rest}\n}}\n");
+            inline_variable("f.cpp", &src, 1, 6).map(|a| apply_text_edits(&src, &a.edits))
+        };
+        for (decl, rest) in [
+            // Calls would happen twice.
+            ("int v = next();", "use(v); return v;"),
+            ("auto v = P{1};", "return v.a;"),
+            ("int v = x++;", "return v;"),
+            // What it reads changes in between.
+            ("int old = x;", "x = 5; return old;"),
+            ("int old = x;", "for (;;) { use(old); ++x; }"),
+            ("int v = p->n;", "p->n = 3; return v;"),
+            ("int v = p->n;", "change(); return v;"),
+            ("int v = r;", "change(); return v;"),
+            ("int v = global;", "change(); return v;"),
+            ("int v = x;", "{ int x = 1; return v; }"),
+        ] {
+            assert_eq!(inline(decl, rest), None, "{decl} {rest}");
+        }
+        // A string isn't a call, and a plain parameter can't be changed by one.
+        assert!(inline("auto v = \"f()\";", "use(v); return 0;").unwrap().contains("use(\"f()\");"));
+        assert!(inline("int v = x+1;", "use(v); return v*2;").unwrap().contains("use((x+1)); return (x+1)*2;"));
+        assert!(inline("int v = p->n;", "return v;").unwrap().contains("return p->n;"));
+    }
+
+    #[test]
     fn extract_function_uses_clang_sema_types_and_promotes_return() {
         let dir = normalize(&slashes(&format!(
             "{}/kaon_refactor_test_{}",
@@ -1420,6 +1577,11 @@ int compute(int scale) {
         assert_eq!(applied_a, applied_b, "auto-include must be permutation-invariant");
         assert!(applied_a.starts_with("#include \"local.hpp\"\n#include <algorithm>\n#include <expected>\n#include <vector>\n"));
         assert_eq!(crate::fmt::format_cpp(&applied_a), applied_a, "auto-include output must already match format_cpp");
+
+        // Where the order matters, the new one comes last.
+        let windows = "#include <winsock2.h>\n#include <windows.h>\n#include <psapi.h>\n";
+        let added = auto_include_for_diagnostics("w.cpp", windows, &diags_a[..1]);
+        assert_eq!(apply_text_edits(windows, &added[0].edits), format!("{windows}#include <expected>\n"));
 
         // 6. Speculative Clang 23 verification guarantees zero regressions on refactored code
         if crate::clang_sema::ClangToolchain::discover().clang_pp.is_some() {

@@ -4,16 +4,22 @@
 //! - Build files: `kaon.build`, `meson.build`, `kaon.options`, `meson.options`, `meson_options.txt`
 //! - C/C++/ObjC: `.c`, `.cc`, `.cpp`, `.cxx`, `.h`, `.hpp`, `.hh`, `.hxx`, `.ixx`, `.cppm`, `.m`, `.mm`
 //!
-//! Canonical SOTA C++23 style (no style flags, strictly deterministic & idempotent):
-//! - 2-space indentation, flat namespaces, attached K&R/1TBS braces, outdented access/switch labels
-//! - Knuth-Plass optimal dynamic-programming line-breaking (100-col target, quadratic raggedness
-//!   balance, semantic precedence & nesting-depth penalties, orphan avoidance, rhythm alignment)
-//! - Always-on deterministic `#include` sorting (quoted `"..."` then angled `<...>`, case-insensitive with byte tie-break, deduplicated)
-//! - Verbatim raw string literals (`R"d(...)d"`), preserved comments and macro continuations, LF endings.
+//! One style, without options:
+//! - 2-space indentation, flat namespaces, outdented access/switch labels
+//! - Knuth-Plass line-breaking (100-col target, quadratic raggedness balance, semantic precedence &
+//!   nesting-depth penalties, orphan avoidance, rhythm alignment)
+//! - Sorted `#include` blocks (quoted `"..."` then angled `<...>`, case-insensitive with byte tie-break,
+//!   deduplicated), except for those with headers that are known to depend on their order
+//! - Literals, comments and lines continued with `\` stay as they are, and so does everything between
+//!   `// clang-format off` and `// clang-format on`
+//!
+//! Only whitespace between tokens and the order of includes may change. This is checked for every file: if
+//! the tokens of the result differ, or formatting it again would change it, the text is returned as it was.
 
 use crate::paint;
 use crate::parse;
 use crate::util::{absolute, is_dir, is_file, join, slashes, write_if_changed};
+use std::borrow::Cow;
 
 pub fn is_build_file(path: &str) -> bool {
     let name = slashes(path);
@@ -34,6 +40,406 @@ pub fn is_cpp_file(path: &str) -> bool {
     .any(|ext| lower.ends_with(ext))
 }
 
+const INDENT: &str = "  ";
+const MAX_COL: usize = 100;
+/// How often the result is formatted again until nothing changes anymore.
+const MAX_PASSES: usize = 8;
+
+// ---------------------------------------------------------------------------
+// Tokens, shared by both formatters
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Space,
+    Newline,
+    /// A backslash and the line end after it.
+    Splice,
+    LineComment,
+    BlockComment,
+    /// String or character literal.
+    Str,
+    /// `R"(...)"`, or `'''...'''` in build files.
+    Raw,
+    Num,
+    Ident,
+    Punct,
+}
+
+/// `start..end` are bytes of the whole text; a token may span lines.
+#[derive(Clone, Copy, Debug)]
+struct Tok {
+    kind: Kind,
+    start: usize,
+    end: usize,
+}
+
+/// The part of a token that is on one line, with the space that goes before it.
+#[derive(Clone, Copy, Debug)]
+struct Piece<'a> {
+    kind: Kind,
+    text: &'a str,
+    sp: &'a str,
+}
+
+impl Piece<'_> {
+    fn is(&self, punct: &str) -> bool {
+        self.kind == Kind::Punct && self.text == punct
+    }
+    fn is_word(&self, words: &[&str]) -> bool {
+        self.kind == Kind::Ident && words.contains(&self.text)
+    }
+    fn is_comment(&self) -> bool {
+        matches!(self.kind, Kind::LineComment | Kind::BlockComment)
+    }
+    fn closes(&self) -> bool {
+        self.is(")") || self.is("]") || self.is("}")
+    }
+}
+
+fn is_blank(c: u8) -> bool {
+    matches!(c, b' ' | b'\t' | b'\r' | 0x0b | 0x0c)
+}
+
+fn trim_blanks_end(s: &str) -> &str {
+    s.trim_end_matches(|c: char| c.is_ascii() && is_blank(c as u8))
+}
+
+fn trim_blanks(s: &str) -> &str {
+    trim_blanks_end(s).trim_start_matches(|c: char| c.is_ascii() && is_blank(c as u8))
+}
+
+fn is_word_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80
+}
+
+/// Length of a line continuation at `i`, or 0. Like GCC and Clang, this allows blanks after the backslash.
+fn splice_len(b: &[u8], i: usize) -> usize {
+    if b.get(i) != Some(&b'\\') {
+        return 0;
+    }
+    let mut j = i + 1;
+    while j < b.len() && is_blank(b[j]) {
+        j += 1;
+    }
+    if b.get(j) == Some(&b'\n') { j + 1 - i } else { 0 }
+}
+
+/// End of the quoted literal that starts at `i`. One that isn't terminated ends with its line.
+fn quoted_end(b: &[u8], i: usize) -> usize {
+    let q = b[i];
+    let mut j = i + 1;
+    while j < b.len() && b[j] != b'\n' {
+        if b[j] == b'\\' {
+            j += splice_len(b, j).max(2);
+        } else if b[j] == q {
+            return j + 1;
+        } else {
+            j += 1;
+        }
+    }
+    j.min(b.len())
+}
+
+/// End of the raw string whose `"` is at `q`.
+fn raw_end(s: &str, q: usize) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut j = q + 1;
+    while j < b.len() && b[j] != b'(' {
+        if j - q > 16 || matches!(b[j], b')' | b'\\' | b'"' | b'\n') || is_blank(b[j]) {
+            return None;
+        }
+        j += 1;
+    }
+    if j >= b.len() {
+        return None;
+    }
+    let end = format!("){}\"", &s[q + 1..j]);
+    Some(s[j..].find(&end).map_or(b.len(), |at| j + at + end.len()))
+}
+
+const OPS: &[&str] = &[
+    "<=>", "<<=", ">>=", "...", "->*", "::", "->", "&&", "||", "<<", ">>", "==", "!=", "<=", ">=", "+=", "-=", "*=",
+    "/=", "%=", "^=", "|=", "&=", "++", "--", "##", ".*",
+];
+
+/// Splits C, C++ or Objective-C into tokens, and also finds where preprocessor directives start and end.
+fn lex_cpp(s: &str) -> (Vec<Tok>, Vec<(usize, usize)>) {
+    let b = s.as_bytes();
+    let mut toks: Vec<Tok> = Vec::new();
+    let mut directives = Vec::new();
+    let mut directive: Option<usize> = None;
+    // Tokens of the directive after its `#`, and whether `<` starts the name of a header.
+    let mut words = 0usize;
+    let mut header = false;
+    let mut line_start = true;
+    let mut i = 0;
+    while i < b.len() {
+        let start = i;
+        let c = b[i];
+        let kind = if c == b'\n' {
+            i += 1;
+            Kind::Newline
+        } else if is_blank(c) {
+            while i < b.len() && is_blank(b[i]) {
+                i += 1;
+            }
+            Kind::Space
+        } else if splice_len(b, i) > 0 {
+            i += splice_len(b, i);
+            Kind::Splice
+        } else if b[i..].starts_with(b"//") {
+            while i < b.len() && b[i] != b'\n' {
+                i += splice_len(b, i).max(1);
+            }
+            Kind::LineComment
+        } else if b[i..].starts_with(b"/*") {
+            i = s[i + 2..].find("*/").map_or(b.len(), |at| i + 2 + at + 2);
+            Kind::BlockComment
+        } else if c == b'"' || c == b'\'' {
+            i = quoted_end(b, i);
+            Kind::Str
+        } else if header && c == b'<' && b[i..].iter().take_while(|&&x| x != b'\n').any(|&x| x == b'>') {
+            while b[i] != b'>' {
+                i += 1;
+            }
+            i += 1;
+            Kind::Str
+        } else if c.is_ascii_digit() || (c == b'.' && b.get(i + 1).is_some_and(u8::is_ascii_digit)) {
+            i += 1;
+            while i < b.len() {
+                let signed = matches!(b[i], b'+' | b'-') && matches!(b[i - 1], b'e' | b'E' | b'p' | b'P');
+                let separator = b[i] == b'\'' && b.get(i + 1).is_some_and(|x| x.is_ascii_alphanumeric());
+                if !(is_word_byte(b[i]) || b[i] == b'.' || signed || separator) {
+                    break;
+                }
+                i += 1;
+            }
+            Kind::Num
+        } else if is_word_byte(c) {
+            while i < b.len() && is_word_byte(b[i]) {
+                i += 1;
+            }
+            let raw = b.get(i) == Some(&b'"') && matches!(&s[start..i], "R" | "LR" | "uR" | "UR" | "u8R");
+            match if raw { raw_end(s, i) } else { None } {
+                Some(end) => {
+                    i = end;
+                    Kind::Raw
+                }
+                None => Kind::Ident,
+            }
+        } else {
+            i += OPS.iter().find(|op| b[i..].starts_with(op.as_bytes())).map_or(1, |op| op.len());
+            Kind::Punct
+        };
+        match kind {
+            Kind::Newline => {
+                if let Some(at) = directive.take() {
+                    directives.push((at, start));
+                }
+                line_start = true;
+                header = false;
+            }
+            Kind::Space | Kind::Splice | Kind::BlockComment => {}
+            _ => {
+                if directive.is_some() {
+                    words += 1;
+                    header = words == 1 && matches!(&s[start..i], "include" | "include_next" | "import" | "embed");
+                } else if line_start && (c == b'#' || b[start..].starts_with(b"%:")) {
+                    directive = Some(start);
+                    words = 0;
+                }
+                line_start = false;
+            }
+        }
+        toks.push(Tok { kind, start, end: i });
+    }
+    if let Some(at) = directive {
+        directives.push((at, b.len()));
+    }
+    (toks, directives)
+}
+
+/// Splits a build file into tokens. It was parsed before, so that its strings are known to end.
+fn lex_build(s: &str) -> Vec<Tok> {
+    let b = s.as_bytes();
+    let mut toks = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let start = i;
+        let kind = if b[i] == b'\n' {
+            i += 1;
+            Kind::Newline
+        } else if is_blank(b[i]) {
+            while i < b.len() && is_blank(b[i]) {
+                i += 1;
+            }
+            Kind::Space
+        } else if b[i] == b'#' {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            Kind::LineComment
+        } else if b[i..].starts_with(b"'''") {
+            i = s[i + 3..].find("'''").map_or(b.len(), |at| i + 3 + at + 3);
+            Kind::Raw
+        } else if b[i] == b'\'' {
+            i = quoted_end(b, i);
+            Kind::Str
+        } else if is_word_byte(b[i]) {
+            while i < b.len() && is_word_byte(b[i]) {
+                i += 1;
+            }
+            Kind::Ident
+        } else {
+            i += if b.get(i + 1) == Some(&b'=') && b"+=!<>".contains(&b[i]) { 2 } else { 1 };
+            Kind::Punct
+        };
+        toks.push(Tok { kind, start, end: i });
+    }
+    toks
+}
+
+/// A line without its end, and the tokens that start on it.
+struct Line {
+    start: usize,
+    end: usize,
+    toks: std::ops::Range<usize>,
+    /// The token from an earlier line that this one starts in.
+    inside: Option<Kind>,
+}
+
+fn split_lines(text: &str, toks: &[Tok]) -> Vec<Line> {
+    let mut lines = Vec::new();
+    let (mut start, mut at) = (0, 0);
+    while start < text.len() {
+        let end = text[start..].find('\n').map_or(text.len(), |n| start + n);
+        let first = at;
+        while at < toks.len() && toks[at].start < end {
+            at += 1;
+        }
+        let toks_here = first..at;
+        // The line end is a token of its own, unless it is part of another one.
+        if at < toks.len() && toks[at].start == end {
+            at += 1;
+        }
+        let inside = first.checked_sub(1).map(|p| toks[p]).filter(|t| t.end > start).map(|t| t.kind);
+        lines.push(Line { start, end, toks: toks_here, inside });
+        start = end + 1;
+    }
+    lines
+}
+
+/// The tokens of a line without spaces. `sp` is the space that was there.
+fn pieces<'a>(text: &'a str, toks: &[Tok], line: &Line) -> Vec<Piece<'a>> {
+    let mut out: Vec<Piece<'a>> = Vec::with_capacity(line.toks.len());
+    let mut sp = "";
+    for t in &toks[line.toks.clone()] {
+        let part = &text[t.start..t.end.min(line.end)];
+        if t.kind == Kind::Space {
+            sp = part;
+        } else {
+            out.push(Piece { kind: t.kind, text: part, sp: std::mem::take(&mut sp) });
+        }
+    }
+    out
+}
+
+fn join_pieces(level: usize, toks: &[Piece]) -> String {
+    let mut out = INDENT.repeat(level);
+    for (k, t) in toks.iter().enumerate() {
+        if k > 0 {
+            out.push_str(t.sp);
+        }
+        out.push_str(t.text);
+    }
+    out
+}
+
+/// With LF line ends, and one after the last line.
+fn with_lf(src: &str) -> String {
+    let mut out = String::with_capacity(src.len() + 1);
+    for l in src.lines() {
+        out.push_str(l.strip_suffix('\r').unwrap_or(l));
+        out.push('\n');
+    }
+    out
+}
+
+fn end_with_one_newline(out: &mut String) {
+    while out.ends_with("\n\n") {
+        out.pop();
+    }
+    if out == "\n" {
+        out.clear();
+    }
+}
+
+/// A place where a line may be broken: before token `at`, which then is on `level`.
+struct Break {
+    at: usize,
+    level: usize,
+    depth: usize,
+    penalty: u64,
+}
+
+/// Solves global minimum-demerit line breaking via Knuth-Plass dynamic programming: quadratic raggedness
+/// balance, overflow avoidance, the penalties of the breaks, a bonus for breaks on the same depth, and
+/// avoidance of short last lines. Gives the ranges of tokens for each line.
+fn knuth_plass(toks: &[Piece], breaks: &[Break]) -> Vec<(usize, usize)> {
+    let n = toks.len();
+    // Width of the tokens before each one, with the spaces between them.
+    let mut before = vec![0usize; n + 1];
+    for (k, t) in toks.iter().enumerate() {
+        let sp = if k > 0 { t.sp.len() } else { 0 };
+        before[k + 1] = before[k] + sp + t.text.chars().count();
+    }
+    let width = |j: usize, i: usize| before[i] - before[j] - if j > 0 { toks[j].sp.len() } else { 0 };
+
+    // breaks[0] is the start of the line; the end is added as the last one.
+    const INF: u64 = u64::MAX / 4;
+    let m = breaks.len();
+    let mut cost = vec![INF; m + 1];
+    let mut from = vec![0usize; m + 1];
+    cost[0] = 0;
+    for i in 1..=m {
+        let last = i == m;
+        let end = if last { n } else { breaks[i].at };
+        for j in (0..i).rev() {
+            let chars = width(breaks[j].at, end);
+            let w = breaks[j].level * INDENT.len() + chars;
+            if w > MAX_COL + 40 && cost[i] < INF {
+                break;
+            }
+            let over = w.saturating_sub(MAX_COL) as u64;
+            let mut c = if over > 0 { over * over * 120 + 8_000 } else { 0 };
+            if last {
+                if j > 0 && chars < 10 {
+                    c += 320;
+                }
+            } else {
+                let slack = MAX_COL.saturating_sub(w) as u64;
+                let same_depth = j > 0 && breaks[j].depth == breaks[i].depth;
+                c += slack * slack / 14 + breaks[i].penalty.saturating_sub(if same_depth { 15 } else { 0 });
+            }
+            let c = cost[j].saturating_add(c);
+            if c < cost[i] {
+                cost[i] = c;
+                from[i] = j;
+            }
+        }
+    }
+    let mut spans = Vec::new();
+    let mut i = m;
+    while i > 0 {
+        let j = from[i];
+        spans.push((breaks[j].at, if i == m { n } else { breaks[i].at }));
+        i = j;
+    }
+    spans.reverse();
+    spans
+}
+
 // ---------------------------------------------------------------------------
 // Kaon / Meson Build File Formatter
 // ---------------------------------------------------------------------------
@@ -42,191 +448,312 @@ pub fn is_cpp_file(path: &str) -> bool {
 /// keyword spacing, preserved comments, single trailing newline). Validates syntax first.
 pub fn format_source(src: &str) -> Result<String, String> {
     parse::parse(src).map_err(|e| format!("line {}: {}", e.line, e.msg))?;
+    let mut cur = with_lf(src);
+    let before = build_signature(&cur);
+    for _ in 0..MAX_PASSES {
+        let next = build_pass(&cur);
+        if next == cur {
+            return Ok(if build_signature(&cur) == before { cur } else { src.to_string() });
+        }
+        cur = next;
+    }
+    Ok(src.to_string())
+}
 
-    let mut out = String::with_capacity(src.len() + 32);
-    let mut block_indent: usize = 0;
-    let mut bracket_depth: usize = 0;
-    let mut prev_blank = false;
-    let mut in_multiline_str = false;
-
-    for raw_line in src.lines() {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        if in_multiline_str {
-            out.push_str(line);
-            out.push('\n');
-            if count_triple_quotes(line) % 2 == 1 {
-                in_multiline_str = false;
+/// The tokens of a build file, with the line ends that count.
+fn build_signature(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut depth = 0usize;
+    for t in lex_build(text) {
+        let s = &text[t.start..t.end];
+        match t.kind {
+            Kind::Space => {}
+            Kind::Newline => {
+                if depth == 0 && out.last().is_some_and(|l| l != "\n") {
+                    out.push("\n".into());
+                }
             }
+            Kind::LineComment => out.push(trim_blanks_end(s).into()),
+            _ => {
+                if t.kind == Kind::Punct {
+                    match s {
+                        "(" | "[" | "{" => depth += 1,
+                        ")" | "]" | "}" => depth = depth.saturating_sub(1),
+                        _ => {}
+                    }
+                }
+                out.push(s.into());
+            }
+        }
+    }
+    out
+}
+
+#[derive(Clone, Default)]
+struct BuildState {
+    block: usize,
+    depth: usize,
+}
+
+impl BuildState {
+    fn level(&self, toks: &[Piece]) -> usize {
+        let closes = toks.iter().take_while(|t| t.closes()).count();
+        let dedent = self.depth == 0 && toks[0].is_word(&["endif", "endforeach", "else", "elif"]);
+        self.block.saturating_sub(usize::from(dedent)) + self.depth.saturating_sub(closes)
+    }
+
+    fn advance(&mut self, toks: &[Piece]) {
+        let Some(first) = toks.first() else { return };
+        if self.depth == 0 {
+            if first.is_word(&["endif", "endforeach", "else", "elif"]) {
+                self.block = self.block.saturating_sub(1);
+            }
+            if first.is_word(&["if", "elif", "else", "foreach"]) {
+                self.block += 1;
+            }
+        }
+        for t in toks {
+            self.step(t);
+        }
+    }
+
+    fn step(&mut self, t: &Piece) {
+        if t.is("(") || t.is("[") || t.is("{") {
+            self.depth += 1;
+        } else if t.closes() {
+            self.depth = self.depth.saturating_sub(1);
+        }
+    }
+}
+
+fn build_pass(text: &str) -> String {
+    let toks = lex_build(text);
+    let mut out = String::with_capacity(text.len() + 32);
+    let mut st = BuildState::default();
+    let mut prev_blank = true;
+    for line in split_lines(text, &toks) {
+        let mut here = pieces(text, &toks, &line);
+        if line.inside.is_some() {
+            out.push_str(&text[line.start..line.end]);
+            out.push('\n');
+            // Not advance(): what is after a string is never the start of a statement.
+            here.iter().for_each(|t| st.step(t));
             prev_blank = false;
             continue;
         }
-
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            if !prev_blank && !out.is_empty() {
+        if here.is_empty() {
+            if !prev_blank {
                 out.push('\n');
-                prev_blank = true;
             }
+            prev_blank = true;
             continue;
         }
         prev_blank = false;
 
-        let is_dedent_kw = is_leading_keyword(trimmed, "endif")
-            || is_leading_keyword(trimmed, "endforeach")
-            || is_leading_keyword(trimmed, "else")
-            || is_leading_keyword(trimmed, "elif");
-        if is_dedent_kw {
-            block_indent = block_indent.saturating_sub(1);
+        for k in 1..here.len() {
+            let (prev, cur) = (here[k - 1], here[k]);
+            let next_is_close = here.get(k + 1).is_some_and(|t| t.sp.is_empty());
+            if cur.is(":") && next_is_close {
+                here[k].sp = "";
+            } else if cur.sp.is_empty() && (prev.is(":") || (prev.is(",") && !cur.closes())) {
+                here[k].sp = " ";
+            }
         }
-
-        let leading_close = count_leading_closes(trimmed);
-        let eff_bracket = bracket_depth.saturating_sub(leading_close);
-        let indent_level = block_indent + eff_bracket;
-
-        let normalized = normalize_line_spacing(trimmed);
-        for wrapped in knuth_plass_wrap_build(&normalized, indent_level) {
-            out.push_str(&wrapped);
+        let crosses = toks[line.toks.clone()].last().is_some_and(|t| t.end > line.end);
+        let level = st.level(&here);
+        let whole = join_pieces(level, &here);
+        let fits = whole.chars().count() <= MAX_COL;
+        if fits || crosses || here.iter().any(|t| matches!(t.kind, Kind::LineComment | Kind::Raw)) {
+            out.push_str(if crosses { &whole } else { trim_blanks_end(&whole) });
             out.push('\n');
-        }
-
-        if count_triple_quotes(trimmed) % 2 == 1 {
-            in_multiline_str = true;
+            st.advance(&here);
             continue;
         }
-
-        if is_leading_keyword(trimmed, "if")
-            || is_leading_keyword(trimmed, "elif")
-            || is_leading_keyword(trimmed, "else")
-            || is_leading_keyword(trimmed, "foreach")
-        {
-            block_indent += 1;
-        }
-
-        let delta = bracket_delta(trimmed);
-        bracket_depth = (bracket_depth as isize + delta).max(0) as usize;
-    }
-
-    while out.ends_with("\n\n") {
-        out.pop();
-    }
-    if !out.is_empty() && !out.ends_with('\n') {
-        out.push('\n');
-    }
-    Ok(out)
-}
-
-fn is_leading_keyword(trimmed: &str, kw: &str) -> bool {
-    if let Some(rest) = trimmed.strip_prefix(kw) {
-        rest.is_empty() || rest.starts_with(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-    } else {
-        false
-    }
-}
-
-fn count_leading_closes(s: &str) -> usize {
-    s.bytes().take_while(|b| matches!(b, b')' | b']' | b'}')).count()
-}
-
-fn count_triple_quotes(s: &str) -> usize {
-    let b = s.as_bytes();
-    let mut count = 0;
-    let mut i = 0;
-    while i + 2 < b.len() {
-        if b[i] == b'#' {
-            break;
-        }
-        if b[i] == b'\'' && b[i + 1] == b'\'' && b[i + 2] == b'\'' {
-            count += 1;
-            i += 3;
-            continue;
-        }
-        i += 1;
-    }
-    count
-}
-
-fn bracket_delta(s: &str) -> isize {
-    let b = s.as_bytes();
-    let mut i = 0;
-    let mut in_str = false;
-    let mut delta: isize = 0;
-    while i < b.len() {
-        let c = b[i];
-        if in_str {
-            if c == b'\\' && i + 1 < b.len() {
-                i += 2;
-                continue;
+        // Line ends only don't count inside of brackets.
+        let mut breaks = vec![Break { at: 0, level, depth: st.depth, penalty: 0 }];
+        let mut sim = st.clone();
+        for k in 1..here.len() {
+            if k == 1 {
+                sim.advance(&here[..1]);
+            } else {
+                sim.step(&here[k - 1]);
             }
-            if c == b'\'' {
-                in_str = false;
+            if sim.depth > 0 && here[k - 1].is(",") && !here[k].closes() {
+                breaks.push(Break { at: k, level: sim.level(&here[k..]), depth: sim.depth, penalty: 35 });
             }
-            i += 1;
-            continue;
         }
-        match c {
-            b'#' => break,
-            b'\'' => in_str = true,
-            b'(' | b'[' | b'{' => delta += 1,
-            b')' | b']' | b'}' => delta -= 1,
-            _ => {}
+        for (n, (j, i)) in knuth_plass(&here, &breaks).into_iter().enumerate() {
+            out.push_str(&join_pieces(st.level(&here[j..i]), &here[j..i]));
+            out.push('\n');
+            if n == 0 {
+                st.advance(&here[j..i]);
+            } else {
+                here[j..i].iter().for_each(|t| st.step(t));
+            }
         }
-        i += 1;
     }
-    delta
-}
-
-fn normalize_line_spacing(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 4);
-    let b = s.as_bytes();
-    let mut i = 0;
-    let mut in_str = false;
-    while i < b.len() {
-        let c = b[i];
-        if in_str {
-            out.push(c as char);
-            if c == b'\\' && i + 1 < b.len() {
-                out.push(b[i + 1] as char);
-                i += 2;
-                continue;
-            }
-            if c == b'\'' {
-                in_str = false;
-            }
-            i += 1;
-            continue;
-        }
-        if c == b'#' {
-            out.push_str(&s[i..]);
-            break;
-        }
-        if c == b'\'' {
-            in_str = true;
-            out.push('\'');
-            i += 1;
-            continue;
-        }
-        if c == b':' && i + 1 < b.len() && b[i + 1] != b' ' && b[i + 1] != b'\t' && b[i + 1] != b'\n' {
-            if out.ends_with(' ') {
-                out.pop();
-            }
-            out.push_str(": ");
-            i += 1;
-            continue;
-        }
-        if c == b',' && i + 1 < b.len() && !matches!(b[i + 1], b' ' | b'\t' | b'\n' | b')' | b']' | b'}') {
-            out.push_str(", ");
-            i += 1;
-            continue;
-        }
-        out.push(c as char);
-        i += 1;
-    }
-    out.trim_end().to_string()
+    end_with_one_newline(&mut out);
+    out
 }
 
 // ---------------------------------------------------------------------------
-// C / C++ / ObjC / Header Formatter (Zero-Dependency, Idempotent)
+// C / C++ / ObjC / Header Formatter
 // ---------------------------------------------------------------------------
+
+/// Formats C/C++/ObjC source or header text in Kaon's single canonical style. See the top of this file for
+/// what may change; if anything else did, the text is returned as it was.
+pub fn format_cpp(src: &str) -> String {
+    format_cpp_with(src, true)
+}
+
+/// Whether the includes of a file are sorted: not if the nearest `.clang-format` says `SortIncludes: Never`, or `false`.
+pub fn sorts_includes(path: &str) -> bool {
+    let path = absolute(path);
+    let mut dir = std::path::Path::new(&path).parent();
+    while let Some(d) = dir {
+        for name in [".clang-format", "_clang-format"] {
+            if let Ok(text) = std::fs::read_to_string(d.join(name)) {
+                return !turns_sorting_off(&text);
+            }
+        }
+        dir = d.parent();
+    }
+    true
+}
+
+fn turns_sorting_off(clang_format: &str) -> bool {
+    let is_off = |v: &str| matches!(v.trim().trim_matches(['"', '\'']), "Never" | "false");
+    let mut lines = clang_format.lines().map(|l| l.split('#').next().unwrap_or(l)).peekable();
+    while let Some(l) = lines.next() {
+        let Some(value) = l.strip_prefix("SortIncludes:") else { continue };
+        if is_off(value) {
+            return true;
+        }
+        // Since Clang 21 it has settings of its own: `Enabled: false`.
+        while let Some(l) = lines.next_if(|l| l.starts_with([' ', '\t'])) {
+            if l.trim().strip_prefix("Enabled:").is_some_and(is_off) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Without sorting, all includes stay in their order, also those that are there twice.
+pub fn format_cpp_with(src: &str, sort: bool) -> String {
+    let sort_includes = |text: &str| if sort { sort_includes(text) } else { text.to_string() };
+    let (bom, body) = match src.strip_prefix('\u{feff}') {
+        Some(rest) => ("\u{feff}", rest),
+        None => ("", src),
+    };
+    let sorted = sort_includes(&with_lf(body));
+    let before = cpp_signature(&sorted);
+    let mut cur = sorted.clone();
+    for _ in 0..MAX_PASSES {
+        let next = sort_includes(&cpp_pass(&cur));
+        if next == cur {
+            return if cpp_signature(&cur) == before { format!("{bom}{cur}") } else { src.to_string() };
+        }
+        cur = next;
+    }
+    src.to_string()
+}
+
+/// All that has a meaning for the compiler, and the comments. Two texts with the same are the same program.
+fn cpp_signature(text: &str) -> Vec<(Kind, Cow<'_, str>)> {
+    let (toks, directives) = lex_cpp(text);
+    let mut directives = directives.into_iter().peekable();
+    let mut out = Vec::with_capacity(toks.len() / 2);
+    let mut skip_to = 0;
+    for t in toks {
+        if t.start < skip_to {
+            continue;
+        }
+        if directives.peek().is_some_and(|d| d.0 == t.start) {
+            // In these the whitespace counts too, as between the name and the parameters of a macro.
+            let (start, end) = directives.next().unwrap();
+            out.push((Kind::Newline, normalize_directive(&text[start..end]).into()));
+            skip_to = end;
+            continue;
+        }
+        let s = &text[t.start..t.end];
+        let s: Cow<str> = match t.kind {
+            Kind::Space | Kind::Newline => continue,
+            Kind::BlockComment => s.split('\n').map(trim_blanks).collect::<Vec<_>>().join("\n").into(),
+            Kind::Raw | Kind::Splice => s.into(),
+            _ => trim_blanks_end(s).into(),
+        };
+        out.push((t.kind, s));
+    }
+    out
+}
+
+/// `#   include` -> `#include`, and the rest as it is.
+fn normalize_directive(s: &str) -> String {
+    let s = trim_blanks(s);
+    match s.strip_prefix('#') {
+        Some(rest) => format!("#{}", trim_blanks(rest)),
+        None => s.to_string(),
+    }
+}
+
+/// What is known about the lines of a C++ file.
+struct CppLines {
+    toks: Vec<Tok>,
+    lines: Vec<Line>,
+    directive: Vec<bool>,
+    /// Between `clang-format off` and `on`.
+    off: Vec<bool>,
+}
+
+impl CppLines {
+    fn new(text: &str) -> Self {
+        let (toks, directives) = lex_cpp(text);
+        let lines = split_lines(text, &toks);
+        let mut directive = vec![false; lines.len()];
+        let mut off = vec![false; lines.len()];
+        let mut d = 0;
+        let mut is_off = false;
+        for (n, l) in lines.iter().enumerate() {
+            while d < directives.len() && directives[d].1 < l.start {
+                d += 1;
+            }
+            directive[n] = directives.get(d).is_some_and(|d| d.0 < l.end.max(l.start + 1) && d.1 >= l.start);
+            let mut turned_on = false;
+            for t in &toks[l.toks.clone()] {
+                if !matches!(t.kind, Kind::LineComment | Kind::BlockComment) {
+                    continue;
+                }
+                let inner = text[t.start..t.end].trim_matches(|c: char| matches!(c, '/' | '*') || c.is_whitespace());
+                match inner.strip_prefix("clang-format ").map(|r| r.split([':', ' ']).next().unwrap_or(r)) {
+                    Some("off") => is_off = true,
+                    Some("on") => {
+                        turned_on = is_off;
+                        is_off = false;
+                    }
+                    _ => {}
+                }
+            }
+            // The line of the comment itself is left alone as well.
+            off[n] = is_off || turned_on;
+        }
+        Self { toks, lines, directive, off }
+    }
+
+    fn last_tok(&self, n: usize) -> Option<&Tok> {
+        self.toks[self.lines[n].toks.clone()].last()
+    }
+
+    /// Whether this line goes on in the next one: in a comment or literal, or after a backslash.
+    fn crosses(&self, n: usize) -> bool {
+        self.last_tok(n).is_some_and(|t| t.end > self.lines[n].end)
+    }
+
+    fn after_splice(&self, n: usize) -> bool {
+        let l = &self.lines[n];
+        l.toks.start.checked_sub(1).is_some_and(|p| self.toks[p].kind == Kind::Splice && self.toks[p].end == l.start)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BraceKind {
@@ -234,211 +761,332 @@ enum BraceKind {
     Namespace,
     Switch,
     Class,
+    /// Values or enumerators: a comma doesn't mean that the statement goes on.
+    List,
 }
 
-/// Formats C/C++/ObjC source or header text in Kaon's single canonical SOTA C++23 style.
-/// Strictly deterministic and idempotent: always sorts & deduplicates contiguous `#include` blocks,
-/// uses 2-space indentation with flat namespaces and attached braces, and preserves raw strings
-/// (`R"d(...)d"`), normal strings, char literals, comments, and preprocessor continuations verbatim.
-pub fn format_cpp(src: &str) -> String {
-    let raw_lines: Vec<&str> = src
-        .lines()
-        .map(|l| l.strip_suffix('\r').unwrap_or(l))
-        .collect();
+/// What the indentation of the next line depends on.
+#[derive(Clone, Default)]
+struct CppState {
+    braces: Vec<BraceKind>,
+    parens: usize,
+    /// For a `{` that is still to come.
+    pending: Option<BraceKind>,
+    /// The last token, if nothing separates it from the next line. "0" for literals.
+    prev: Option<String>,
+}
 
-    let lines: Vec<String> = sort_include_blocks(&raw_lines);
-
-    const INDENT: &str = "  ";
-    let mut out = String::with_capacity(src.len() + 64);
-    let mut brace_stack: Vec<BraceKind> = Vec::new();
-    let mut paren_depth: usize = 0;
-    let mut in_block_comment = false;
-    let mut raw_str_delim: Option<String> = None;
-    let mut in_preproc_cont = false;
-    let mut prev_blank = false;
-    let mut pending_kind: Option<BraceKind> = None;
-    let mut prev_code_line = String::new();
-
-    for line in &lines {
-        // Inside a multi-line raw string literal: emit completely verbatim.
-        if let Some(ref delim) = raw_str_delim {
-            out.push_str(line);
-            out.push('\n');
-            let end_pat = format!("){delim}\"");
-            if line.contains(&end_pat) {
-                raw_str_delim = None;
-            }
-            prev_blank = false;
-            continue;
-        }
-
-        // Inside a multi-line preprocessor macro continuation (`\` on previous line).
-        if in_preproc_cont {
-            out.push_str(line.trim_end());
-            out.push('\n');
-            in_preproc_cont = line.trim_end().ends_with('\\');
-            prev_blank = false;
-            continue;
-        }
-
-        let trimmed = line.trim();
-
-        // Inside a multi-line `/* ... */` comment.
-        if in_block_comment {
-            let level = effective_indent(&brace_stack);
-            if trimmed.is_empty() {
-                out.push('\n');
+impl CppState {
+    /// The level that a line with these tokens gets.
+    fn level(&self, toks: &[Piece]) -> usize {
+        let (mut braces, mut parens) = (self.braces.len(), self.parens);
+        for t in toks.iter().take_while(|t| t.closes()) {
+            if t.text == "}" {
+                braces = braces.saturating_sub(1);
             } else {
-                for _ in 0..level {
-                    out.push_str(INDENT);
-                }
-                if trimmed.starts_with('*') {
-                    out.push(' ');
-                }
-                out.push_str(trimmed);
-                out.push('\n');
+                parens = parens.saturating_sub(1);
             }
-            if trimmed.contains("*/") {
-                in_block_comment = false;
+        }
+        let level = self.braces[..braces].iter().filter(|&&k| k != BraceKind::Namespace).count() + parens;
+        let colon = toks.get(1).is_some_and(|t| t.is(":"));
+        let access = toks[0].is_word(&["public", "protected", "private"]) && colon;
+        let label = toks[0].is_word(&["case"]) || (toks[0].is_word(&["default"]) && colon);
+        let inner = self.braces[..braces].last();
+        if (access && inner == Some(&BraceKind::Class)) || (label && inner == Some(&BraceKind::Switch)) {
+            level.saturating_sub(1)
+        } else if self.parens == 0 && !toks[0].closes() && !access && !label && self.continues(toks) {
+            level + 2
+        } else {
+            level
+        }
+    }
+
+    /// Whether these tokens go on with the statement of the line before, seen outside of parentheses.
+    fn continues(&self, toks: &[Piece]) -> bool {
+        let Some(prev) = self.prev.as_deref() else { return false };
+        if matches!(prev, ";" | "{" | "}") || toks[0].is_comment() {
+            return false;
+        }
+        let cur = toks[0].text;
+        let spaced = toks.get(1).is_some_and(|t| !t.sp.is_empty());
+        let starts = match toks[0].kind {
+            Kind::Punct => {
+                matches!(cur, "&&" | "||" | "<<" | ">>" | "->" | "." | "==" | "!=" | "<=" | ">=" | "<=>")
+                    || (spaced && matches!(cur, "?" | ":" | "+" | "-"))
+            }
+            _ => toks[0].is_word(&["requires"]),
+        };
+        starts
+            || prev.ends_with('=')
+            || (prev == "," && self.braces.last() != Some(&BraceKind::List))
+            || matches!(prev, "&&" | "||" | "<<" | ">>" | "+" | "-" | "?")
+    }
+
+    fn advance(&mut self, toks: &[Piece]) {
+        self.expect_scope(toks);
+        for t in toks {
+            self.step(t);
+        }
+    }
+
+    /// Finds out what a `{` on this or one of the next lines is for.
+    fn expect_scope(&mut self, toks: &[Piece]) {
+        let Some(first) = toks.first() else { return };
+        let ends = toks.last().is_some_and(|t| t.is(";"));
+        let has = |words: &[&str]| toks.iter().any(|t| t.is_word(words));
+        let kind = if first.is_word(&["namespace"]) || (first.is_word(&["inline"]) && has(&["namespace"])) {
+            (!toks.iter().any(|t| t.is("="))).then_some(BraceKind::Namespace)
+        } else if first.is_word(&["switch"]) {
+            Some(BraceKind::Switch)
+        } else if first.is_word(&["enum"]) {
+            Some(BraceKind::List)
+        } else if first.is_word(&["class", "struct", "union"])
+            || (first.is_word(&["template"]) && toks.iter().any(|t| t.is_word(&["class", "struct"]) && !t.sp.is_empty()))
+        {
+            (!ends).then_some(BraceKind::Class)
+        } else {
+            None
+        };
+        if kind.is_some() {
+            self.pending = kind;
+        }
+    }
+
+    fn step(&mut self, t: &Piece) {
+        if t.is_comment() || t.kind == Kind::Splice {
+            return;
+        }
+        if t.kind == Kind::Punct {
+            match t.text {
+                "{" => {
+                    let list = matches!(self.prev.as_deref(), Some("=" | "," | "(" | "{" | "[" | "return"));
+                    let kind = self.pending.take();
+                    self.braces.push(kind.unwrap_or(if list { BraceKind::List } else { BraceKind::Normal }));
+                }
+                "}" => {
+                    self.braces.pop();
+                    self.pending = None;
+                }
+                ";" => self.pending = None,
+                "(" | "[" => self.parens += 1,
+                ")" | "]" => self.parens = self.parens.saturating_sub(1),
+                _ => {}
+            }
+        }
+        let text = if matches!(t.kind, Kind::Punct | Kind::Ident) { t.text } else { "0" };
+        self.prev = Some(text.to_string());
+    }
+}
+
+/// Decides on the space between the tokens of a line: one or none.
+fn space_cpp(toks: &mut [Piece]) {
+    let header = toks[0].is_word(&["class", "struct", "union", "enum", "namespace"]);
+    for k in 1..toks.len() {
+        let (prev, cur) = (toks[k - 1], toks[k]);
+        let wanted = !cur.sp.is_empty()
+            || (cur.is("(") && prev.is_word(&["if", "for", "while", "switch", "catch"]))
+            || (cur.is("{")
+                && (prev.is(")")
+                    || prev.is("]")
+                    || prev.is_word(&["else", "try", "do"])
+                    || (header && prev.kind == Kind::Ident)))
+            || (prev.is(",") && !cur.closes() && !cur.text.starts_with('>'))
+            || (prev.is(";") && !cur.is(")") && !cur.is("}"));
+        toks[k].sp = if wanted { " " } else { "" };
+    }
+    toks[0].sp = "";
+}
+
+fn cpp_pass(text: &str) -> String {
+    let doc = CppLines::new(text);
+    let mut out = String::with_capacity(text.len() + 64);
+    let mut st = CppState::default();
+    // The state at each `#if` that is open. All its branches start from there.
+    let mut branches: Vec<CppState> = Vec::new();
+    let mut prev_blank = true;
+    // For the lines of a block comment: how far its first line was moved, and where to.
+    let mut comment: Option<(isize, usize)> = None;
+    let mut starred = false;
+
+    for (n, line) in doc.lines.iter().enumerate() {
+        let raw = &text[line.start..line.end];
+        let mut toks = pieces(text, &doc.toks, line);
+        let crosses = doc.crosses(n);
+        let continued = line.inside.is_some() || doc.after_splice(n);
+
+        if doc.directive[n] {
+            let first = toks.first().filter(|t| !continued && t.is("#"));
+            if first.is_some() {
+                match toks.get(1).map(|t| t.text) {
+                    Some("if" | "ifdef" | "ifndef") => branches.push(st.clone()),
+                    Some("else" | "elif" | "elifdef" | "elifndef") => {
+                        if let Some(s) = branches.last() {
+                            st = s.clone();
+                        }
+                    }
+                    Some("endif") => {
+                        branches.pop();
+                    }
+                    _ => {}
+                }
+            }
+            if first.is_some() && !crosses && !doc.off[n] {
+                out.push_str(&normalize_directive(raw));
+            } else {
+                out.push_str(raw);
+            }
+            out.push('\n');
+            st.prev = None;
+            comment = None;
+            prev_blank = false;
+            continue;
+        }
+
+        let in_comment = line.inside == Some(Kind::BlockComment);
+        let spliced = crosses && doc.last_tok(n).is_some_and(|t| t.kind != Kind::BlockComment && t.kind != Kind::Raw);
+        if doc.off[n] || spliced || (continued && !in_comment) {
+            out.push_str(raw);
+            out.push('\n');
+            st.advance(&toks);
+            comment = None;
+            prev_blank = false;
+            continue;
+        }
+
+        if in_comment {
+            let body = if crosses && !toks.is_empty() { raw } else { trim_blanks_end(raw) };
+            let text = body.trim_start_matches([' ', '\t']);
+            match comment {
+                _ if text.is_empty() => {}
+                // The end is aligned as well, if there were such lines before it.
+                Some((_, col)) if text.starts_with('*') && (starred || !text.starts_with("*/")) => {
+                    starred = true;
+                    out.push_str(&" ".repeat(col + 1));
+                    out.push_str(text);
+                }
+                Some((by, _)) if by < 0 => {
+                    let have = body.len() - text.len();
+                    out.push_str(&body[have.min(by.unsigned_abs())..]);
+                }
+                Some((by, _)) => {
+                    out.push_str(&" ".repeat(by as usize));
+                    out.push_str(body);
+                }
+                None => out.push_str(body),
+            }
+            out.push('\n');
+            if !toks.is_empty() {
+                st.advance(&toks);
+                comment = None;
             }
             prev_blank = false;
             continue;
         }
 
-        if trimmed.is_empty() {
-            if !prev_blank && !out.is_empty() {
+        if toks.is_empty() {
+            if !prev_blank {
                 out.push('\n');
-                prev_blank = true;
             }
-            prev_code_line.clear();
+            prev_blank = true;
+            st.prev = None;
             continue;
         }
         prev_blank = false;
 
-        // Preprocessor directives stay at column 0.
-        if trimmed.starts_with('#') {
-            let normalized = normalize_preproc(trimmed);
-            out.push_str(&normalized);
+        space_cpp(&mut toks);
+        let level = st.level(&toks);
+        let old = raw.len() - raw.trim_start_matches([' ', '\t']).len();
+        let col = level * INDENT.len();
+        comment = (crosses && toks.len() == 1).then_some((col as isize - old as isize, col));
+        starred = false;
+
+        for (j, i) in wrap_cpp(&st, &toks, crosses) {
+            let part = &toks[j..i];
+            let s = join_pieces(st.level(part), part);
+            out.push_str(if crosses { &s } else { trim_blanks_end(&s) });
             out.push('\n');
-            in_preproc_cont = normalized.ends_with('\\');
-            prev_code_line.clear();
-            continue;
+            st.advance(part);
         }
-
-        // Count leading closing braces `}` on this line to pop stack before computing indent.
-        let lead_close_braces = trimmed.bytes().take_while(|&b| b == b'}').count();
-        for _ in 0..lead_close_braces {
-            brace_stack.pop();
-        }
-        let lead_close_parens = trimmed.bytes().take_while(|&b| b == b')' || b == b']').count();
-
-        // Compute base indent level.
-        let mut level = effective_indent(&brace_stack)
-            + paren_depth.saturating_sub(lead_close_parens);
-
-        // Outdent access specifiers (`public:`, `protected:`, `private:`) and `case:`/`default:` labels.
-        let is_access = matches!(trimmed, "public:" | "protected:" | "private:")
-            || trimmed.starts_with("public:")
-            || trimmed.starts_with("protected:")
-            || trimmed.starts_with("private:");
-        let is_switch_label = is_leading_keyword(trimmed, "case")
-            || (is_leading_keyword(trimmed, "default") && trimmed.contains(':'));
-
-        if is_access && matches!(brace_stack.last(), Some(BraceKind::Class)) {
-            level = level.saturating_sub(1);
-        } else if is_switch_label && matches!(brace_stack.last(), Some(BraceKind::Switch)) {
-            level = level.saturating_sub(1);
-        } else if paren_depth == 0
-            && lead_close_braces == 0
-            && !is_access
-            && !is_switch_label
-            && is_cpp_continuation(&prev_code_line, trimmed)
-        {
-            level += 2;
-        }
-
-        // Detect scope kind hints for `{` on this or the next line.
-        if let Some(k) = detect_scope_kind(trimmed) {
-            pending_kind = Some(k);
-        }
-
-        // Normalize C++ spacing outside strings/comments.
-        let formatted_line = normalize_cpp_line(trimmed, &mut in_block_comment, &mut raw_str_delim);
-
-        // Knuth-Plass optimal line-breaking for lines exceeding MAX_COL.
-        let wrapped_lines = if !in_block_comment && raw_str_delim.is_none() {
-            knuth_plass_wrap_cpp(&formatted_line, level, paren_depth)
-        } else {
-            vec![format!("{}{formatted_line}", INDENT.repeat(level))]
-        };
-        for wl in &wrapped_lines {
-            out.push_str(wl);
-            out.push('\n');
-        }
-        if !trimmed.starts_with("//") && !trimmed.starts_with("/*") {
-            prev_code_line = wrapped_lines
-                .last()
-                .map(|s| s.trim().to_string())
-                .unwrap_or_default();
-        }
-
-        // Update brace stack and paren depth from the rest of the line (after leading `}`).
-        let rest = &trimmed[lead_close_braces..];
-        let (b_open, b_close, p_delta) = scan_cpp_delimiters(rest);
-        for _ in 0..b_open {
-            let kind = pending_kind.take().unwrap_or(BraceKind::Normal);
-            brace_stack.push(kind);
-        }
-        for _ in 0..b_close {
-            brace_stack.pop();
-        }
-        if b_open == 0 && (trimmed.ends_with(';') || trimmed.ends_with('}')) {
-            pending_kind = None;
-        }
-        paren_depth = (paren_depth as isize + p_delta).max(0) as usize;
     }
-
-    while out.ends_with("\n\n") {
-        out.pop();
-    }
-    if !out.is_empty() && !out.ends_with('\n') {
-        out.push('\n');
-    }
+    end_with_one_newline(&mut out);
     out
 }
 
-fn effective_indent(stack: &[BraceKind]) -> usize {
-    stack.iter().filter(|&&k| k != BraceKind::Namespace).count()
-}
+/// Splits a line that is too long into ranges of tokens.
+fn wrap_cpp(st: &CppState, toks: &[Piece], crosses: bool) -> Vec<(usize, usize)> {
+    let whole = vec![(0, toks.len())];
+    let level = st.level(toks);
+    if crosses || join_pieces(level, toks).chars().count() <= MAX_COL {
+        return whole;
+    }
+    // Imports have to stay on one line, and in inline assembly a line is a statement.
+    let one_line = toks[0].is_comment()
+        || toks[0].is_word(&["import", "module", "export"])
+        || toks.iter().any(|t| {
+            matches!(t.kind, Kind::LineComment | Kind::Raw) || t.is_word(&["asm", "_asm", "__asm", "__asm__"])
+        });
+    if one_line {
+        return whole;
+    }
 
-fn detect_scope_kind(trimmed: &str) -> Option<BraceKind> {
-    if is_leading_keyword(trimmed, "namespace") && !trimmed.contains('=') {
-        return Some(BraceKind::Namespace);
-    }
-    if is_leading_keyword(trimmed, "switch") {
-        return Some(BraceKind::Switch);
-    }
-    if is_leading_keyword(trimmed, "class")
-        || is_leading_keyword(trimmed, "struct")
-        || is_leading_keyword(trimmed, "union")
-        || (trimmed.starts_with("template") && (trimmed.contains(" class ") || trimmed.contains(" struct ")))
-    {
-        if !trimmed.ends_with(';') {
-            return Some(BraceKind::Class);
+    let nesting = |s: &CppState| s.parens + s.braces.len();
+    let start = nesting(st);
+    let mut breaks = vec![Break { at: 0, level, depth: start, penalty: 0 }];
+    let mut sim = st.clone();
+    sim.expect_scope(toks);
+    for k in 1..toks.len() {
+        sim.step(&toks[k - 1]);
+        let (prev, cur) = (&toks[k - 1], &toks[k]);
+        let (p, c) = (prev.text, cur.text);
+        // Never before what attaches to the left, nor before what would start a directive.
+        if cur.kind == Kind::Punct && matches!(c, "," | ";" | ")" | "]" | "::" | "++" | "--" | "#" | "##" | "%")
+            || cur.is_word(&["import", "module", "export"])
+        {
+            continue;
         }
+        // Outside of parentheses only where the next line is seen to go on with this one.
+        let in_list = prev.is(",") && sim.braces.last() == Some(&BraceKind::List);
+        if sim.parens == 0 && !in_list && !sim.continues(&toks[k..]) {
+            continue;
+        }
+        let sp = !cur.sp.is_empty();
+        let op = |ops: &[&str]| cur.kind == Kind::Punct && ops.contains(&c);
+        let d = nesting(&sim).saturating_sub(start) as u64;
+        let penalty = if prev.is(",") {
+            35 + 45 * d
+        } else if sp && op(&["||", "&&"]) {
+            25 + 45 * d
+        } else if sp && op(&["?", ":"]) {
+            45 + 45 * d
+        } else if sp && op(&["<<", ">>"]) {
+            50 + 45 * d
+        } else if op(&[".", "->"]) && (sp || prev.closes()) {
+            55 + 45 * d
+        } else if sp && cur.is_word(&["requires"]) {
+            40 + 45 * d
+        } else if prev.is("(") || prev.is("[") {
+            65 + 45 * d
+        } else if prev.kind == Kind::Punct
+            && matches!(p, "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "|=" | "&=" | "^=" | "<<=" | ">>=")
+        {
+            70 + 45 * d
+        } else if sp && op(&["==", "!=", "<=>", "<=", ">="]) {
+            85 + 45 * d
+        } else if sp && op(&["+", "-"]) {
+            95 + 45 * d
+        } else if sp {
+            160 + 55 * d
+        } else {
+            continue;
+        };
+        breaks.push(Break { at: k, level: sim.level(&toks[k..]), depth: nesting(&sim), penalty });
     }
-    None
+    knuth_plass(toks, &breaks)
 }
 
-fn normalize_preproc(trimmed: &str) -> String {
-    // Collapse `#   include` -> `#include`, keep macro bodies intact.
-    if let Some(rest) = trimmed.strip_prefix('#') {
-        let rest_t = rest.trim_start();
-        format!("#{rest_t}")
-    } else {
-        trimmed.to_string()
-    }
-}
+// ---------------------------------------------------------------------------
+// Includes
+// ---------------------------------------------------------------------------
 
 /// Strictly total, deterministic comparator for `#include` directives:
 /// 1. Quoted `"..."` project headers before angled `<...>` system headers
@@ -453,634 +1101,103 @@ pub fn compare_includes(a: &str, b: &str) -> std::cmp::Ordering {
         .then_with(|| a.cmp(b))
 }
 
-/// Sorts contiguous `#include` blocks using `compare_includes` and deduplicates identical directives,
-/// preserving blank lines and `#if`/`#pragma` boundaries.
-fn sort_include_blocks(lines: &[&str]) -> Vec<String> {
-    let mut out = Vec::with_capacity(lines.len());
-    let mut i = 0;
-    while i < lines.len() {
-        if is_sortable_include(lines[i]) {
-            let start = i;
-            while i < lines.len() && is_sortable_include(lines[i]) {
-                i += 1;
-            }
-            let mut block: Vec<String> = lines[start..i].iter().map(|l| normalize_preproc(l.trim())).collect();
-            block.sort_by(|a, b| compare_includes(a, b));
-            block.dedup();
-            out.extend(block);
-        } else {
-            out.push(lines[i].to_string());
-            i += 1;
-        }
-    }
-    out
-}
-
 pub fn is_sortable_include(line: &str) -> bool {
-    let t = line.trim();
-    if !t.starts_with('#') {
-        return false;
-    }
-    let after = t[1..].trim_start();
-    after.starts_with("include ") || after.starts_with("include\"") || after.starts_with("include<")
+    include_target(line).is_some()
 }
 
-/// Normalizes spacing on a single C/C++ line while preserving strings, raw strings, and comments.
-fn normalize_cpp_line(s: &str, in_block_comment: &mut bool, raw_str_delim: &mut Option<String>) -> String {
-    let mut out = String::with_capacity(s.len() + 8);
-    let b = s.as_bytes();
-    let mut i = 0;
-    let mut in_str = false;
-    let mut in_char = false;
-
-    while i < b.len() {
-        let c = b[i];
-        if in_str {
-            out.push(c as char);
-            if c == b'\\' && i + 1 < b.len() {
-                out.push(b[i + 1] as char);
-                i += 2;
-                continue;
-            }
-            if c == b'"' {
-                in_str = false;
-            }
-            i += 1;
-            continue;
-        }
-        if in_char {
-            out.push(c as char);
-            if c == b'\\' && i + 1 < b.len() {
-                out.push(b[i + 1] as char);
-                i += 2;
-                continue;
-            }
-            if c == b'\'' {
-                in_char = false;
-            }
-            i += 1;
-            continue;
-        }
-        // Raw string literal R"delim(...)delim"
-        if c == b'R' && i + 1 < b.len() && b[i + 1] == b'"' {
-            if let Some(lparen) = s[i + 2..].find('(') {
-                let delim = &s[i + 2..i + 2 + lparen];
-                if delim.len() <= 16 && !delim.contains(char::is_whitespace) {
-                    let end_pat = format!("){delim}\"");
-                    let body_start = i + 2 + lparen + 1;
-                    if let Some(end_off) = s[body_start..].find(&end_pat) {
-                        let end = body_start + end_off + end_pat.len();
-                        out.push_str(&s[i..end]);
-                        i = end;
-                        continue;
-                    } else {
-                        out.push_str(&s[i..]);
-                        *raw_str_delim = Some(delim.to_string());
-                        return out.trim_end().to_string();
-                    }
-                }
-            }
-        }
-        // Line comment `//`
-        if c == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
-            out.push_str(&s[i..]);
-            return out.trim_end().to_string();
-        }
-        // Block comment `/* ... */`
-        if c == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
-            if let Some(end_off) = s[i + 2..].find("*/") {
-                let end = i + 2 + end_off + 2;
-                out.push_str(&s[i..end]);
-                i = end;
-                continue;
-            } else {
-                out.push_str(&s[i..]);
-                *in_block_comment = true;
-                return out.trim_end().to_string();
-            }
-        }
-        if c == b'"' {
-            in_str = true;
-            out.push('"');
-            i += 1;
-            continue;
-        }
-        if c == b'\'' {
-            in_char = true;
-            out.push('\'');
-            i += 1;
-            continue;
-        }
-        // Control keyword spacing: `if(` -> `if (`, `for(`, `while(`, `switch(`, `catch(`
-        if c == b'(' {
-            for kw in ["if", "for", "while", "switch", "catch"] {
-                if out.ends_with(kw) {
-                    let before_idx = out.len() - kw.len();
-                    let boundary = before_idx == 0
-                        || !out.as_bytes()[before_idx - 1].is_ascii_alphanumeric()
-                            && out.as_bytes()[before_idx - 1] != b'_';
-                    if boundary {
-                        out.push(' ');
-                        break;
-                    }
-                }
-            }
-            out.push('(');
-            i += 1;
-            continue;
-        }
-        // Ensure space before `{` after `)` / `]` or type/control headers (e.g. `if (x){` -> `if (x) {`, `class Widget{` -> `class Widget {`)
-        if c == b'{' && !out.is_empty() {
-            let prev = out.as_bytes()[out.len() - 1];
-            let header_brace = (prev.is_ascii_alphanumeric() || prev == b'_')
-                && (is_leading_keyword(s, "class")
-                    || is_leading_keyword(s, "struct")
-                    || is_leading_keyword(s, "union")
-                    || is_leading_keyword(s, "enum")
-                    || is_leading_keyword(s, "namespace")
-                    || is_leading_keyword(s, "else")
-                    || is_leading_keyword(s, "try")
-                    || is_leading_keyword(s, "do"));
-            if prev == b')' || prev == b']' || header_brace {
-                out.push(' ');
-            }
-            out.push('{');
-            i += 1;
-            continue;
-        }
-        // Ensure single space after `,` when followed by non-whitespace/non-closing
-        if c == b',' && i + 1 < b.len() && !matches!(b[i + 1], b' ' | b'\t' | b'\n' | b')' | b']' | b'}' | b'>') {
-            out.push_str(", ");
-            i += 1;
-            continue;
-        }
-        // Ensure single space after `;` inside `for (int i = 0;i < n;++i)`
-        if c == b';' && i + 1 < b.len() && !matches!(b[i + 1], b' ' | b'\t' | b'\n' | b')' | b'}') {
-            out.push_str("; ");
-            i += 1;
-            continue;
-        }
-        // Collapse runs of multiple spaces outside strings/comments into one space.
-        if c == b' ' || c == b'\t' {
-            if !out.ends_with(' ') && !out.is_empty() {
-                out.push(' ');
-            }
-            i += 1;
-            continue;
-        }
-        out.push(c as char);
-        i += 1;
-    }
-    out.trim_end().to_string()
-}
-
-fn scan_cpp_delimiters(s: &str) -> (usize, usize, isize) {
-    let b = s.as_bytes();
-    let mut i = 0;
-    let mut in_str = false;
-    let mut in_char = false;
-    let mut b_open = 0usize;
-    let mut b_close = 0usize;
-    let mut p_delta = 0isize;
-
-    while i < b.len() {
-        let c = b[i];
-        if in_str {
-            if c == b'\\' && i + 1 < b.len() {
-                i += 2;
-                continue;
-            }
-            if c == b'"' {
-                in_str = false;
-            }
-            i += 1;
-            continue;
-        }
-        if in_char {
-            if c == b'\\' && i + 1 < b.len() {
-                i += 2;
-                continue;
-            }
-            if c == b'\'' {
-                in_char = false;
-            }
-            i += 1;
-            continue;
-        }
-        if c == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
-            break;
-        }
-        if c == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
-            if let Some(end) = s[i + 2..].find("*/") {
-                i += 2 + end + 2;
-                continue;
-            }
-            break;
-        }
-        match c {
-            b'"' => in_str = true,
-            b'\'' => in_char = true,
-            b'{' => b_open += 1,
-            b'}' => {
-                if b_open > 0 {
-                    b_open -= 1;
-                } else {
-                    b_close += 1;
-                }
-            }
-            b'(' | b'[' => p_delta += 1,
-            b')' | b']' => p_delta -= 1,
-            _ => {}
-        }
-        i += 1;
-    }
-    (b_open, b_close, p_delta)
-}
-
-// ---------------------------------------------------------------------------
-// Knuth-Plass Optimal Line-Breaking + Precedence-Weighted Code Layout Engine
-// ---------------------------------------------------------------------------
-
-const MAX_COL: usize = 100;
-
-fn is_cpp_continuation(prev: &str, curr: &str) -> bool {
-    if prev.is_empty() || curr.starts_with("//") || curr.starts_with("/*") {
-        return false;
-    }
-    if prev.ends_with(';') || prev.ends_with('{') || prev.ends_with('}') {
-        return false;
-    }
-    let starts_cont = curr.starts_with("&&")
-        || curr.starts_with("||")
-        || curr.starts_with("<<")
-        || curr.starts_with(">>")
-        || curr.starts_with("->")
-        || curr.starts_with('.')
-        || curr.starts_with("? ")
-        || curr.starts_with(": ")
-        || curr.starts_with("+ ")
-        || curr.starts_with("- ")
-        || curr.starts_with("==")
-        || curr.starts_with("!=")
-        || curr.starts_with("<=")
-        || curr.starts_with(">=")
-        || curr.starts_with("<=>")
-        || is_leading_keyword(curr, "requires");
-    if starts_cont {
-        return true;
-    }
-    prev.ends_with('=')
-        || prev.ends_with(',')
-        || prev.ends_with("&&")
-        || prev.ends_with("||")
-        || prev.ends_with("<<")
-        || prev.ends_with(">>")
-        || prev.ends_with('+')
-        || prev.ends_with('-')
-        || prev.ends_with('?')
-}
-
-struct FmtToken<'a> {
-    text: &'a str,
-    space_before: bool,
-    /// Relative paren/bracket depth right AFTER this token.
-    depth_after: usize,
-    /// Penalty for breaking right BEFORE this token (`None` = unbreakable).
-    break_penalty: Option<u64>,
-}
-
-fn has_unquoted_line_comment_or_raw_str(s: &str) -> bool {
-    let b = s.as_bytes();
-    let mut i = 0;
-    let mut in_str = false;
-    let mut in_char = false;
-    while i < b.len() {
-        let c = b[i];
-        if in_str {
-            if c == b'\\' && i + 1 < b.len() { i += 2; continue; }
-            if c == b'"' { in_str = false; }
-            i += 1; continue;
-        }
-        if in_char {
-            if c == b'\\' && i + 1 < b.len() { i += 2; continue; }
-            if c == b'\'' { in_char = false; }
-            i += 1; continue;
-        }
-        if c == b'R' && i + 1 < b.len() && b[i + 1] == b'"' { return true; }
-        if c == b'/' && i + 1 < b.len() && b[i + 1] == b'/' { return true; }
-        if c == b'"' { in_str = true; }
-        else if c == b'\'' { in_char = true; }
-        i += 1;
-    }
-    false
-}
-
-fn tokenize_cpp_for_wrap(s: &str) -> Vec<FmtToken<'_>> {
-    let b = s.as_bytes();
-    let mut toks: Vec<FmtToken<'_>> = Vec::new();
-    let mut i = 0;
-    let mut depth = 0usize;
-    let mut pending_space = false;
-
-    while i < b.len() {
-        if b[i] == b' ' || b[i] == b'\t' {
-            pending_space = true;
-            i += 1;
-            continue;
-        }
-        let start = i;
-        let c = b[i];
-        if c == b'"' || c == b'\'' {
-            let q = c;
-            i += 1;
-            while i < b.len() {
-                if b[i] == b'\\' && i + 1 < b.len() { i += 2; continue; }
-                if b[i] == q { i += 1; break; }
-                i += 1;
-            }
-        } else if c == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
-            if let Some(off) = s[i + 2..].find("*/") {
-                i += 2 + off + 2;
-            } else {
-                i = b.len();
-            }
-        } else if c.is_ascii_alphanumeric() || c == b'_' {
-            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
-                i += 1;
-            }
-        } else {
-            // Multi-char C++23 operators
-            let rem = &s[i..];
-            let op_len = if rem.starts_with("<=>") || rem.starts_with("<<=") || rem.starts_with(">>=") {
-                3
-            } else if [
-                "::", "->", "&&", "||", "<<", ">>", "==", "!=", "<=", ">=", "+=", "-=", "*=",
-                "/=", "%=", "^=", "|=", "&=", "++", "--",
-            ]
-            .iter()
-            .any(|op| rem.starts_with(op))
-            {
-                2
-            } else {
-                1
-            };
-            i += op_len;
-        }
-        let text = &s[start..i];
-        if text == "(" || text == "[" {
-            depth += 1;
-        } else if text == ")" || text == "]" {
-            depth = depth.saturating_sub(1);
-        }
-        toks.push(FmtToken {
-            text,
-            space_before: pending_space && !toks.is_empty(),
-            depth_after: depth,
-            break_penalty: None,
-        });
-        pending_space = false;
-    }
-
-    // Classify semantic break opportunities between token[k-1] and token[k].
-    for k in 1..toks.len() {
-        let prev = toks[k - 1].text;
-        let curr = toks[k].text;
-        let d = toks[k - 1].depth_after as u64;
-        let sp = toks[k].space_before;
-        // Never break directly before punctuation that attaches left.
-        if matches!(curr, "," | ";" | ")" | "]" | "::" | "++" | "--") {
-            continue;
-        }
-        let pen = if prev == "," {
-            Some(35 + 45 * d)
-        } else if sp && (curr == "||" || curr == "&&") {
-            Some(25 + 45 * d)
-        } else if sp && (curr == "?" || curr == ":") {
-            Some(45 + 45 * d)
-        } else if sp && (curr == "<<" || curr == ">>") {
-            Some(50 + 45 * d)
-        } else if curr == "." || curr == "->" {
-            Some(55 + 45 * d)
-        } else if curr == "requires" && sp {
-            Some(40 + 45 * d)
-        } else if prev == "(" || prev == "[" {
-            Some(65 + 45 * d)
-        } else if matches!(prev, "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "|=" | "&=" | "^=" | "<<=" | ">>=") {
-            Some(70 + 45 * d)
-        } else if sp && matches!(curr, "==" | "!=" | "<=>" | "<=" | ">=") {
-            Some(85 + 45 * d)
-        } else if sp && (curr == "+" || curr == "-") {
-            Some(95 + 45 * d)
-        } else if sp {
-            Some(160 + 55 * d)
-        } else {
-            None
-        };
-        toks[k].break_penalty = pen;
-    }
-    toks
-}
-
-/// Solves global minimum-demerit line breaking via Knuth-Plass dynamic programming.
-/// Combines quadratic raggedness balance, hard 100-column quadratic overflow avoidance,
-/// semantic operator-precedence & nesting-depth penalties, same-depth rhythm bonus,
-/// and final-line orphan avoidance.
-fn knuth_plass_wrap_cpp(line: &str, base_level: usize, start_paren_depth: usize) -> Vec<String> {
-    let base_cols = base_level * 2;
-    if base_cols + line.len() <= MAX_COL
-        || line.starts_with("//")
-        || line.starts_with("/*")
-        || has_unquoted_line_comment_or_raw_str(line)
-    {
-        return vec![format!("{}{line}", "  ".repeat(base_level))];
-    }
-
-    let toks = tokenize_cpp_for_wrap(line);
-    let n = toks.len();
-    if n <= 1 {
-        return vec![format!("{}{line}", "  ".repeat(base_level))];
-    }
-
-    // Prefix rendered lengths so any segment [j..i] width is O(1).
-    let mut pref_len = vec![0usize; n + 1];
-    for k in 0..n {
-        let sp = if k > 0 && toks[k].space_before { 1 } else { 0 };
-        pref_len[k + 1] = pref_len[k] + sp + toks[k].text.len();
-    }
-    let seg_len = |j: usize, i: usize| -> usize {
-        let raw = pref_len[i] - pref_len[j];
-        if j > 0 && toks[j].space_before {
-            raw.saturating_sub(1)
-        } else {
-            raw
-        }
+/// The header of an `#include` line, with its quotes or brackets. None for `#include MACRO`.
+fn include_target(line: &str) -> Option<&str> {
+    let rest = trim_blanks(trim_blanks(line).strip_prefix('#')?).strip_prefix("include")?;
+    let rest = trim_blanks(rest);
+    let close = match rest.as_bytes().first()? {
+        b'"' => '"',
+        b'<' => '>',
+        _ => return None,
     };
-    let indent_levels_at = |j: usize| -> usize {
-        if j == 0 {
-            base_level
-        } else {
-            let d = start_paren_depth + toks[j - 1].depth_after;
-            if d > 0 {
-                base_level + d
-            } else {
-                base_level + 2
-            }
-        }
+    rest[1..].find(close).map(|at| &rest[..at + 2])
+}
+
+/// Headers that need others before them, or that others need before them.
+const ORDERED_HEADERS: &[&str] = &[
+    // Windows: most need windows.h first, and winsock2.h has to be before it.
+    "windows.h", "winsock.h", "winsock2.h", "ws2tcpip.h", "mswsock.h", "ws2ipdef.h", "ws2bth.h", "iphlpapi.h",
+    "windef.h", "winbase.h", "wingdi.h", "winuser.h", "winnt.h", "ntstatus.h", "winternl.h", "initguid.h",
+    "psapi.h", "tlhelp32.h", "dbghelp.h", "imagehlp.h", "shellapi.h", "shlobj.h", "shlwapi.h", "commctrl.h",
+    "commdlg.h", "windowsx.h", "objbase.h", "ole2.h", "unknwn.h", "mmsystem.h", "mmreg.h", "dwmapi.h", "uxtheme.h",
+    "setupapi.h", "hidsdi.h", "dbt.h", "wincrypt.h", "wininet.h", "winhttp.h", "winreg.h", "winsvc.h", "winioctl.h",
+    "fileapi.h", "processthreadsapi.h", "sspi.h", "security.h", "dsound.h", "xinput.h", "mfapi.h", "afxwin.h",
+    // OpenGL loaders before anything that includes gl.h.
+    "glew.h", "wglew.h", "glad.h", "gl3w.h", "epoxy/gl.h", "gl.h", "glu.h", "glext.h", "glfw3.h", "glut.h",
+    "freeglut.h", "glfw3native.h",
+    "python.h", "sys/types.h", "xlib.h", "jpeglib.h", "perl.h", "extern.h",
+];
+
+/// These set up what comes after them, so that they stay in front of it.
+const FIRST_HEADERS: &[&str] = &["stdafx.h", "pch.h", "pch.hpp", "precompiled.h", "precompiled.hpp", "config.h"];
+
+fn header_is(target: &str, names: &[&str]) -> bool {
+    let t = target[1..target.len() - 1].replace('\\', "/").to_ascii_lowercase();
+    names.iter().any(|n| t.strip_suffix(n).is_some_and(|dir| dir.is_empty() || dir.ends_with('/')))
+}
+
+/// Whether nothing is known against sorting this block. Files that aren't headers, such as `.inc` and
+/// `.def`, are often made to be included in some place, and more than once.
+fn may_sort(block: &[String]) -> bool {
+    block.iter().filter_map(|l| include_target(l)).all(|t| {
+        let name = t[1..t.len() - 1].rsplit(['/', '\\']).next().unwrap_or(t);
+        let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+        ext.is_none_or(|e| matches!(e.as_str(), "h" | "hh" | "hpp" | "hxx" | "h++")) && !header_is(t, ORDERED_HEADERS)
+    })
+}
+
+/// Sorts a block of `#include` lines and removes repeated ones, or leaves it alone if its order may matter.
+pub fn sort_include_block(block: &mut Vec<String>) {
+    if may_sort(block) {
+        let first = block.iter().take_while(|l| include_target(l).is_some_and(|t| header_is(t, FIRST_HEADERS))).count();
+        block[first..].sort_by(|a, b| compare_includes(a, b));
+        block.dedup();
+    }
+}
+
+/// Sorts contiguous `#include` lines with `compare_includes` and removes repeated ones. Blank lines and
+/// anything else are borders.
+fn sort_includes(text: &str) -> String {
+    let doc = CppLines::new(text);
+    let include = |n: usize| {
+        let l = &doc.lines[n];
+        doc.directive[n]
+            && !doc.off[n]
+            && l.inside.is_none()
+            && !doc.after_splice(n)
+            && !doc.crosses(n)
+            && is_sortable_include(&text[l.start..l.end])
     };
-
-    const INF: u64 = u64::MAX / 4;
-    let mut dp = vec![INF; n + 1];
-    let mut prev_idx = vec![0usize; n + 1];
-    dp[0] = 0;
-
-    for i in 1..=n {
-        if i < n && toks[i].break_penalty.is_none() {
+    let mut out = String::with_capacity(text.len());
+    let mut n = 0;
+    while n < doc.lines.len() {
+        let mut block: Vec<String> = Vec::new();
+        while n < doc.lines.len() && include(n) {
+            block.push(normalize_directive(&text[doc.lines[n].start..doc.lines[n].end]));
+            n += 1;
+        }
+        if block.is_empty() {
+            out.push_str(&text[doc.lines[n].start..doc.lines[n].end]);
+            out.push('\n');
+            n += 1;
             continue;
         }
-        let mut best_cost = INF;
-        let mut best_j = 0usize;
-        for j in (0..i).rev() {
-            if dp[j] >= INF {
-                continue;
-            }
-            let ind_cols = indent_levels_at(j) * 2;
-            let slen = seg_len(j, i);
-            let w = ind_cols + slen;
-            // Bounded lookahead: once far beyond MAX_COL and we already have a feasible split, stop.
-            if w > MAX_COL + 40 && best_cost < INF {
-                break;
-            }
-            let overflow = if w > MAX_COL {
-                let over = (w - MAX_COL) as u64;
-                over * over * 120 + 8_000
-            } else {
-                0
-            };
-            // Knuth-Plass quadratic raggedness/balance demerit on non-final lines.
-            let ragged = if i < n {
-                let slack = MAX_COL.saturating_sub(w) as u64;
-                (slack * slack) / 14
-            } else {
-                0
-            };
-            // Final-line orphan avoidance.
-            let orphan = if i == n && j > 0 && slen < 10 { 320 } else { 0 };
-            // Semantic break penalty at i (0 at end-of-line).
-            let mut brk = if i < n { toks[i].break_penalty.unwrap_or(0) } else { 0 };
-            // Same-depth rhythm bonus for sibling breaks.
-            if j > 0 && i < n && toks[j - 1].depth_after == toks[i - 1].depth_after {
-                brk = brk.saturating_sub(15);
-            }
-            let cost = dp[j].saturating_add(overflow + ragged + orphan + brk);
-            if cost < best_cost {
-                best_cost = cost;
-                best_j = j;
-            }
+        sort_include_block(&mut block);
+        for l in block {
+            out.push_str(&l);
+            out.push('\n');
         }
-        dp[i] = best_cost;
-        prev_idx[i] = best_j;
-    }
-
-    // Backtrack optimal break points.
-    let mut spans = Vec::new();
-    let mut cur = n;
-    while cur > 0 {
-        let p = prev_idx[cur];
-        spans.push((p, cur));
-        cur = p;
-    }
-    spans.reverse();
-
-    let mut out = Vec::with_capacity(spans.len());
-    for (j, i) in spans {
-        let mut s = "  ".repeat(indent_levels_at(j));
-        for k in j..i {
-            if k > j && toks[k].space_before {
-                s.push(' ');
-            }
-            s.push_str(toks[k].text);
-        }
-        out.push(s);
     }
     out
 }
 
-/// Knuth-Plass optimal comma-boundary line wrapper for `kaon.build` / `meson.build` lines > MAX_COL.
-fn knuth_plass_wrap_build(line: &str, indent_level: usize) -> Vec<String> {
-    let base_cols = indent_level * 2;
-    if base_cols + line.len() <= MAX_COL || line.starts_with('#') || line.contains("'''") {
-        return vec![format!("{}{line}", "  ".repeat(indent_level))];
-    }
-    // Find comma break positions outside single-quoted strings and comments.
-    let b = line.as_bytes();
-    let mut breaks = vec![0usize];
-    let mut in_str = false;
-    let mut i = 0;
-    while i < b.len() {
-        let c = b[i];
-        if in_str {
-            if c == b'\\' && i + 1 < b.len() { i += 2; continue; }
-            if c == b'\'' { in_str = false; }
-            i += 1; continue;
-        }
-        if c == b'#' { return vec![format!("{}{line}", "  ".repeat(indent_level))]; }
-        if c == b'\'' { in_str = true; i += 1; continue; }
-        if c == b',' {
-            let mut next = i + 1;
-            while next < b.len() && b[next] == b' ' { next += 1; }
-            if next < b.len() {
-                breaks.push(next);
-            }
-        }
-        i += 1;
-    }
-    breaks.push(b.len());
-    if breaks.len() <= 2 {
-        return vec![format!("{}{line}", "  ".repeat(indent_level))];
-    }
-
-    let m = breaks.len() - 1;
-    const INF: u64 = u64::MAX / 4;
-    let mut dp = vec![INF; m + 1];
-    let mut prev = vec![0usize; m + 1];
-    dp[0] = 0;
-    for bi in 1..=m {
-        for bj in 0..bi {
-            if dp[bj] >= INF { continue; }
-            let seg = line[breaks[bj]..breaks[bi]].trim();
-            let ind = if bj == 0 { indent_level * 2 } else { (indent_level + 1) * 2 };
-            let w = ind + seg.len();
-            let overflow = if w > MAX_COL {
-                let o = (w - MAX_COL) as u64;
-                o * o * 120 + 8_000
-            } else { 0 };
-            let ragged = if bi < m {
-                let slack = MAX_COL.saturating_sub(w) as u64;
-                (slack * slack) / 14
-            } else { 0 };
-            let cost = dp[bj].saturating_add(overflow + ragged + 35);
-            if cost < dp[bi] {
-                dp[bi] = cost;
-                prev[bi] = bj;
-            }
-        }
-    }
-    let mut spans = Vec::new();
-    let mut cur = m;
-    while cur > 0 {
-        let p = prev[cur];
-        spans.push((p, cur));
-        cur = p;
-    }
-    spans.reverse();
-    spans
-        .into_iter()
-        .map(|(bj, bi)| {
-            let ind = if bj == 0 { indent_level } else { indent_level + 1 };
-            format!("{}{}", "  ".repeat(ind), line[breaks[bj]..breaks[bi]].trim())
-        })
-        .collect()
-}
+// ---------------------------------------------------------------------------
+// Command
+// ---------------------------------------------------------------------------
 
 fn collect_files(dir: &str, include_cpp: bool, out: &mut Vec<String>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
@@ -1097,9 +1214,10 @@ fn collect_files(dir: &str, include_cpp: bool, out: &mut Vec<String>) {
     }
 }
 
-/// `kaon fmt [--check] [--build-only] [FILE_OR_DIR...]`
+/// `kaon fmt [--check] [--build-only] [--no-sort-includes] [FILE_OR_DIR...]`
 pub fn fmt_cmd(args: &[String]) -> Result<u8, String> {
     let mut check = false;
+    let mut sort = true;
     let mut include_cpp = true;
     let mut inputs = Vec::new();
 
@@ -1108,6 +1226,8 @@ pub fn fmt_cmd(args: &[String]) -> Result<u8, String> {
             check = true;
         } else if a == "--build-only" {
             include_cpp = false;
+        } else if a == "--no-sort-includes" {
+            sort = false;
         } else if a.starts_with('-') {
             return Err(format!("fmt: unknown option {a}"));
         } else {
@@ -1131,13 +1251,24 @@ pub fn fmt_cmd(args: &[String]) -> Result<u8, String> {
     files.sort();
     files.dedup();
 
-    let mut changed = 0usize;
+    let (mut changed, mut failed) = (0usize, 0usize);
     for f in &files {
-        let orig = std::fs::read_to_string(f).map_err(|e| format!("can't read {f}: {e}"))?;
-        let formatted = if is_cpp_file(f) {
-            format_cpp(&orig)
-        } else {
-            format_source(&orig).map_err(|e| format!("{f}: {e}"))?
+        // One that can't be formatted, such as with text that isn't UTF-8, doesn't stop the others.
+        let result = std::fs::read_to_string(f).map_err(|e| format!("can't read {f}: {e}")).and_then(|orig| {
+            let formatted = if is_cpp_file(f) {
+                format_cpp_with(&orig, sort && sorts_includes(f))
+            } else {
+                format_source(&orig).map_err(|e| format!("{f}: {e}"))?
+            };
+            Ok((orig, formatted))
+        });
+        let (orig, formatted) = match result {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("{} {e}", paint("Skipped:", 31));
+                failed += 1;
+                continue;
+            }
         };
         if formatted != orig {
             changed += 1;
@@ -1149,13 +1280,10 @@ pub fn fmt_cmd(args: &[String]) -> Result<u8, String> {
             }
         }
     }
-    if check && changed > 0 {
-        return Ok(1);
-    }
     if changed == 0 {
-        println!("kaon fmt: {} file(s) already formatted", files.len());
+        println!("kaon fmt: {} file(s) already formatted", files.len() - failed);
     }
-    Ok(0)
+    Ok(u8::from(failed > 0 || check && changed > 0))
 }
 
 #[cfg(test)]
@@ -1163,9 +1291,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sorting_can_be_turned_off() {
+        let src = "#include \"z.h\"\n#include \"a.h\"\n#include \"z.h\"\nint  a;\n";
+        assert_eq!(format_cpp_with(src, false), src.replace("int  a", "int a"));
+        assert!(format_cpp_with(src, true).starts_with("#include \"a.h\"\n#include \"z.h\"\nint"));
+        for off in ["SortIncludes: Never\n", "A: b\nSortIncludes: false # x\n", "SortIncludes:\n  Enabled: false\n"] {
+            assert!(turns_sorting_off(off), "{off}");
+        }
+        for on in ["", "SortIncludes: true\n", "SortIncludes:\n  Enabled: true\nOther:\n  Enabled: false\n", "#SortIncludes: Never\n"] {
+            assert!(!turns_sorting_off(on), "{on}");
+        }
+    }
+
+    /// Formats, and checks that doing it again changes nothing.
+    fn cpp(src: &str) -> String {
+        let got = format_cpp(src);
+        assert_eq!(format_cpp(&got), got, "not idempotent");
+        got
+    }
+
+    fn build(src: &str) -> String {
+        let got = format_source(src).unwrap();
+        assert_eq!(format_source(&got).unwrap(), got, "not idempotent");
+        got
+    }
+
+    #[test]
     fn formats_blocks_and_keywords_cleanly() {
         let messy = "project('demo','cpp')\nif true\nexecutable('app',\n'main.cpp',\ninstall:true,\n)\nendif\n";
-        let got = format_source(messy).unwrap();
         let expected = "\
 project('demo', 'cpp')
 if true
@@ -1175,8 +1328,7 @@ if true
   )
 endif
 ";
-        assert_eq!(got, expected);
-        assert_eq!(format_source(&got).unwrap(), got);
+        assert_eq!(build(messy), expected);
     }
 
     #[test]
@@ -1204,45 +1356,209 @@ int x_ = 0;
 };
 }
 ";
-        let got = format_cpp(messy);
         let expected = "\
 #include \"alpha.hpp\"\n#include \"zeta.hpp\"\n#include <algorithm>\n#include <vector>\n\nnamespace demo {\nclass Widget {\npublic:\n  int compute(int a, int b) {\n    if (a>b) {\n      for (int i=0; i<a; ++i) {\n        b+=i;\n      }\n    }\n    return b;\n  }\nprivate:\n  int x_ = 0;\n};\n}\n";
-        assert_eq!(got, expected);
-        // Strictly idempotent
-        assert_eq!(format_cpp(&got), got);
+        assert_eq!(cpp(messy), expected);
     }
 
     #[test]
     fn preserves_raw_strings_and_strict_include_tiebreak() {
         let src = "#include \"b.hpp\"\n#include \"B.hpp\"\nint f() {\nconst char* s = R\"raw(\n  keep   spaces\n)raw\";\nreturn 0;\n}\n";
         let rev = "#include \"B.hpp\"\n#include \"b.hpp\"\nint f() {\nconst char* s = R\"raw(\n  keep   spaces\n)raw\";\nreturn 0;\n}\n";
-        let got1 = format_cpp(src);
-        let got2 = format_cpp(rev);
-        assert_eq!(got1, got2, "include sort must be permutation-invariant");
-        assert!(got1.contains("  keep   spaces\n"));
-        assert_eq!(format_cpp(&got1), got1);
+        let got = cpp(src);
+        assert_eq!(got, cpp(rev), "include sort must be permutation-invariant");
+        assert!(got.contains("  keep   spaces\n"));
     }
 
     #[test]
     fn knuth_plass_wraps_cpp23_and_build_files_optimally_and_idempotently() {
         // 1. Long boolean condition breaks cleanly before `&&` with balanced lines (<= 100 cols).
         let long_bool = "bool check(int alpha_count, int beta_count, int gamma_count, int delta_count) {\n  return alpha_count > 10 && beta_count > 20 && gamma_count > 30 && delta_count > 40 && alpha_count < 999;\n}\n";
-        let got_bool = format_cpp(long_bool);
+        let got_bool = cpp(long_bool);
         assert!(got_bool.lines().all(|l| l.len() <= MAX_COL), "overflowed MAX_COL:\n{got_bool}");
         assert!(got_bool.contains("\n      && "), "expected break before && with 4-space continuation:\n{got_bool}");
-        assert_eq!(format_cpp(&got_bool), got_bool, "boolean wrap must be strictly idempotent");
 
-        // 2. Long function call wraps at outer commas, never stranding an orphan, and is idempotent.
+        // 2. Long function call wraps at outer commas, never stranding an orphan.
         let long_call = "void run() {\n  dispatch_render_pipeline(primary_viewport_handle, secondary_shadow_atlas, ambient_occlusion_buffer, final_color_target);\n}\n";
-        let got_call = format_cpp(long_call);
+        let got_call = cpp(long_call);
         assert!(got_call.lines().all(|l| l.len() <= MAX_COL), "overflowed MAX_COL:\n{got_call}");
         assert!(got_call.lines().count() >= 4, "expected multi-line wrap:\n{got_call}");
-        assert_eq!(format_cpp(&got_call), got_call, "call wrap must be strictly idempotent");
 
-        // 3. Long kaon.build call wraps cleanly at commas under MAX_COL and is idempotent.
+        // 3. Long kaon.build call wraps cleanly at commas under MAX_COL.
         let long_build = "executable('kaon_engine', 'src/core_renderer.cpp', 'src/shadow_pipeline.cpp', 'src/virtual_geometry.cpp', 'src/audio_mixer.cpp')\n";
-        let got_build = format_source(long_build).unwrap();
+        let got_build = build(long_build);
         assert!(got_build.lines().all(|l| l.len() <= MAX_COL), "build overflowed MAX_COL:\n{got_build}");
-        assert_eq!(format_source(&got_build).unwrap(), got_build, "build wrap must be strictly idempotent");
+        assert!(got_build.lines().count() > 1);
+    }
+
+    #[test]
+    fn keeps_text_that_is_not_ascii() {
+        let src = "const char* s = \"año ñandú €\";\nint año = 1; // señal\nconst char32_t c = U'😀';\n";
+        assert_eq!(cpp(src), src);
+        assert_eq!(cpp("\u{feff}#include <b>\n#include <a>\n"), "\u{feff}#include <a>\n#include <b>\n");
+        assert_eq!(build("message('año ñandú €',f'€@x@') # señal\n"), "message('año ñandú €', f'€@x@') # señal\n");
+    }
+
+    #[test]
+    fn wrapping_keeps_numbers_and_ellipses_whole() {
+        let terms = ["a * 0.75", "b * 1e-5", "c * 1'000.5", "d * 0x1.8p-3", "e * .25f"];
+        let mut lens = Vec::new();
+        // Different widths, so that every place gets to be the one where the line is full.
+        for pad in 0..60 {
+            let sum = terms.repeat(4).join(" + ");
+            let src = format!("double {}y = f({sum});\ntemplate <typename... Ts> auto g{}(Ts&&... args) {{ return h(std::forward<Ts>(args)..., std::forward<Ts>(args)...); }}\n", "x".repeat(pad), "z".repeat(pad));
+            let got = cpp(&src);
+            lens.push(got.lines().count());
+            for part in terms.iter().flat_map(|t| t.split(" * ").skip(1)).chain(["args)..."]) {
+                assert_eq!(got.matches(part).count(), src.matches(part).count(), "{part} in\n{got}");
+            }
+        }
+        assert!(lens.iter().all(|&l| l > 3), "{lens:?}");
+    }
+
+    #[test]
+    fn lines_with_a_backslash_stay_as_they_are() {
+        let src = "const char* s = \"a,b   \\\n   c,d    e\";\n#define  M(a,b)   \\\n    f( a,b );   \\\n\n// comment   \\\n   goes  on\nint x = 1,\\\n    y   = 2;\n";
+        assert_eq!(cpp(src), src);
+        // As for GCC and Clang, also with blanks after it.
+        let src = "// comment \\  \nint   not_code;\n";
+        assert_eq!(cpp(src), src);
+    }
+
+    #[test]
+    fn only_sorts_real_includes() {
+        for src in [
+            "const char* src = R\"(\n#include <z.h>\n#include <a.h>\n)\";\n",
+            "/*\n#include <z.h>\n#include <a.h>\n*/\n",
+            "#define X \\\n#include <z.h>\n#include MACRO\n#include <a.h>\n",
+            // Not headers: the order and the number may count.
+            "#include \"x.def\"\n#include \"a.inc\"\n#include \"x.def\"\n",
+            "// clang-format off\n#include <z.h>\n#include <a.h>\n// clang-format on\n",
+        ] {
+            assert_eq!(cpp(src), src);
+        }
+    }
+
+    #[test]
+    fn keeps_the_order_that_headers_need() {
+        for src in [
+            "#include <winsock2.h>\n#include <windows.h>\n#include <psapi.h>\n#include <dbghelp.h>\n",
+            "#include <Windows.h>\n#include <Shlwapi.h>\n",
+            "#include <GL/glew.h>\n#include <GLFW/glfw3.h>\n#include <GL/gl.h>\n",
+            "#include <sys/types.h>\n#include <netinet/in.h>\n#include <dirent.h>\n",
+        ] {
+            assert_eq!(cpp(src), src);
+        }
+        assert_eq!(cpp("#include \"pch.h\"\n#include <b>\n#include \"a.h\"\n"), "#include \"pch.h\"\n#include \"a.h\"\n#include <b>\n");
+        // Another block is sorted all the same.
+        assert_eq!(cpp("#include <windows.h>\n#include <a.h>\n\n#include <c>\n#include <b>\n"), "#include <windows.h>\n#include <a.h>\n\n#include <b>\n#include <c>\n");
+    }
+
+    #[test]
+    fn literals_dont_confuse_the_indentation() {
+        for (line, end) in [
+            ("int n = 1'000; if (n) {", "}"),
+            ("auto s = R\"(((()\"; if (n) {", "}"),
+            ("auto s = u8R\"x({{)\" \")x\"; if (n) {", "}"),
+            ("auto s = LR\"({\"{)\"; if (n) {", "}"),
+            ("char c = '{'; /* {{ ( */ if (n) { // ((", "}"),
+            ("auto s = \"\\\"{(\"; if (n) {", "}"),
+        ] {
+            let src = format!("int main() {{\n{line}\nn++;\n{end}\nreturn n;\n}}\n");
+            let expected = format!("int main() {{\n  {line}\n    n++;\n  {end}\n  return n;\n}}\n");
+            assert_eq!(cpp(&src), expected);
+        }
+    }
+
+    #[test]
+    fn leaves_marked_code_alone() {
+        let src = "int m[] = {\n  // clang-format off\n     1,0,\n     0,1,\n  // clang-format on\n     2,3,\n};\n";
+        assert_eq!(cpp(src), src.replace("     2,3,", "  2, 3,"));
+    }
+
+    #[test]
+    fn keeps_the_layout_of_comments() {
+        let src = "void f() {\n/*\n * list:\n *   - a\n */\n/* a\n     b\n*/\nint x; /* c\n   d */ int y;\n}\n";
+        let expected = "void f() {\n  /*\n   * list:\n   *   - a\n   */\n  /* a\n       b\n  */\n  int x; /* c\n   d */ int y;\n}\n";
+        assert_eq!(cpp(src), expected);
+    }
+
+    #[test]
+    fn keeps_blanks_that_end_the_first_line_of_a_raw_string() {
+        let src = "auto s = R\"(a  \n  b)\";\n";
+        assert_eq!(cpp(src), src);
+        let src = "x = '''a:b  \n  c,d'''\nmessage('''it's a:b,c''', x)\n";
+        assert_eq!(build(src), src);
+    }
+
+    #[test]
+    fn enumerators_are_no_continuation() {
+        assert_eq!(cpp("enum E {\nA,\nB,\n};\nint a = 1,\nb = 2;\n"), "enum E {\n  A,\n  B,\n};\nint a = 1,\n    b = 2;\n");
+    }
+
+    #[test]
+    fn branches_of_the_preprocessor_count_once() {
+        let src = "void f() {\n#if A\n  if (a) {\n#else\n  if (b) {\n#endif\n    g();\n  }\n}\nint x;\n";
+        assert_eq!(cpp(src), src);
+    }
+
+    #[test]
+    fn build_files_only_break_in_brackets() {
+        let long = "a".repeat(120);
+        let src = format!("foreach k, v : {{'{long}': 1, 'b': 2}}\n  message(k)\nendforeach\n");
+        let got = build(&src);
+        assert!(got.starts_with("foreach k, v : {"), "{got}");
+        // Brackets that are closed after a string of many lines.
+        assert_eq!(build("f('''a\nb''', [\n1])\nx = 1\n"), "f('''a\nb''', [\n    1])\nx = 1\n");
+    }
+
+    #[test]
+    fn signature_sees_what_counts() {
+        let same = |a, b| cpp_signature(a) == cpp_signature(b);
+        assert!(same("int  a ;\n", "int a;\n"));
+        assert!(!same("a + +b;\n", "a ++b;\n"));
+        assert!(!same("#define A (x)\n", "#define A(x)\n"));
+        assert!(!same("#define A x\n", "#define A\nx\n"));
+        assert!(!same("\"a  b\"\n", "\"a b\"\n"));
+        assert!(!same("// a\nb;\n", "// a b;\n"));
+    }
+
+    /// Formats every C++ file below `KAON_FMT_CORPUS` in memory. Prints those that were given up on.
+    #[test]
+    #[ignore = "needs a folder with code in KAON_FMT_CORPUS"]
+    fn corpus() {
+        let mut files = Vec::new();
+        for dir in std::env::var("KAON_FMT_CORPUS").unwrap().split(';') {
+            collect_files(dir, true, &mut files);
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let [done, gave_up, bad] = [0, 0, 0].map(std::sync::atomic::AtomicUsize::new);
+        let add = |n: &std::sync::atomic::AtomicUsize| n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    while let Some(f) = files.get(add(&next)) {
+                        let Ok(src) = std::fs::read_to_string(f) else { continue };
+                        if !is_cpp_file(f) {
+                            continue;
+                        }
+                        add(&done);
+                        let got = format_cpp(&src);
+                        if got == src {
+                            let body = sort_includes(&with_lf(src.trim_start_matches('\u{feff}')));
+                            if cpp_pass(&body) != body {
+                                add(&gave_up);
+                                println!("gave up: {f}");
+                            }
+                        } else if format_cpp(&got) != got {
+                            add(&bad);
+                            println!("not idempotent: {f}");
+                        }
+                    }
+                });
+            }
+        });
+        println!("{done:?} files, {gave_up:?} given up, {bad:?} not idempotent");
+        assert_eq!(bad.into_inner(), 0);
     }
 }

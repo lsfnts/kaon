@@ -13,12 +13,18 @@
 //!     sharing `Arc<RwLock<SharedHub>>` (parallel `CppWorkspaceIndex` + content-hashed diagnostics)
 //!   - `kaon lsp --connect 127.0.0.1:PORT` — stdio-to-TCP proxy for stdio-only editors
 //!   - `kaon lsp --daemon [--port PORT]` — auto-spawns or attaches to the local shared daemon
+//!
+//! The server starts compilers that a project names, so over TCP it only serves clients that know its token: both sides
+//! prove that before anything else, without sending it. The token is in a file that only the user can read, or in
+//! `KAON_LSP_TOKEN`, which addresses other than those of this machine need. Editors get through with `--connect` or
+//! `--daemon`. What is sent isn't encrypted: use a tunnel between machines, with the same port on both sides, as the
+//! proofs are only good for the address that the client asked for.
 
 use crate::cas::fnv1a_64;
 use crate::cpp_index::{
     CppSymbol, CppWorkspaceIndex, SEMANTIC_TOKEN_MODIFIERS, SEMANTIC_TOKEN_TYPES, SYM_CLASS,
     SYM_ENUM, SYM_FUNCTION, SYM_METHOD, SYM_NAMESPACE, SYM_STRUCT, compute_folding_ranges,
-    compute_selection_ranges,
+    compute_selection_ranges, is_ident_byte,
 };
 use crate::fmt::{format_cpp, format_source, is_cpp_file};
 use crate::json;
@@ -120,9 +126,113 @@ impl PositionEncoding {
     }
 }
 
+fn floor_char_boundary(line: &str, byte: usize) -> usize {
+    let mut b = byte.min(line.len());
+    while !line.is_char_boundary(b) {
+        b -= 1;
+    }
+    b
+}
+
+/// The column that a client uses for a byte of a line.
+fn byte_offset_to_col(line: &str, byte: usize, enc: PositionEncoding) -> usize {
+    let end = floor_char_boundary(line, byte);
+    let col = match enc {
+        PositionEncoding::Utf8 => end,
+        PositionEncoding::Utf16 => line[..end].chars().map(char::len_utf16).sum(),
+        PositionEncoding::Utf32 => line[..end].chars().count(),
+    };
+    // Some ranges go past the end of the line on purpose.
+    col + byte.saturating_sub(line.len())
+}
+
+/// Converts byte columns to those of a client, reading each file that isn't open once.
+pub struct Columns<'a> {
+    enc: PositionEncoding,
+    /// Text and where its lines start, or nothing if it is all ASCII and its columns are right already.
+    files: HashMap<String, Option<(std::borrow::Cow<'a, str>, Vec<usize>)>>,
+}
+
+impl<'a> Columns<'a> {
+    pub fn new(enc: PositionEncoding, open: &'a HashMap<String, String>) -> Self {
+        let mut c = Self { enc, files: HashMap::new() };
+        for (uri, text) in open {
+            c.add(uri_to_path(uri), text.into());
+        }
+        c
+    }
+
+    fn add(&mut self, path: String, text: std::borrow::Cow<'a, str>) {
+        let entry = (!text.is_ascii()).then(|| {
+            let starts = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect();
+            (text, starts)
+        });
+        self.files.insert(path, entry);
+    }
+
+    pub fn col(&mut self, path: &str, line: usize, byte: usize) -> usize {
+        if self.enc == PositionEncoding::Utf8 {
+            return byte;
+        }
+        if !self.files.contains_key(path) {
+            self.add(path.to_string(), std::fs::read_to_string(path).unwrap_or_default().into());
+        }
+        let Some((text, starts)) = &self.files[path] else { return byte };
+        let Some(&start) = starts.get(line) else { return byte };
+        byte_offset_to_col(text[start..].lines().next().unwrap_or_default(), byte, self.enc)
+    }
+
+    /// Converts all positions in a message. They are in the file `path`, unless an object around them names another.
+    fn convert(&mut self, v: &mut Json, path: &str) {
+        match v {
+            Json::Array(a) => a.iter_mut().for_each(|x| self.convert(x, path)),
+            Json::Object(m) => {
+                let number = |m: &json::Map<String, Json>, k: &str| m.get(k).and_then(Json::as_u64);
+                if let (Some(line), Some(byte)) = (number(m, "line"), number(m, "character")) {
+                    m.insert("character".into(), Json::from(self.col(path, line as usize, byte as usize)));
+                    return;
+                }
+                // The ranges of incoming calls are in the file of the caller.
+                let named = m.get("uri").or_else(|| m.get("from").and_then(|f| f.get("uri")));
+                let own = named.and_then(Json::as_str).map(uri_to_path);
+                let path = own.as_deref().unwrap_or(path);
+                for (k, x) in m.iter_mut() {
+                    match x {
+                        Json::Object(files) if k == "changes" => {
+                            for (uri, edits) in files.iter_mut() {
+                                self.convert(edits, &uri_to_path(uri));
+                            }
+                        }
+                        _ => self.convert(x, path),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Semantic tokens are numbers in groups of five: lines and columns from the last token, a length, and two more.
+    fn convert_tokens(&mut self, data: &mut [Json], path: &str) {
+        let (mut line, mut byte, mut last_col) = (0, 0, 0);
+        for t in data.chunks_exact_mut(5) {
+            let n = |i: usize| t[i].as_u64().unwrap_or(0) as usize;
+            let (down, right, len) = (n(0), n(1), n(2));
+            if down > 0 {
+                (line, byte, last_col) = (line + down, 0, 0);
+            }
+            byte += right;
+            let col = self.col(path, line, byte);
+            let end = self.col(path, line, byte + len);
+            t[1] = Json::from(col - last_col);
+            t[2] = Json::from(end - col);
+            last_col = col;
+        }
+    }
+}
+
 fn col_to_byte_offset(line: &str, col: usize, enc: PositionEncoding) -> usize {
     match enc {
-        PositionEncoding::Utf8 => col.min(line.len()),
+        PositionEncoding::Utf8 => floor_char_boundary(line, col),
         PositionEncoding::Utf16 => {
             let mut units = 0usize;
             for (b_idx, ch) in line.char_indices() {
@@ -228,11 +338,38 @@ impl SharedHub {
         }
     }
 
+    /// What the diagnostics of a file depend on: its text, and the headers and modules that it uses.
+    fn diagnostics_key(&self, path: &str, text: &str, client_roots: &[String]) -> (String, u64) {
+        let ws = self.workspaces.get(&self.workspace_key_for(path, client_roots));
+        let stamp = ws.filter(|_| is_cpp_file(path)).map_or(0, |ws| ws.dependency_stamp(path));
+        (path.to_string(), fnv1a_64(format!("{:016x}{stamp:016x}", fnv1a_64(text.as_bytes())).as_bytes()))
+    }
+
+    /// Diagnostics for the open files of a client that changed without an edit, as after one of a header.
+    fn changed_diagnostics(&mut self, session: &ClientSession) -> Vec<Json> {
+        let mut out = Vec::new();
+        for (uri, text) in &session.docs {
+            let path = uri_to_path(uri);
+            if is_cpp_file(&path) && !self.diag_cache.contains_key(&self.diagnostics_key(&path, text, &session.roots)) {
+                let (_, diags) = self.diagnostics_for(uri, text, &session.roots);
+                out.push(json!({
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/publishDiagnostics",
+                    "params": {"uri": uri, "diagnostics": diags}
+                }));
+            }
+        }
+        out
+    }
+
     /// Computes or returns cached `(result_id, diagnostics)` for a file + buffer.
     pub fn diagnostics_for(&mut self, uri: &str, text: &str, client_roots: &[String]) -> (String, Vec<Json>) {
         let path = uri_to_path(uri);
-        let h = fnv1a_64(text.as_bytes());
-        let cache_key = (path.clone(), h);
+        let cache_key = self.diagnostics_key(&path, text, client_roots);
+        let h = cache_key.1;
+        if self.diag_cache.len() > 1000 {
+            self.diag_cache.clear();
+        }
         if let Some(cached) = self.diag_cache.get(&cache_key) {
             return cached.clone();
         }
@@ -279,7 +416,22 @@ impl Default for ClientSession {
 
 pub fn uri_to_path(uri: &str) -> String {
     let raw = uri.strip_prefix("file:///").or_else(|| uri.strip_prefix("file://")).unwrap_or(uri);
-    let decoded = raw.replace("%20", " ").replace("%3A", ":").replace("%3a", ":");
+    let mut bytes = Vec::with_capacity(raw.len());
+    let mut rest = raw.as_bytes();
+    while let Some((&b, after)) = rest.split_first() {
+        let hex = after.get(..2).filter(|h| b == b'%' && h.iter().all(u8::is_ascii_hexdigit));
+        match hex.and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u8::from_str_radix(h, 16).ok()) {
+            Some(decoded) => {
+                bytes.push(decoded);
+                rest = &after[2..];
+            }
+            None => {
+                bytes.push(b);
+                rest = after;
+            }
+        }
+    }
+    let decoded = String::from_utf8_lossy(&bytes).into_owned();
     if cfg!(windows) {
         normalize(&slashes(&decoded))
     } else if decoded.starts_with('/') {
@@ -290,7 +442,14 @@ pub fn uri_to_path(uri: &str) -> String {
 }
 
 pub fn path_to_uri(path: &str) -> String {
-    let p = slashes(path).replace(' ', "%20");
+    let mut p = String::with_capacity(path.len());
+    for b in slashes(path).bytes() {
+        if b.is_ascii_alphanumeric() || b"/:-._~+@,()!$&'*;=".contains(&b) {
+            p.push(b as char);
+        } else {
+            p.push_str(&format!("%{b:02X}"));
+        }
+    }
     if p.starts_with('/') {
         format!("file://{p}")
     } else {
@@ -333,6 +492,36 @@ fn write_lsp_message<W: Write>(writer: &mut W, msg: &Json) {
 // ---------------------------------------------------------------------------
 
 pub fn run_cpp_diagnostics(file_path: &str, text: &str, cpp: &CppWorkspaceIndex) -> Vec<Json> {
+    let mut diags = match check_syntax(file_path, text, cpp) {
+        Ok(Some(d)) => d,
+        // Without a compiler there is nothing to say about any file.
+        Ok(None) => return Vec::new(),
+        Err(e) => vec![json!({
+            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
+            "severity": 1,
+            "source": "kaon-cpp",
+            "message": e
+        })],
+    };
+    if let Some(macros) = crate::clang_sema::query_macros_and_branches(cpp, file_path, text) {
+        for r in macros.inactive_ranges {
+            diags.push(json!({
+                "range": {
+                    "start": {"line": r.start_line, "character": 0},
+                    "end": {"line": r.end_line, "character": 1000}
+                },
+                "severity": 4,
+                "tags": [1],
+                "source": "kaon-pp",
+                "message": format!("Inactive preprocessor branch ({})", r.reason)
+            }));
+        }
+    }
+    diags
+}
+
+/// What the compiler says about `text`, or nothing if there is no compiler. That it couldn't check it is an error.
+pub fn check_syntax(file_path: &str, text: &str, cpp: &CppWorkspaceIndex) -> Result<Option<Vec<Json>>, String> {
     let lower = file_path.to_ascii_lowercase();
     let is_c = lower.ends_with(".c");
     let is_header = lower.ends_with(".h") || lower.ends_with(".hpp") || lower.ends_with(".hh") || lower.ends_with(".hxx");
@@ -350,7 +539,12 @@ pub fn run_cpp_diagnostics(file_path: &str, text: &str, cpp: &CppWorkspaceIndex)
 
     let tc = crate::clang_sema::ClangToolchain::discover();
     let cc = cpp.compile_cmd_for(file_path);
-    let compiler = if let Some(entry) = cc {
+    let name_of = |c: &str| {
+        let name = slashes(c).rsplit('/').next().unwrap_or_default().to_ascii_lowercase();
+        name.strip_suffix(".exe").map(String::from).unwrap_or(name)
+    };
+    // Those with the options of MSVC don't take the ones here.
+    let compiler = if let Some(entry) = cc.filter(|e| !matches!(name_of(&e.compiler).as_str(), "cl" | "clang-cl")) {
         entry.compiler.clone()
     } else if is_c {
         if let Some(ref c) = tc.clang {
@@ -358,21 +552,25 @@ pub fn run_cpp_diagnostics(file_path: &str, text: &str, cpp: &CppWorkspaceIndex)
         } else if which("gcc").is_some() {
             "gcc".into()
         } else {
-            return Vec::new();
+            return Ok(None);
         }
     } else if let Some(ref cpp_bin) = tc.clang_pp {
         cpp_bin.clone()
     } else if which("g++").is_some() {
         "g++".into()
     } else {
-        return Vec::new();
+        return Ok(None);
     };
+    let is_clang = name_of(&compiler).contains("clang");
+    let is_gcc = !is_clang && ["gcc", "g++"].iter().any(|n| name_of(&compiler).contains(n));
 
     let prog = crate::util::program_path(&compiler);
     let mut cmd = Command::new(&prog);
-    cmd.arg("-fsyntax-only")
-        .arg("-fno-color-diagnostics")
-        .arg("-fno-caret-diagnostics");
+    // GCC refuses to compile with options that only Clang has.
+    cmd.arg("-fsyntax-only").env("LC_ALL", "C");
+    if is_gcc {
+        cmd.arg(GCC_BYTE_COLUMNS);
+    }
 
     let file_dir = dirname(file_path);
     if !file_dir.is_empty() {
@@ -394,41 +592,45 @@ pub fn run_cpp_diagnostics(file_path: &str, text: &str, cpp: &CppWorkspaceIndex)
     } else if !is_c {
         cmd.arg("-std=c++23");
     }
-    if !is_c {
+    if !is_c && is_clang {
         for flag in crate::clice_cli::ensure_module_pcms(cpp, file_path) {
             cmd.arg(flag);
         }
     }
+    // The last one counts, and Kaon itself builds with colors.
+    cmd.args(["-fdiagnostics-color=never", "-x", lang_flag, "-"]);
 
-    cmd.args(["-x", lang_flag, "-"]);
-    cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
+    let mut out = feed(&mut cmd, text).map_err(|e| format!("can't run {compiler}: {e}"))?;
+    if is_gcc && !out.0 && out.1.contains(GCC_BYTE_COLUMNS) {
+        // Before GCC 11 columns are bytes anyway.
+        let args: Vec<_> = cmd.get_args().filter(|a| *a != GCC_BYTE_COLUMNS).map(|a| a.to_os_string()).collect();
+        let mut old = Command::new(&prog);
+        old.args(args).env("LC_ALL", "C");
+        if let Some(d) = cmd.get_current_dir() {
+            old.current_dir(d);
+        }
+        out = feed(&mut old, text).map_err(|e| format!("can't run {compiler}: {e}"))?;
+    }
+    let (success, stderr) = out;
+    let diags = parse_compiler_diagnostics(&stderr);
+    if !success && !diags.iter().any(|d| d["severity"].as_u64() == Some(1)) {
+        // An error in a header, or in how the compiler was called.
+        let line = stderr.lines().find(|l| l.contains("error")).or(stderr.lines().next()).unwrap_or("no message");
+        return Err(format!("{compiler} failed: {}", line.trim()));
+    }
+    Ok(Some(diags))
+}
 
-    let Ok(mut child) = cmd.spawn() else {
-        return Vec::new();
-    };
+const GCC_BYTE_COLUMNS: &str = "-fdiagnostics-column-unit=byte";
+
+/// Runs a compiler with `text` as its input. Returns whether it succeeded, and what it said.
+fn feed(cmd: &mut Command, text: &str) -> std::io::Result<(bool, String)> {
+    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?;
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(text.as_bytes());
     }
-    let Ok(out) = child.wait_with_output() else {
-        return Vec::new();
-    };
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let mut diags = parse_compiler_diagnostics(&stderr);
-    if let Some(macros) = crate::clang_sema::query_macros_and_branches(cpp, file_path, text) {
-        for r in macros.inactive_ranges {
-            diags.push(json!({
-                "range": {
-                    "start": {"line": r.start_line, "character": 0},
-                    "end": {"line": r.end_line, "character": 1000}
-                },
-                "severity": 4,
-                "tags": [1],
-                "source": "kaon-pp",
-                "message": format!("Inactive preprocessor branch ({})", r.reason)
-            }));
-        }
-    }
-    diags
+    let out = child.wait_with_output()?;
+    Ok((out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned()))
 }
 
 pub fn parse_compiler_diagnostics(stderr: &str) -> Vec<Json> {
@@ -587,7 +789,7 @@ fn word_span_at(text: &str, line: usize, ch: usize) -> Option<(String, usize, us
     let l = text.lines().nth(line)?;
     let b = l.as_bytes();
     let idx = ch.min(b.len());
-    let is_w = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let is_w = is_ident_byte;
     let mut start = idx;
     while start > 0 && is_w(b[start - 1]) {
         start -= 1;
@@ -630,7 +832,7 @@ fn string_at(text: &str, line: usize, ch: usize) -> Option<String> {
 
 fn enclosing_call(text: &str, line: usize, ch: usize) -> Option<(String, usize)> {
     let l = text.lines().nth(line)?;
-    let prefix = &l[..ch.min(l.len())];
+    let prefix = &l[..floor_char_boundary(l, ch)];
     let b = prefix.as_bytes();
     let mut depth = 0isize;
     let mut commas = 0usize;
@@ -655,7 +857,7 @@ fn enclosing_call(text: &str, line: usize, ch: usize) -> Option<(String, usize)>
     let before = prefix[..lp].trim_end();
     let eb = before.as_bytes();
     let mut start = eb.len();
-    while start > 0 && (eb[start - 1].is_ascii_alphanumeric() || eb[start - 1] == b'_') {
+    while start > 0 && is_ident_byte(eb[start - 1]) {
         start -= 1;
     }
     if start < eb.len() {
@@ -709,7 +911,59 @@ fn sym_to_hierarchy_item(sym: &CppSymbol) -> Json {
 // Core LSP 3.18 Message Handler (Multi-Client Safe)
 // ---------------------------------------------------------------------------
 
+/// Answers a message. Inside, columns are bytes: those of the client are converted here, on the way in and out.
 pub fn handle_message(
+    msg: &Json,
+    session: &mut ClientSession,
+    hub: &Arc<RwLock<SharedHub>>,
+) -> Vec<Json> {
+    let method = msg["method"].as_str().unwrap_or_default();
+    let params = &msg["params"];
+    let uri = [&params["textDocument"]["uri"], &params["item"]["uri"], &params["uri"]].into_iter().find_map(Json::as_str);
+    let uri = uri.unwrap_or_default().to_string();
+
+    let mut converted = None;
+    if ["position", "range", "positions"].iter().any(|k| !params[*k].is_null())
+        && let Some(text) = session.docs.get(&uri)
+    {
+        let enc = session.encoding;
+        let fix = |p: &mut Json| {
+            let (Some(line), Some(col)) = (p["line"].as_u64(), p["character"].as_u64()) else { return };
+            if let Some(l) = text.lines().nth(line as usize) {
+                p["character"] = Json::from(col_to_byte_offset(l, col as usize, enc));
+            }
+        };
+        let mut m = msg.clone();
+        let p = &mut m["params"];
+        if !p["position"].is_null() {
+            fix(&mut p["position"]);
+        }
+        if !p["range"].is_null() {
+            fix(&mut p["range"]["start"]);
+            fix(&mut p["range"]["end"]);
+        }
+        p.get_mut("positions").and_then(Json::as_array_mut).into_iter().flatten().for_each(fix);
+        converted = Some(m);
+    }
+
+    let mut out = handle_in_bytes(converted.as_ref().unwrap_or(msg), session, hub);
+    if session.encoding != PositionEncoding::Utf8 {
+        let mut columns = Columns::new(session.encoding, &session.docs);
+        let path = uri_to_path(&uri);
+        for m in &mut out {
+            if method.starts_with("textDocument/semanticTokens/") {
+                if let Some(data) = m.get_mut("result").and_then(|r| r.get_mut("data")).and_then(Json::as_array_mut) {
+                    columns.convert_tokens(data, &path);
+                }
+            } else {
+                columns.convert(m, &path);
+            }
+        }
+    }
+    out
+}
+
+fn handle_in_bytes(
     msg: &Json,
     session: &mut ClientSession,
     hub: &Arc<RwLock<SharedHub>>,
@@ -884,6 +1138,7 @@ pub fn handle_message(
                         }
                     }
                 }
+                out.extend(h.changed_diagnostics(session));
             }
         }
         "textDocument/didOpen" => {
@@ -953,6 +1208,8 @@ pub fn handle_message(
                         "method": "textDocument/publishDiagnostics",
                         "params": {"uri": uri, "diagnostics": diags}
                     }));
+                    // Other files may include this one.
+                    out.extend(h.changed_diagnostics(session));
                 }
             }
         }
@@ -1795,7 +2052,8 @@ pub fn handle_message(
             if let Some(t) = session.docs.get(uri) {
                 let line_count = t.lines().count() + 1;
                 if is_cpp_file(&path) {
-                    let sorted = format_cpp(t);
+                    let sorts = crate::fmt::sorts_includes(&path);
+                    let sorted = if sorts { format_cpp(t) } else { t.clone() };
                     if sorted != *t {
                         let mut ch = json::Map::new();
                         ch.insert(
@@ -1847,8 +2105,7 @@ pub fn handle_message(
                             }
                         }
                         if diag_msgs.is_empty() {
-                            let h_val = fnv1a_64(t.as_bytes());
-                            if let Some((_, cached)) = h.diag_cache.get(&(path.clone(), h_val)) {
+                            if let Some((_, cached)) = h.diag_cache.get(&h.diagnostics_key(&path, t, &session.roots)) {
                                 for d in cached {
                                     if let Some(m) = d["message"].as_str() {
                                         diag_msgs.push(m.to_string());
@@ -1916,7 +2173,7 @@ pub fn handle_message(
             let path = uri_to_path(uri);
             let edits = session.docs.get(uri).and_then(|t| {
                 let formatted = if is_cpp_file(&path) {
-                    format_cpp(t)
+                    crate::fmt::format_cpp_with(t, crate::fmt::sorts_includes(&path))
                 } else {
                     format_source(t).ok()?
                 };
@@ -1967,20 +2224,186 @@ fn serve_stream<R: BufRead, W: Write>(reader: &mut R, writer: &mut W, hub: &Arc<
     exit_code
 }
 
-/// Runs ONE resident Kaon LSP process accepting ANY number of concurrent TCP clients.
-pub fn run_lsp_tcp_server(bind_addr: &str) -> Result<u8, String> {
+const TOKEN_VARIABLE: &str = "KAON_LSP_TOKEN";
+const GREETING: &str = "KAON-LSP-AUTH ";
+
+/// 32 bytes that nobody can guess, in hexadecimal.
+fn random_token() -> Result<String, String> {
+    let mut bytes = [0u8; 32];
+    #[cfg(windows)]
+    {
+        #[link(name = "advapi32")]
+        unsafe extern "system" {
+            // RtlGenRandom
+            fn SystemFunction036(buffer: *mut u8, len: u32) -> u8;
+        }
+        if unsafe { SystemFunction036(bytes.as_mut_ptr(), bytes.len() as u32) } == 0 {
+            return Err("kaon lsp: Windows gave no random numbers".into());
+        }
+    }
+    #[cfg(not(windows))]
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .map_err(|e| format!("kaon lsp: can't read /dev/urandom: {e}"))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// The folder of the user for what the server and its clients share. Never one that others can write to.
+fn user_dir() -> Result<String, String> {
+    let var = |n: &str| std::env::var(n).ok().filter(|v| !v.is_empty());
+    let base = if cfg!(windows) {
+        var("LOCALAPPDATA")
+    } else {
+        var("XDG_RUNTIME_DIR").or_else(|| var("XDG_CACHE_HOME")).or_else(|| var("HOME").map(|h| format!("{h}/.cache")))
+    };
+    let base = base.ok_or("kaon lsp: found no folder of the user for the token, so set KAON_LSP_TOKEN")?;
+    let dir = format!("{}/kaon", slashes(&base));
+    mkdir(&dir)?;
+    Ok(dir)
+}
+
+/// The secret that the server and its clients have in common, made when it is first needed.
+fn shared_token() -> Result<String, String> {
+    if let Ok(t) = std::env::var(TOKEN_VARIABLE) {
+        return if t.len() >= 16 { Ok(t) } else { Err(format!("kaon lsp: {TOKEN_VARIABLE} needs at least 16 characters")) };
+    }
+    token_in(&format!("{}/lsp-token", user_dir()?))
+}
+
+fn token_in(path: &str) -> Result<String, String> {
+    let mut new = std::fs::OpenOptions::new();
+    new.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut new, 0o600);
+    match new.open(path) {
+        Ok(mut f) => {
+            let token = random_token()?;
+            f.write_all(token.as_bytes()).map_err(|e| format!("kaon lsp: can't write {path}: {e}"))?;
+            return Ok(token);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(format!("kaon lsp: can't create {path}: {e}")),
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::symlink_metadata(path).map_err(|e| format!("kaon lsp: {path}: {e}"))?;
+        if !meta.is_file() || meta.permissions().mode() & 0o077 != 0 {
+            return Err(format!("kaon lsp: others can read {path}. Delete it to get another token"));
+        }
+    }
+    // Another process may be writing it right now.
+    for _ in 0..40 {
+        let token = std::fs::read_to_string(path).map_err(|e| format!("kaon lsp: can't read {path}: {e}"))?;
+        if token.trim().len() == 64 {
+            return Ok(token.trim().to_string());
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    Err(format!("kaon lsp: {path} has no token. Delete it to get another one"))
+}
+
+/// Shows that one side knows the token, for two random numbers that are only used once, and for the server's address.
+/// Without the address, a program at another one could pass the proofs on to the server, and then be in between.
+fn proof(token: &str, side: &str, at: &str, client: &str, server: &str) -> String {
+    crate::util::sha1(&format!("{token}\n{side}\n{at}\n{client}\n{server}\n{token}"))
+}
+
+/// The same for both sides, also if the server has an IPv6 socket for IPv4 addresses.
+fn address(a: std::net::SocketAddr) -> String {
+    format!("{} {}", a.ip().to_canonical(), a.port())
+}
+
+/// Compares without telling by the time it takes how much was right.
+fn same_secret(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |d, (x, y)| d | (x ^ y)) == 0
+}
+
+/// Reads a short line and nothing after it. All of it has to come within 5 seconds, however slowly.
+fn read_short_line(mut s: &TcpStream) -> std::io::Result<String> {
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    let mut line = Vec::new();
+    let mut b = [0u8];
+    while line.len() < 256 {
+        let left = end.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        s.set_read_timeout(Some(left))?;
+        s.read_exact(&mut b)?;
+        if b[0] == b'\n' {
+            return Ok(String::from_utf8_lossy(&line).into_owned());
+        }
+        line.push(b[0]);
+    }
+    Err(std::io::ErrorKind::InvalidData.into())
+}
+
+/// Whether a client knows the token. Only then what it sends is read as messages.
+fn accept_client(mut s: &TcpStream, token: &str) -> Result<bool, String> {
+    let fail = |e: std::io::Error| e.to_string();
+    let hello = read_short_line(s).map_err(fail)?;
+    let Some(client) = hello.strip_prefix(GREETING).filter(|c| c.len() == 64) else { return Ok(false) };
+    let server = random_token()?;
+    let at = address(s.local_addr().map_err(fail)?);
+    s.write_all(format!("{server} {}\n", proof(token, "server", &at, client, &server)).as_bytes()).map_err(fail)?;
+    let answer = read_short_line(s).map_err(fail)?;
+    s.set_read_timeout(None).map_err(fail)?;
+    Ok(same_secret(&answer, &proof(token, "client", &at, client, &server)))
+}
+
+/// Connects to a server, which has to know the token too: another program may have taken its port.
+fn connect(addr: &str, token: &str) -> Result<TcpStream, String> {
+    let fail = |e: std::io::Error| format!("kaon lsp: cannot connect to `{addr}`: {e}");
+    let mut s = match addr.parse() {
+        Ok(a) => TcpStream::connect_timeout(&a, Duration::from_secs(5)),
+        Err(_) => TcpStream::connect(addr),
+    }
+    .map_err(fail)?;
+    let client = random_token()?;
+    s.write_all(format!("{GREETING}{client}\n").as_bytes()).map_err(fail)?;
+    let answer = read_short_line(&s).map_err(fail)?;
+    let (server, theirs) = answer.split_once(' ').unwrap_or_default();
+    let at = address(s.peer_addr().map_err(fail)?);
+    if !same_secret(theirs, &proof(token, "server", &at, &client, server)) {
+        return Err(format!(
+            "kaon lsp: what listens on `{addr}` doesn't have the token of this user, or is at another address (a tunnel \
+             needs the same port on both sides)"
+        ));
+    }
+    s.write_all(format!("{}\n", proof(token, "client", &at, &client, server)).as_bytes()).map_err(fail)?;
+    s.set_read_timeout(None).map_err(fail)?;
+    Ok(s)
+}
+
+/// Runs ONE resident Kaon LSP process accepting ANY number of concurrent TCP clients, if they know the token.
+/// Its address is written to `addr_file`.
+pub fn run_lsp_tcp_server(bind_addr: &str, addr_file: Option<&str>) -> Result<u8, String> {
+    let mut addrs = std::net::ToSocketAddrs::to_socket_addrs(bind_addr)
+        .map_err(|e| format!("kaon lsp: cannot bind `{bind_addr}`: {e}"))?;
+    if !addrs.all(|a| a.ip().is_loopback()) && std::env::var(TOKEN_VARIABLE).is_err() {
+        return Err(format!("kaon lsp: other machines can reach `{bind_addr}`, so set {TOKEN_VARIABLE} here and for them"));
+    }
+    let token = Arc::new(shared_token()?);
     let listener = TcpListener::bind(bind_addr)
         .map_err(|e| format!("kaon lsp: cannot bind `{bind_addr}`: {e}"))?;
     let local_addr = listener
         .local_addr()
         .map_err(|e| format!("kaon lsp: local_addr failed: {e}"))?;
+    if let Some(f) = addr_file {
+        std::fs::write(f, local_addr.to_string()).map_err(|e| format!("kaon lsp: can't write {f}: {e}"))?;
+    }
     eprintln!("KAON_LSP_LISTEN={local_addr}");
 
     let hub = Arc::new(RwLock::new(SharedHub::default()));
     for incoming in listener.incoming() {
         let Ok(stream) = incoming else { continue };
         let hub_clone = Arc::clone(&hub);
+        let token = Arc::clone(&token);
         std::thread::spawn(move || {
+            if !accept_client(&stream, &token).unwrap_or(false) {
+                return;
+            }
             let Ok(read_stream) = stream.try_clone() else { return };
             let mut reader = BufReader::new(read_stream);
             let mut writer = stream;
@@ -1991,9 +2414,7 @@ pub fn run_lsp_tcp_server(bind_addr: &str) -> Result<u8, String> {
 }
 
 /// Bidirectional stdio <-> TCP proxy attaching a stdio editor to a running multi-client daemon.
-pub fn run_lsp_proxy(addr: &str) -> Result<u8, String> {
-    let stream = TcpStream::connect(addr)
-        .map_err(|e| format!("kaon lsp: cannot connect to `{addr}`: {e}"))?;
+pub fn run_lsp_proxy(stream: TcpStream) -> Result<u8, String> {
     let mut read_tcp = stream.try_clone().map_err(|e| format!("tcp clone: {e}"))?;
     let mut write_tcp = stream;
 
@@ -2025,55 +2446,64 @@ pub fn run_lsp_proxy(addr: &str) -> Result<u8, String> {
     Ok(0)
 }
 
-fn daemon_port_file() -> String {
-    let base = if cfg!(windows) {
-        std::env::var("LOCALAPPDATA")
-            .ok()
-            .map(|p| format!("{}/kaon", slashes(&p)))
-            .unwrap_or_else(|| "C:/Temp/kaon".into())
-    } else {
-        std::env::var("XDG_RUNTIME_DIR")
-            .or_else(|_| std::env::var("XDG_CACHE_HOME"))
-            .unwrap_or_else(|_| "/tmp".into())
-            + "/kaon"
-    };
-    let _ = mkdir(&base);
-    format!("{base}/lsp-daemon.addr")
-}
 
 /// Auto-attaches stdio to the local shared Kaon LSP daemon (spawning it if not already running).
 pub fn run_lsp_daemon(explicit_port: Option<u16>) -> Result<u8, String> {
-    let port_file = daemon_port_file();
-    let target_addr = if let Some(p) = explicit_port {
-        format!("127.0.0.1:{p}")
-    } else if let Ok(saved) = std::fs::read_to_string(&port_file) {
-        let a = saved.trim().to_string();
-        if !a.is_empty() && TcpStream::connect(&a).is_ok() {
-            return run_lsp_proxy(&a);
-        }
-        "127.0.0.1:47391".to_string()
-    } else {
-        "127.0.0.1:47391".to_string()
+    let token = shared_token()?;
+    let dir = user_dir()?;
+    // Where the last one listens. One for a port that was asked for has a file of its own.
+    let addr_file = match explicit_port {
+        Some(p) => format!("{dir}/lsp-daemon-{p}.addr"),
+        None => format!("{dir}/lsp-daemon.addr"),
     };
+    let running = || {
+        let addr = std::fs::read_to_string(&addr_file).ok()?;
+        connect(addr.trim(), &token).ok()
+    };
+    if let Some(s) = running() {
+        return run_lsp_proxy(s);
+    }
 
-    if TcpStream::connect(&target_addr).is_ok() {
-        return run_lsp_proxy(&target_addr);
+    let mut target_addr = format!("127.0.0.1:{}", explicit_port.unwrap_or(47391));
+    if TcpListener::bind(&target_addr).is_err() {
+        // Taken: by a server started with --listen, or by something else, which this must not talk to.
+        match connect(&target_addr, &token) {
+            Ok(s) => return run_lsp_proxy(s),
+            Err(e) if explicit_port.is_some() => return Err(e),
+            Err(_) => target_addr = "127.0.0.1:0".into(),
+        }
     }
 
     // Spawn a single background Kaon LSP daemon listening on `target_addr`.
+    let _ = std::fs::remove_file(&addr_file);
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetStdHandle(which: u32) -> *mut std::ffi::c_void;
+            fn SetHandleInformation(handle: *mut std::ffi::c_void, mask: u32, flags: u32) -> i32;
+        }
+        // It would get the pipes of the editor too, which then never close. (Input, output, and errors; not inherited.)
+        for which in [-10i32, -11, -12] {
+            unsafe { SetHandleInformation(GetStdHandle(which as u32), 1, 0) };
+        }
+    }
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-    let _child = Command::new(exe)
-        .args(["lsp", "--listen", &target_addr])
+    let mut child = Command::new(exe)
+        .args(["lsp", "--listen", &target_addr, "--addr-file", &addr_file])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("failed to spawn kaon lsp daemon: {e}"))?;
 
-    let _ = std::fs::write(&port_file, &target_addr);
-    for _ in 0..40 {
-        if TcpStream::connect(&target_addr).is_ok() {
-            return run_lsp_proxy(&target_addr);
+    for _ in 0..200 {
+        if let Some(s) = running() {
+            return run_lsp_proxy(s);
+        }
+        // One that was started at the same time may have been faster.
+        if child.try_wait().is_ok_and(|s| s.is_some()) && let Ok(s) = connect(&target_addr, &token) {
+            return run_lsp_proxy(s);
         }
         std::thread::sleep(Duration::from_millis(25));
     }
@@ -2083,7 +2513,8 @@ pub fn run_lsp_daemon(explicit_port: Option<u16>) -> Result<u8, String> {
 /// Entrypoint for `kaon lsp [--listen ADDR | --connect ADDR | --daemon [--port PORT]]`.
 pub fn run_lsp_cmd(args: &[String]) -> Result<u8, String> {
     let mut listen: Option<String> = None;
-    let mut connect: Option<String> = None;
+    let mut server: Option<String> = None;
+    let mut addr_file: Option<String> = None;
     let mut daemon = false;
     let mut port: Option<u16> = None;
 
@@ -2097,9 +2528,12 @@ pub fn run_lsp_cmd(args: &[String]) -> Result<u8, String> {
             listen = Some(v.to_string());
         } else if a == "--connect" {
             i += 1;
-            connect = Some(args.get(i).ok_or("lsp: --connect needs host:port")?.clone());
+            server = Some(args.get(i).ok_or("lsp: --connect needs host:port")?.clone());
         } else if let Some(v) = a.strip_prefix("--connect=") {
-            connect = Some(v.to_string());
+            server = Some(v.to_string());
+        } else if a == "--addr-file" {
+            i += 1;
+            addr_file = Some(args.get(i).ok_or("lsp: --addr-file needs a path")?.clone());
         } else if a == "--daemon" {
             daemon = true;
         } else if a == "--port" {
@@ -2119,10 +2553,10 @@ pub fn run_lsp_cmd(args: &[String]) -> Result<u8, String> {
     }
 
     if let Some(addr) = listen {
-        return run_lsp_tcp_server(&addr);
+        return run_lsp_tcp_server(&addr, addr_file.as_deref());
     }
-    if let Some(addr) = connect {
-        return run_lsp_proxy(&addr);
+    if let Some(addr) = server {
+        return run_lsp_proxy(connect(&addr, &shared_token()?)?);
     }
     if daemon {
         return run_lsp_daemon(port);
@@ -2260,6 +2694,173 @@ mod tests {
             &hub,
         );
         assert!(!ren[0]["result"]["changes"].as_object().unwrap().is_empty());
+    }
+
+    fn open(session: &mut ClientSession, hub: &Arc<RwLock<SharedHub>>, uri: &str, text: &str) -> Vec<Json> {
+        let doc = json!({"uri": uri, "text": text});
+        handle_message(&json!({"method": "textDocument/didOpen", "params": {"textDocument": doc}}), session, hub)
+    }
+
+    #[test]
+    fn columns_are_those_of_the_client() {
+        let hub = new_test_hub();
+        let uri = "file:///columns/a.cpp";
+        let ask = |enc: &str, method: &str, col: usize| {
+            let mut c = ClientSession::default();
+            handle_message(
+                &json!({"id": 1, "method": "initialize", "params": {"capabilities": {"general": {"positionEncodings": [enc]}}}}),
+                &mut c,
+                &hub,
+            );
+            open(&mut c, &hub, uri, "void log(const char* s, int size);\nint size;\nint main() { log(\"é😀\", size + 7); }\n");
+            let m = json!({"id": 2, "method": format!("textDocument/{method}"), "params": {
+                "textDocument": {"uri": uri}, "position": {"line": 2, "character": col}, "newName": "n"
+            }});
+            handle_message(&m, &mut c, &hub)[0]["result"].clone()
+        };
+        // `size` in the third line, after characters of 1 and 2 units, or 2 and 4 bytes.
+        for (enc, col) in [("utf-16", 24), ("utf-32", 23), ("utf-8", 27)] {
+            let range = ask(enc, "prepareRename", col)["range"].clone();
+            assert_eq!((range["start"]["character"].as_u64(), range["end"]["character"].as_u64()), (Some(col as u64), Some(col as u64 + 4)), "{enc}");
+            let edits = ask(enc, "rename", col)["changes"].as_object().unwrap().values().next().unwrap().clone();
+            let there = |e: &&Json| e["range"]["start"]["line"] == 2u64;
+            assert_eq!(edits.as_array().unwrap().iter().find(there).unwrap()["range"], range, "{enc}");
+            let tokens = ask(enc, "semanticTokens/full", 0)["data"].clone();
+            let (mut line, mut at, mut found) = (0, 0, false);
+            for t in tokens.as_array().unwrap().chunks(5) {
+                let n = |i: usize| t[i].as_u64().unwrap();
+                (line, at) = if n(0) > 0 { (line + n(0), n(1)) } else { (line, at + n(1)) };
+                found |= (line, at, n(2)) == (2, col as u64 + 7, 1);
+            }
+            assert!(found, "the number, in {enc}: {tokens}");
+        }
+        // No column makes it stop, not even one inside of a character.
+        for col in 0..40 {
+            for enc in ["utf-8", "utf-16", "utf-32"] {
+                ask(enc, "signatureHelp", col);
+            }
+        }
+    }
+
+    #[test]
+    fn uris_with_other_characters() {
+        let path = if cfg!(windows) { "C:/año/a b#1%.cpp" } else { "/año/a b#1%.cpp" };
+        let uri = path_to_uri(path);
+        assert!(uri.ends_with("/a%C3%B1o/a%20b%231%25.cpp"), "{uri}");
+        assert_eq!(uri_to_path(&uri), path);
+    }
+
+    #[test]
+    fn errors_go_away_with_their_cause_in_a_header() {
+        if crate::clang_sema::ClangToolchain::discover().clang_pp.is_none() {
+            return;
+        }
+        let dir = normalize(&slashes(&std::env::temp_dir().join(format!("kaon_lsp_{}", std::process::id())).to_string_lossy()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (header, source) = (format!("{dir}/a.h"), format!("{dir}/a.cpp"));
+        let text = "#include \"a.h\"\nint main() { return f(); }\n";
+        std::fs::write(&header, "int g();\n").unwrap();
+        std::fs::write(&source, text).unwrap();
+        let hub = Arc::new(RwLock::new(SharedHub::default()));
+        let mut c = ClientSession::default();
+        handle_message(&json!({"id": 1, "method": "initialize", "params": {"rootUri": path_to_uri(&dir)}}), &mut c, &hub);
+        let errors = |m: &Json| {
+            m["params"]["diagnostics"].as_array().unwrap().iter().filter(|d| d["severity"] == 1u64).count()
+        };
+        assert_eq!(errors(&open(&mut c, &hub, &path_to_uri(&source), text)[0]), 1);
+
+        let fixed = "int g();\nint f();\n";
+        open(&mut c, &hub, &path_to_uri(&header), "int g();\n");
+        std::fs::write(&header, fixed).unwrap();
+        let save = json!({"textDocument": {"uri": path_to_uri(&header)}, "text": fixed});
+        let out = handle_message(&json!({"method": "textDocument/didSave", "params": save}), &mut c, &hub);
+        let of_source = out.iter().find(|m| m["params"]["uri"].as_str() == Some(path_to_uri(&source).as_str()));
+        assert_eq!(errors(of_source.expect("the source is checked again")), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_compiler_that_fails_is_an_error() {
+        if crate::clang_sema::ClangToolchain::discover().clang_pp.is_none() {
+            return;
+        }
+        // One in a header isn't in the file itself.
+        let r = check_syntax("fails.cpp", "#include \"kaon-no-such.h\"\n", &CppWorkspaceIndex::default());
+        assert!(r.unwrap().unwrap()[0]["message"].as_str().unwrap().contains("kaon-no-such.h"));
+        let mut ws = CppWorkspaceIndex::default();
+        let entry = |args: &[&str]| crate::cpp_index::CompileCmd {
+            directory: String::new(),
+            file: "fails.cpp".into(),
+            compiler: "clang++".into(),
+            args: args.iter().map(|a| a.to_string()).collect(),
+            include_dirs: vec![],
+            defines: vec![],
+            std_flag: None,
+        };
+        ws.compile_db.insert("fails.cpp".into(), entry(&["-fdiagnostics-color=always"]));
+        let r = check_syntax("fails.cpp", "int x = nope;\n", &ws).unwrap().unwrap();
+        assert_eq!(r[0]["range"]["start"]["character"], 8u64);
+        ws.compile_db.insert("fails.cpp".into(), entry(&["-fkaon-no-such-option"]));
+        let e = check_syntax("fails.cpp", "int x;\n", &ws).unwrap_err();
+        assert!(e.contains("kaon-no-such-option"), "{e}");
+        assert_eq!(run_cpp_diagnostics("fails.cpp", "int x;\n", &ws)[0]["severity"], 1u64);
+    }
+
+    #[test]
+    fn only_clients_with_the_token_get_in() {
+        let token = random_token().unwrap();
+        let serve = |token: &str| {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let (addr, token) = (l.local_addr().unwrap().to_string(), token.to_string());
+            (addr, std::thread::spawn(move || accept_client(&l.accept().unwrap().0, &token).unwrap_or(false)))
+        };
+        let (addr, server) = serve(&token);
+        assert!(connect(&addr, &token).is_ok());
+        assert!(server.join().unwrap());
+        // Neither side goes on with one that has another token.
+        let (addr, server) = serve(&token);
+        assert!(connect(&addr, &random_token().unwrap()).is_err());
+        assert!(!server.join().unwrap());
+        // Nor is a message read from one without.
+        let (addr, server) = serve(&token);
+        TcpStream::connect(&addr).unwrap().write_all(b"Content-Length: 2\r\n\r\n{}").unwrap();
+        assert!(!server.join().unwrap());
+        // A client that guesses.
+        let (addr, server) = serve(&token);
+        let mut s = TcpStream::connect(&addr).unwrap();
+        s.write_all(format!("{GREETING}{}\n{}\n", "0".repeat(64), "0".repeat(40)).as_bytes()).unwrap();
+        assert!(!server.join().unwrap());
+        // A program in between, which has no token, but passes on what the two say.
+        let (addr, server) = serve(&token);
+        let between = TcpListener::bind("127.0.0.1:0").unwrap();
+        let its_addr = between.local_addr().unwrap().to_string();
+        let relay = std::thread::spawn(move || {
+            let (mut client, mut server) = (between.accept().unwrap().0, TcpStream::connect(&addr).unwrap());
+            let hello = read_short_line(&client).unwrap();
+            server.write_all(format!("{hello}\n").as_bytes()).unwrap();
+            let answer = read_short_line(&server).unwrap();
+            assert_eq!(answer.len(), 64 + 1 + 40);
+            client.write_all(format!("{answer}\n").as_bytes()).unwrap();
+            if let Ok(last) = read_short_line(&client) {
+                server.write_all(format!("{last}\n").as_bytes()).unwrap();
+            }
+        });
+        assert!(connect(&its_addr, &token).is_err());
+        relay.join().unwrap();
+        assert!(!server.join().unwrap());
+    }
+
+    #[test]
+    fn the_token_is_made_once() {
+        let file = slashes(&std::env::temp_dir().join(format!("kaon_token_{}", std::process::id())).to_string_lossy());
+        let _ = std::fs::remove_file(&file);
+        let all: Vec<String> = std::thread::scope(|s| {
+            let all: Vec<_> = (0..8).map(|_| s.spawn(|| token_in(&file).unwrap())).collect();
+            all.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert!(all[0].len() == 64 && all.iter().all(|t| *t == all[0]), "{all:?}");
+        let _ = std::fs::remove_file(&file);
     }
 
     #[test]

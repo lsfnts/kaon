@@ -18,10 +18,12 @@ mod lsp;
 mod machine_file;
 mod options;
 mod parse;
+mod profile;
 mod project;
 mod refactor;
 mod runner;
 mod rustc;
+mod shadow;
 mod simd;
 mod toolchain;
 mod util;
@@ -45,10 +47,11 @@ set up when needed. Options are not remembered: keep those you always want in cu
 profiles/NAME.ini. The commands below that work on a build folder take OPTION=VALUE as well, to say which one.
 
   kaon                          build with the usual options
-  kaon buildtype=release        the same with another option, in a folder of its own
-  kaon profile=release          with custom.ini, then profiles/release.ini
-  kaon -c buildtype=release     remove what that built
-  kaon test buildtype=release   build it, and run its tests
+  kaon profile=release          the same with a set of options, in a folder of its own
+  kaon unity=on                 with another option, also in its own folder
+  kaon -c profile=release       remove what that built
+  kaon test profile=sanitize    build it, and run its tests
+  kaon profiles                 list the profiles
   kaon configure                list the options
 
 With build folders of your own:
@@ -64,7 +67,7 @@ With build folders of your own:
        kaon clean [-C BUILD_FOLDER] [--dry-run]
        kaon watch [-C BUILD_FOLDER] [--test] [--affected] [--poll] [--interval MS] [--once]
        kaon ide [-C BUILD_FOLDER]
-       kaon fmt [--check] [--build-only] [FILE_OR_DIR...]
+       kaon fmt [--check] [--build-only] [--no-sort-includes] [FILE_OR_DIR...]
        kaon cache [stats [--json] | explain CMD... | gc | clear | -- CMD...]
        kaon lsif [SOURCE_DIR] [-o dump.lsif | --stdout]
        kaon lsp [--listen HOST:PORT | --connect HOST:PORT | --daemon [--port PORT]]
@@ -80,6 +83,7 @@ With build folders of your own:
 setup options:
   -Doption=value         set an option of the project, or a built-in one
   --buildtype TYPE       the same as -Dbuildtype=TYPE
+  --profile NAME         a set of options, see `kaon profiles`. Those given with -D count more
   --native-file FILE     compilers and options for this machine
   --cross-file FILE      compilers and options for another machine
   --wipe                 forget the earlier options and results of checks
@@ -123,7 +127,7 @@ fn main() -> ExitCode {
 
 fn dispatch(args: &[String]) -> Result<u8, String> {
     // These don't work on a build folder that could be found here.
-    let others = ["setup", "diff", "fmt", "cache", "lsif", "lsp", "index", "query", "refactor", "lint", "modularize", "inspect", "command", "scan", "regenerate", "exec", "copy", "--version", "-V", "--help", "-h", "help"];
+    let others = ["setup", "diff", "fmt", "cache", "lsif", "lsp", "index", "query", "refactor", "lint", "modularize", "inspect", "command", "scan", "profiles", "regenerate", "exec", "copy", "--version", "-V", "--help", "-h", "help"];
     if args.first().is_some_and(|a| others.contains(&a.as_str())) {
         return command(args);
     }
@@ -160,6 +164,7 @@ fn command(args: &[String]) -> Result<u8, String> {
         Some("inspect") => clice_cli::inspect_cmd(&args[1..]),
         Some("command") => clice_cli::command_cmd(&args[1..]),
         Some("scan") => clice_cli::scan_cmd(&args[1..]),
+        Some("profiles") => profile::list(&args[1..]),
         Some("regenerate") if args.len() == 2 => {
             let build = absolute(&args[1]);
             generate(&State::load(&build)?, &build, false, false)?;
@@ -190,6 +195,9 @@ pub struct State {
     pub options: BTreeMap<String, String>,
     pub native: Vec<String>,
     pub cross: Vec<String>,
+    pub profile: Option<String>,
+    /// What the profile was made of. It is something else once the project has a file of that name.
+    pub layers: Vec<String>,
 }
 
 impl State {
@@ -211,11 +219,17 @@ impl State {
                 .unwrap_or_default(),
             native: list("native_files"),
             cross: list("cross_files"),
+            profile: j["profile"].as_str().filter(|p| !p.is_empty()).map(String::from),
+            layers: list("profile_layers"),
         })
     }
 
     fn save(&self, build: &str) -> Result<(), String> {
-        let j = json!({"source": self.src, "options": self.options, "native_files": self.native, "cross_files": self.cross});
+        let j = json!({
+            "source": self.src, "options": self.options, "native_files": self.native, "cross_files": self.cross,
+            "profile": self.profile.clone().unwrap_or_default(),
+            "profile_layers": profile::layer_names(&self.src, self.profile.as_ref()),
+        });
         write_if_changed(&Self::path(build), &format!("{j:#}\n")).map(drop)
     }
 }
@@ -228,6 +242,14 @@ pub fn value_of(args: &[String], i: &mut usize, name: &str) -> Result<Option<Str
         return args.get(*i).cloned().map(Some).ok_or_else(|| format!("{name} needs a value"));
     }
     Ok(a.strip_prefix(name).and_then(|r| r.strip_prefix('=')).map(String::from))
+}
+
+/// Adds options to those that a build folder has.
+fn change_options(state: &mut State, new: BTreeMap<String, String>) {
+    for k in options::replaced_by(new.get("buildtype")) {
+        state.options.remove(*k);
+    }
+    state.options.extend(new);
 }
 
 fn define(state: &mut State, text: &str) -> Result<(), String> {
@@ -249,6 +271,8 @@ fn setup(args: &[String]) -> Result<u8, String> {
             new.cross.push(absolute(&v));
         } else if let Some(v) = value_of(args, &mut i, "--buildtype")? {
             new.options.insert("buildtype".into(), v);
+        } else if let Some(v) = value_of(args, &mut i, "--profile")? {
+            new.profile = Some(v);
         } else if a == "-D" {
             i += 1;
             define(&mut new, args.get(i).ok_or("-D needs an option")?)?;
@@ -291,7 +315,10 @@ fn setup(args: &[String]) -> Result<u8, String> {
         _ => State::default(),
     };
     state.src = src;
-    state.options.extend(new.options);
+    change_options(&mut state, new.options);
+    if new.profile.is_some() {
+        state.profile = new.profile;
+    }
     if !new.native.is_empty() {
         state.native = new.native;
     }
@@ -335,7 +362,7 @@ fn configure(args: &[String]) -> Result<u8, String> {
         }
         return Ok(0);
     }
-    state.options.extend(changes.options);
+    change_options(&mut state, changes.options);
     generate(&state, &build, false, true)?;
     Ok(0)
 }
@@ -360,6 +387,7 @@ fn compile(args: &[String]) -> Result<u8, String> {
 /// Reads the project and writes the build files.
 fn generate(state: &State, build: &str, clear: bool, by_hand: bool) -> Result<(), String> {
     let start = std::time::Instant::now();
+    let layers = state.profile.as_ref().map(|p| profile::layers(&state.src, p)).transpose()?.unwrap_or_default();
     let private = format!("{build}/kaon-private");
     mkdir(&private)?;
     let cache = Rc::new(Cache::load(&private));
@@ -413,7 +441,10 @@ fn generate(state: &State, build: &str, clear: bool, by_hand: bool) -> Result<()
     };
     println!("{}", paint(&format!("Kaon {}", env!("CARGO_PKG_VERSION")), 1));
     println!("Source folder: {}\nBuild folder: {build}", i.src);
-    // Options of variables such as CFLAGS come first, then machine files, then the command line.
+    if let Some(p) = &state.profile {
+        println!("Profile: {p}");
+    }
+    // Options of variables such as CFLAGS come first, then machine files, then the profile, then the command line.
     if !i.cross {
         for (var, opts) in [
             ("CPPFLAGS", &["c_args", "cpp_args", "objc_args", "objcpp_args"][..]),
@@ -438,7 +469,7 @@ fn generate(state: &State, build: &str, clear: bool, by_hand: bool) -> Result<()
     }
     let given = i.opts.given.clone();
     for f in &state.native {
-        machine_file::load(&mut i, f)?;
+        machine_file::load(&mut i, f, false)?;
     }
     if !state.cross.is_empty() {
         // Only the programs are of use then.
@@ -446,10 +477,13 @@ fn generate(state: &State, build: &str, clear: bool, by_hand: bool) -> Result<()
         i.properties.clear();
         i.opts.given = given;
         for f in &state.cross {
-            machine_file::load(&mut i, f)?;
+            machine_file::load(&mut i, f, false)?;
         }
     }
-    i.opts.given.extend(state.options.iter().map(|(k, v)| (k.clone(), v.clone())));
+    for l in &layers {
+        l.apply(&mut i)?;
+    }
+    i.opts.give(state.options.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
 
     let result = i.run_file();
     cache.save();
@@ -497,7 +531,7 @@ fn generate(state: &State, build: &str, clear: bool, by_hand: bool) -> Result<()
     // Refresh binary `.kaon_graph` snapshot immediately for zero-parse next build.
     let _ = std::fs::remove_file(format!("{build}/.kaon_graph"));
     let _ = exec::load_graph(build);
-    if by_hand && (is_file(&format!("{build}/.kaon_log")) || is_file(&format!("{build}/.shuriken_log"))) {
+    if by_hand && is_file(&format!("{build}/.kaon_log")) {
         runner::shuriken_quiet(build, &["-t", "restat", "build.shuriken"]);
         runner::shuriken_quiet(build, &["-t", "cleandead"]);
     }

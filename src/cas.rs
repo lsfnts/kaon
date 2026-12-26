@@ -25,7 +25,7 @@
 //!    - Log-coded offset split-stream (`tokens`, `literals`, `off_codes`, `extras` via rANS8 + raw packed `off_bits`)
 //!    - Division-free 8-way interleaved 12-bit rANS encoder (exact `u64` reciprocal) + single-load packed `u32` LUT decoder
 
-use crate::util::{dirname, mkdir, sha1};
+use crate::util::{WINDOWS, dirname, is_executable, mkdir, set_executable, sha1};
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
@@ -1505,6 +1505,14 @@ pub fn decode_kcas(data: &[u8]) -> Result<Vec<u8>, String> {
 // Content-Addressed Artifact Store
 // ---------------------------------------------------------------------------
 
+/// In the length of a file's name: the file is a program, or a shared library that is marked like one.
+const EXECUTABLE: u32 = 1 << 31;
+
+/// Where a file of a bundle is.
+fn place(build_dir: &str, rel: &str) -> String {
+    if Path::new(rel).is_absolute() { rel.to_string() } else { format!("{build_dir}/{rel}") }
+}
+
 pub struct CasStore {
     pub dir: String,
     pub compress: bool,
@@ -1529,7 +1537,7 @@ impl CasStore {
     }
 
     pub fn action_key(cmd_hash: u64, inputs: &[(String, u64)], outputs: &[String]) -> String {
-        let mut s = format!("kaon-cas-v3:{cmd_hash:016x}\n");
+        let mut s = format!("kaon-cas-v4:{cmd_hash:016x}\n");
         for (p, h) in inputs {
             s.push_str(p);
             s.push(':');
@@ -1547,12 +1555,14 @@ impl CasStore {
         format!("{}/{}/{key}.kcas", self.dir, &key[..2])
     }
 
-    pub fn put_bundle(&self, key: &str, files: &[(String, Vec<u8>)]) -> Result<(), String> {
+    /// `files` have what was read from those in `build_dir`.
+    pub fn put_bundle(&self, key: &str, build_dir: &str, files: &[(String, Vec<u8>)]) -> Result<(), String> {
         let mut raw = Vec::new();
         raw.extend_from_slice(&(files.len() as u32).to_le_bytes());
         for (rel, bytes) in files {
             let rb = rel.as_bytes();
-            raw.extend_from_slice(&(rb.len() as u32).to_le_bytes());
+            let flag = if !WINDOWS && is_executable(&place(build_dir, rel)) { EXECUTABLE } else { 0 };
+            raw.extend_from_slice(&(rb.len() as u32 | flag).to_le_bytes());
             raw.extend_from_slice(rb);
             raw.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
             raw.extend_from_slice(bytes);
@@ -1584,7 +1594,8 @@ impl CasStore {
             if pos + 4 > raw.len() {
                 return None;
             }
-            let rlen = u32::from_le_bytes(raw[pos..pos + 4].try_into().ok()?) as usize;
+            let head = u32::from_le_bytes(raw[pos..pos + 4].try_into().ok()?);
+            let (rlen, executable) = ((head & !EXECUTABLE) as usize, head & EXECUTABLE != 0);
             pos += 4;
             if pos + rlen + 8 > raw.len() {
                 return None;
@@ -1599,16 +1610,13 @@ impl CasStore {
             let bytes = &raw[pos..pos + blen];
             pos += blen;
 
-            let full = if Path::new(rel).is_absolute() {
-                rel.to_string()
-            } else {
-                format!("{build_dir}/{rel}")
-            };
+            let full = place(build_dir, rel);
             let parent = dirname(&full);
             if !parent.is_empty() {
                 let _ = mkdir(parent);
             }
             fs::write(&full, bytes).ok()?;
+            set_executable(&full, executable).ok()?;
             restored.insert(rel.to_string(), blen);
         }
         Some(restored)
@@ -1702,10 +1710,21 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let store = CasStore::new(format!("{dir}/store"), true);
         let key = CasStore::action_key(42, &[("a.c".into(), 99)], &["a.o".into()]);
-        store.put_bundle(&key, &[("a.o".into(), b"object-bytes-1234567890".repeat(20))]).unwrap();
+        let files = [("a.o".to_string(), b"object-bytes-1234567890".repeat(20)), ("app".to_string(), b"program".to_vec())];
+        mkdir(&build).unwrap();
+        for (name, bytes) in &files {
+            fs::write(format!("{build}/{name}"), bytes).unwrap();
+        }
+        set_executable(&format!("{build}/app"), true).unwrap();
+        store.put_bundle(&key, &build, &files).unwrap();
+        fs::remove_dir_all(&build).unwrap();
         let restored = store.restore_bundle(&key, &build).unwrap();
         assert_eq!(restored.get("a.o"), Some(&460));
-        assert_eq!(fs::read(format!("{build}/a.o")).unwrap(), b"object-bytes-1234567890".repeat(20));
+        for (name, bytes) in &files {
+            assert_eq!(fs::read(format!("{build}/{name}")).unwrap(), *bytes);
+        }
+        assert!(is_executable(&format!("{build}/app")));
+        assert!(WINDOWS || !is_executable(&format!("{build}/a.o")));
         let _ = fs::remove_dir_all(&dir);
     }
 }

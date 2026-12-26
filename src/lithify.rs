@@ -2,27 +2,37 @@
 //!
 //! Features:
 //! - In-process zero-spawn execution inside `src/exec.rs` (no wrapper process overhead)
-//! - Shared L0 RAM hash/stat table across all build workers (each header hashed once per build)
-//! - Direct-mode manifest cache (`KMF1`): records `.d` / `/showIncludes` headers on miss, then
-//!   serves subsequent builds without running the compiler OR preprocessor
-//! - Comment-insensitive hashing for C/C++ (non-debug) and Rust (non-doc comments)
-//! - Supports Clang, GCC, clang-cl, MSVC, rustc, and nvcc
+//! - Shared L0 RAM hash table across all build workers (each header is read once per build)
+//! - Direct-mode manifest cache (`kmf5`): records the headers of a compile on a miss, then serves
+//!   later builds without running the compiler or the preprocessor
+//! - Supports Clang and GCC with `-MD -MF`, and clang-cl and MSVC with `/showIncludes`
 //! - Compressed `KCAS` artifact storage (`src/cas.rs`), LRU garbage collection (`kaon cache gc`),
 //!   explain dry-run (`kaon cache explain`), and persistent telemetry (`kaon cache stats`)
+//!
+//! A wrong object is much worse than a missing one. What isn't known to be safe runs the compiler:
+//! - without a full list of headers, which also have to be there when a stored object is used
+//! - if options read or write files that are neither in that list nor hashed here
+//! - C++ modules only if all that are read are named, and header units not at all
+//! - rustc only for libraries (`rlib`), and only if every crate that it loaded is known from the arguments and none is a
+//!   procedural macro, which could read anything. The compiler itself says which ones it loaded.
+//!
+//! After an edit in a comment the old object is used, if the compiler would make the same again: see `code_of()`.
+//! Otherwise files are hashed as they are.
 
 use crate::cas::{CasStore, fnv1a_64};
-use crate::exec::parse_gcc_depfile;
+use crate::exec::{depfile_env, env_value, parse_gcc_depfile};
 use crate::json;
 use crate::json::Value as Json;
 use crate::paint;
-use crate::util::{WINDOWS, basename, dirname, ext, is_abs, join, mkdir, normalize, program_path, sha1, slashes};
-use std::collections::HashMap;
+use crate::shadow::{self, Folders};
+use crate::util::{WINDOWS, absolute, basename, dirname, ext, is_abs, join, mkdir, normalize, program_path, sha1, slashes};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompilerKind {
@@ -30,7 +40,6 @@ pub enum CompilerKind {
     Gcc,
     Msvc,
     Rustc,
-    Nvcc,
 }
 
 impl CompilerKind {
@@ -40,7 +49,6 @@ impl CompilerKind {
             Self::Gcc => "gcc",
             Self::Msvc => "msvc",
             Self::Rustc => "rustc",
-            Self::Nvcc => "nvcc",
         }
     }
 }
@@ -51,10 +59,298 @@ pub struct ParsedCompile {
     pub compiler: String,
     pub source: String,
     pub output: String,
+    /// Always there for Clang and GCC. MSVC prints its headers instead.
     pub depfile: Option<String>,
-    pub has_debug_info: bool,
-    pub ignore_comments: bool,
-    pub normalized_args: Vec<String>,
+    /// The object has the path of the build folder.
+    pub embeds_cwd: bool,
+    /// Files that are read besides the source, and may be missing in the list of headers.
+    pub extra_inputs: Vec<String>,
+    /// There is debug information, which may have a checksum of the source.
+    pub debug: bool,
+    pub comments: Comments,
+    pub rust: Option<RustCompile>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RustCompile {
+    /// None is that of the machine.
+    pub target: Option<String>,
+    /// The files of `--extern`. They are among the extra inputs too.
+    pub externs: Vec<String>,
+    /// Of `--emit metadata=`.
+    pub metadata: Option<String>,
+}
+
+/// Whether comments are left out of the hashes of files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Comments {
+    /// They count.
+    Count,
+    /// They don't, in files that read the same in C and in any C++.
+    SkipInC,
+    /// They don't, and there are raw strings and digit separators, as since C++14.
+    SkipInCxx,
+}
+
+/// Options that give comments a meaning, change what is one, or put the source in the object.
+const COMMENT_OPTIONS: &[&str] = &[
+    "-ansi", "-std=c89", "-std=c90", "-std=iso9899:199", "-std=gnu89", "-std=gnu90", "--std", "-trigraphs", "-traditional",
+    "-C", "-Wdocumentation", "-Weverything", "-Wimplicit-fallthrough=", "-finput-charset", "-fprofile", "-fcoverage",
+    "-gsrc-hash", "-gembed-source", "-gz", "-flto", "-fembed-bitcode", "-fparse-all-comments", "-fretain-comments",
+    "-fno-raw-string", "-fraw-string",
+];
+
+/// The code of a source, without what comments say.
+struct Code {
+    text: Vec<u8>,
+    /// Only C++14 or later reads it like this.
+    needs_cxx: bool,
+}
+
+fn is_space(c: u8) -> bool {
+    matches!(c, b' ' | b'\t' | b'\r' | 0x0b | 0x0c)
+}
+
+/// The end of the line continuation that starts at a backslash.
+fn splice_end(b: &[u8], i: usize) -> Option<usize> {
+    match &b[i..] {
+        [b'\\', b'\n', ..] => Some(i + 2),
+        [b'\\', b'\r', b'\n', ..] => Some(i + 3),
+        _ => None,
+    }
+}
+
+/// Whether a compiler may look into a comment: GCC warns about fallthrough without one that says so, and compilers warn
+/// about comments that seem to go on or to start again, and about characters that change the direction of text.
+fn comment_matters(c: &[u8]) -> bool {
+    c.windows(4).any(|w| w.eq_ignore_ascii_case(b"fall"))
+        || c[2..].windows(2).any(|w| w == b"/*")
+        || c.contains(&b'\\')
+        || c.windows(3).any(|w| matches!(w, [0xe2, 0x80, 0x8e | 0x8f | 0xaa..=0xae] | [0xe2, 0x81, 0xa6..=0xa9]))
+}
+
+/// The text of a file with spaces for its comments, so that all code keeps its line and its column: they get into objects
+/// with `__LINE__`, `std::source_location`, sanitizers and debug information. A line end in a comment isn't one for the
+/// preprocessor, and becomes the byte 1. Spaces at the end of lines are left out.
+///
+/// None if it isn't certain that every compiler finds the same comments. Then the file counts as it is.
+fn code_of(b: &[u8]) -> Option<Code> {
+    std::str::from_utf8(b).ok()?;
+    for (i, &c) in b.iter().enumerate() {
+        match c {
+            b'\n' | b'\t' | 0x0b | 0x0c | 0x20.. => {}
+            b'\r' if b.get(i + 1) == Some(&b'\n') => {}
+            _ => return None,
+        }
+        // Trigraphs of a backslash, and of `^`, which has a quote.
+        if c == b'?' && matches!(&b[i..], [_, b'?', b'/' | b'\'', ..]) {
+            return None;
+        }
+        if c == b'\\' {
+            if let Some(end) = splice_end(b, i) {
+                // It may be in the middle of a token, or of what starts or ends a comment.
+                let is_apart = |c: Option<&u8>| c.is_none_or(|c| is_space(*c) || *c == b'\n');
+                if !is_apart(i.checked_sub(1).map(|p| &b[p])) && !is_apart(b.get(end)) {
+                    return None;
+                }
+            } else if b.get(i + 1).is_some_and(|c| is_space(*c)) {
+                // Some compilers also continue the line if spaces follow.
+                let after = b[i + 1..].iter().find(|c| !is_space(**c));
+                if after.is_none_or(|c| *c == b'\n') {
+                    return None;
+                }
+            }
+        }
+    }
+
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut spaces: Vec<u8> = Vec::new();
+    let mut needs_cxx = false;
+    let mut line_start = 0;
+    // A line that may have the name of a file in `<>`, where nothing is a comment, or with backslashes.
+    let names_file = |line: &[u8]| {
+        [&b"include"[..], b"import", b"embed"].iter().any(|w| line.windows(w.len()).any(|l| l == *w))
+    };
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if is_space(c) {
+            spaces.push(c);
+            i += 1;
+            continue;
+        }
+        if c == b'\n' {
+            spaces.clear();
+            out.push(c);
+            line_start = out.len();
+            i += 1;
+            continue;
+        }
+        if b[i..].starts_with(b"//") {
+            let mut end = i;
+            while end < b.len() && b[end] != b'\n' {
+                end = splice_end(b, end).unwrap_or(end + 1);
+            }
+            if comment_matters(&b[i..end]) {
+                out.append(&mut spaces);
+                out.extend(&b[i..end]);
+            }
+            i = end;
+            continue;
+        }
+        if b[i..].starts_with(b"/*") {
+            let end = i + 4 + b[i + 2..].windows(2).position(|w| w == b"*/")?;
+            if comment_matters(&b[i..end]) {
+                out.append(&mut spaces);
+                out.extend(&b[i..end]);
+            } else {
+                for c in &b[i..end] {
+                    if *c == b'\n' {
+                        spaces.clear();
+                        out.push(1);
+                    } else {
+                        spaces.push(b' ');
+                    }
+                }
+            }
+            i = end;
+            continue;
+        }
+
+        out.append(&mut spaces);
+        let start = i;
+        match c {
+            b'\\' => {
+                i = match splice_end(b, i) {
+                    Some(end) => end,
+                    None if matches!(b.get(i + 1), Some(b'u' | b'U')) => i + 1,
+                    None => return None,
+                }
+            }
+            b'"' | b'\'' => {
+                i += 1;
+                loop {
+                    match *b.get(i)? {
+                        b'\n' => return None,
+                        b'\\' => match splice_end(b, i) {
+                            Some(end) => i = end,
+                            None if names_file(&out[line_start..]) => return None,
+                            None => i += 2,
+                        },
+                        q => {
+                            i += 1;
+                            if q == c {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            b'0'..=b'9' | b'.' if c != b'.' || b.get(i + 1).is_some_and(u8::is_ascii_digit) => {
+                while let Some(&c) = b.get(i) {
+                    match (c, b.get(i + 1)) {
+                        (b'e' | b'E' | b'p' | b'P', Some(b'+' | b'-')) => i += 2,
+                        (b'\'', Some(n)) if n.is_ascii_alphanumeric() || *n == b'_' => {
+                            needs_cxx = true;
+                            i += 2;
+                        }
+                        _ if c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.') => i += 1,
+                        _ => break,
+                    }
+                }
+            }
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$' | 0x80.. => {
+                let in_word = |c: &u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$' | 0x80..);
+                i += b[i..].iter().take_while(|c| in_word(c)).count();
+                let word = &b[start..i];
+                if matches!(b.get(i), Some(b'"' | b'\'')) && word.iter().any(|c| matches!(c, b'$' | 0x80..)) {
+                    // Not all compilers agree on what is in a name.
+                    return None;
+                }
+                if b.get(i) == Some(&b'"') && matches!(word, b"R" | b"LR" | b"uR" | b"UR" | b"u8R") {
+                    needs_cxx = true;
+                    if start > 0 && matches!(b[start - 1], b'"' | b'\'') {
+                        // It may be the suffix of that literal.
+                        return None;
+                    }
+                    let n = b[i + 1..].iter().take(17).position(|c| *c == b'(')?;
+                    let delimiter = &b[i + 1..i + 1 + n];
+                    if delimiter.iter().any(|c| is_space(*c) || matches!(c, b'\n' | b')' | b'\\' | b'"')) {
+                        return None;
+                    }
+                    let close = [b")", delimiter, b"\""].concat();
+                    let body = i + 2 + n;
+                    i = body + b[body..].windows(close.len()).position(|w| w == close)? + close.len();
+                }
+            }
+            b'<' if names_file(&out[line_start..]) => {
+                let line = b[i..].split(|c| *c == b'\n').next().unwrap_or_default();
+                if let Some(end) = line.iter().position(|c| *c == b'>') {
+                    let name = &line[..end];
+                    if name.windows(2).any(|w| w == b"//" || w == b"/*") || name.iter().any(|c| matches!(c, b'"' | b'\'')) {
+                        return None;
+                    }
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+        out.extend(b.get(start..i)?);
+    }
+    Some(Code { text: out, needs_cxx })
+}
+
+/// Whether debug information in the object depends on more of the source than its code: it may have a checksum of it.
+/// It is also so if that can't be seen, as in compressed sections or in what isn't machine code.
+fn has_checksum(object: &[u8], source: &[u8]) -> bool {
+    let u16_at = |i: usize| Some(u16::from_le_bytes(object.get(i..i + 2)?.try_into().ok()?) as usize);
+    let u64_at = |i: usize| Some(u64::from_le_bytes(object.get(i..i + 8)?.try_into().ok()?));
+    let is_plain = match object {
+        // ELF for 64 bits, little endian: no section has the flag for compression.
+        [0x7f, b'E', b'L', b'F', 2, 1, ..] => (|| {
+            let (at, size, count) = (u64_at(0x28)? as usize, u16_at(0x3a)?, u16_at(0x3c)?);
+            (0..count).map(|n| u64_at(at + n * size + 8)).all(|f| f.is_some_and(|f| f & 0x800 == 0)).then_some(())
+        })()
+        .is_some_and(|()| u16_at(0x3c) != Some(0)),
+        // COFF for x86-64 and ARM64, and Mach-O.
+        [0x64, 0x86, ..] | [0x64, 0xaa, ..] | [0xcf, 0xfa, 0xed, 0xfe, ..] => true,
+        _ => false,
+    };
+    let has = |what: &[u8]| object.windows(what.len()).any(|w| w == what);
+    !is_plain || has(b".zdebug") || has(&md5(source))
+}
+
+/// As in the line tables of DWARF 5, and in CodeView.
+fn md5(data: &[u8]) -> [u8; 16] {
+    const SHIFTS: [[u32; 4]; 4] = [[7, 12, 17, 22], [5, 9, 14, 20], [4, 11, 16, 23], [6, 10, 15, 21]];
+    let mut state: [u32; 4] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476];
+    let mut message = data.to_vec();
+    message.push(0x80);
+    message.resize((message.len() + 8).next_multiple_of(64), 0);
+    let end = message.len() - 8;
+    message[end..].copy_from_slice(&(data.len() as u64 * 8).to_le_bytes());
+    let constants: Vec<u32> = (1..=64).map(|i| ((i as f64).sin().abs() * 4294967296.0) as u32).collect();
+    for block in message.chunks_exact(64) {
+        let word = |i: usize| u32::from_le_bytes(block[i * 4..i * 4 + 4].try_into().unwrap());
+        let [mut a, mut b, mut c, mut d] = state;
+        for i in 0..64 {
+            let (f, g) = match i / 16 {
+                0 => (b & c | !b & d, i),
+                1 => (d & b | !d & c, (5 * i + 1) % 16),
+                2 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | !d), 7 * i % 16),
+            };
+            let sum = a.wrapping_add(f).wrapping_add(constants[i]).wrapping_add(word(g));
+            (a, d, c) = (d, c, b);
+            b = b.wrapping_add(sum.rotate_left(SHIFTS[i / 16][i % 4]));
+        }
+        for (s, v) in state.iter_mut().zip([a, b, c, d]) {
+            *s = s.wrapping_add(v);
+        }
+    }
+    let mut out = [0; 16];
+    out.chunks_exact_mut(4).zip(state).for_each(|(o, s)| o.copy_from_slice(&s.to_le_bytes()));
+    out
 }
 
 #[derive(Clone, Debug)]
@@ -63,7 +359,26 @@ pub enum Classification {
     Passthrough(&'static str),
 }
 
-/// Detects whether a command line is a cacheable single-TU compilation.
+/// Options that read files which no list of headers has, or write more than the object. `-` stands for `/` too.
+const UNSAFE_OPTIONS: &[&str] = &[
+    // Reads.
+    "-fmodule", "-fprebuilt-module", "-fprebuilt-implicit", "-fprofile-use", "-fprofile-instr-use",
+    "-fprofile-sample-use", "-fprofile-list", "-fprofile-remapping", "-fauto-profile", "-fcs-profile-use",
+    "-fbranch-probabilities", "-fplugin", "-fpass-plugin", "-fsanitize-ignorelist", "-fsanitize-blacklist",
+    "-fsanitize-system-ignorelist", "-fsanitize-coverage-allowlist", "-fsanitize-coverage-ignorelist", "-fxray-",
+    "-fbasic-block-sections=", "-fthinlto-index", "-fmacro-backtrace-file", "-frandomize-layout-seed-file", "-specs",
+    "--specs", "--config", "-wrapper", "-ivfsoverlay", "-vfsoverlay", "-Xclang", "-Xpreprocessor", "-Xassembler",
+    "-Wp,", "-mllvm", "-load", "-fuse-ld-plugin",
+    // Writes.
+    "-save-temps", "--save-temps", "-gsplit-dwarf", "-ftime-trace", "-ftest-coverage", "-fprofile-arcs", "--coverage",
+    "-coverage", "-fstack-usage", "-fcallgraph-info", "-fdump", "-fsave-optimization-record",
+    "-foptimization-record", "-fopt-info", "-MJ", "--serialize-diagnostics", "-serialize-diagnostics",
+    "-fdiagnostics-format=sarif-file", "-fdiagnostics-format=json-file", "-Wa,-a", "-index-", "-gen-reproducer",
+    // Doesn't make an object.
+    "-fsyntax-only", "--precompile", "-###", "--analyze", "-emit-", "--driver-mode",
+];
+
+/// Detects whether a command line compiles one source to one object, with all that it reads known afterwards.
 pub fn classify(argv: &[String]) -> Classification {
     if std::env::var("LITHIFY_DISABLE").is_ok_and(|v| v == "1")
         || std::env::var("KAON_NO_CACHE").is_ok_and(|v| v == "1")
@@ -73,253 +388,503 @@ pub fn classify(argv: &[String]) -> Classification {
     if argv.len() < 3 {
         return Classification::Passthrough("too few arguments");
     }
-    // Skip leading launcher if already wrapped.
-    let (prog, rest) = (&argv[0], &argv[1..]);
-    let base = basename(&slashes(prog)).to_ascii_lowercase();
+    let base = basename(&slashes(&argv[0])).to_ascii_lowercase();
     let stem = base.strip_suffix(".exe").unwrap_or(&base);
-
-    let kind = if stem.contains("clang-cl") {
+    let kind = if stem.contains("clang-cl") || stem == "cl" {
         CompilerKind::Msvc
-    } else if stem == "cl" {
-        CompilerKind::Msvc
+    } else if stem.contains("clang-") && !stem.contains("clang++-") && !stem.ends_with(|c: char| c.is_ascii_digit()) {
+        return Classification::Passthrough("a tool of Clang that isn't the compiler");
     } else if stem.contains("clang") {
         CompilerKind::Clang
-    } else if stem == "gcc" || stem == "g++" || stem == "cc" || stem == "c++" || stem.ends_with("-gcc") || stem.ends_with("-g++") {
+    } else if matches!(stem, "gcc" | "g++" | "cc" | "c++") || stem.ends_with("-gcc") || stem.ends_with("-g++") {
         CompilerKind::Gcc
-    } else if stem == "rustc" || stem == "clippy-driver" {
+    } else if matches!(stem, "rustc" | "clippy-driver") {
         CompilerKind::Rustc
     } else if stem == "nvcc" {
-        CompilerKind::Nvcc
+        return Classification::Passthrough("nvcc runs a host compiler that isn't tracked");
     } else {
         return Classification::Passthrough("unrecognized compiler");
     };
-
-    if kind == CompilerKind::Rustc {
-        return classify_rustc(prog, rest);
+    if argv[1..].iter().any(|a| a.starts_with('@')) {
+        return Classification::Passthrough("response file");
     }
-
-    let mut is_compile = false;
-    let mut output: Option<String> = None;
-    let mut depfile: Option<String> = None;
-    let mut sources: Vec<String> = Vec::new();
-    let mut has_debug_info = false;
-    let mut normalized_args: Vec<String> = Vec::new();
-
-    let mut i = 0;
-    while i < rest.len() {
-        let a = &rest[i];
-        match a.as_str() {
-            "-c" | "/c" => {
-                is_compile = true;
-                normalized_args.push(a.clone());
-            }
-            "-E" | "-S" | "-M" | "-MM" | "/E" | "/P" => {
-                return Classification::Passthrough("preprocess/assembly-only mode");
-            }
-            "-o" => {
-                i += 1;
-                let Some(o) = rest.get(i) else { return Classification::Passthrough("missing -o value") };
-                output = Some(o.clone());
-            }
-            "-MF" => {
-                i += 1;
-                let Some(d) = rest.get(i) else { return Classification::Passthrough("missing -MF value") };
-                depfile = Some(d.clone());
-            }
-            "-MQ" | "-MT" => {
-                i += 1;
-                if let Some(v) = rest.get(i) {
-                    normalized_args.push(a.clone());
-                    normalized_args.push(v.clone());
-                }
-            }
-            "-x" => {
-                i += 1;
-                let Some(lang) = rest.get(i) else { return Classification::Passthrough("missing -x value") };
-                if lang.contains("header") || lang.contains("module") {
-                    return Classification::Passthrough("PCH or C++ module precompilation");
-                }
-                normalized_args.push(a.clone());
-                normalized_args.push(lang.clone());
-            }
-            "--precompile" | "-ftime-trace" => {
-                return Classification::Passthrough("unsupported flag (--precompile / -ftime-trace)");
-            }
-            s if s.starts_with("-fprofile-use") || s.starts_with("-fprofile-instr-use") || s.starts_with("@") => {
-                return Classification::Passthrough("profile-use or response file");
-            }
-            s if s.starts_with("-g") && s != "-g0" => {
-                has_debug_info = true;
-                normalized_args.push(s.to_string());
-            }
-            s if s.starts_with("/Fo") => {
-                output = Some(s[3..].to_string());
-            }
-            s if s.starts_with("-o") && s.len() > 2 => {
-                output = Some(s[2..].to_string());
-            }
-            s if !s.starts_with('-') && !(kind == CompilerKind::Msvc && s.starts_with('/')) => {
-                if matches!(ext(s), "c" | "cc" | "cpp" | "cxx" | "c++" | "C" | "m" | "mm" | "cu" | "s" | "S") {
-                    sources.push(s.to_string());
-                } else {
-                    normalized_args.push(s.to_string());
-                }
-            }
-            _ => {
-                normalized_args.push(a.clone());
-            }
-        }
-        i += 1;
-    }
-
-    if !is_compile {
-        return Classification::Passthrough("not a -c compilation (link or query)");
-    }
-    if sources.len() != 1 {
-        return Classification::Passthrough("must have exactly one source file");
-    }
-    let Some(output) = output else {
-        return Classification::Passthrough("no explicit output path");
+    let parsed = match kind {
+        CompilerKind::Msvc => parse_msvc(argv),
+        CompilerKind::Rustc => parse_rustc(argv),
+        CompilerKind::Clang | CompilerKind::Gcc => parse_gnu(kind, argv),
     };
-    let ignore_comments = !has_debug_info
-        && matches!(kind, CompilerKind::Clang | CompilerKind::Gcc)
-        && std::env::var("LITHIFY_CC_IGNORE_COMMENTS").map_or(true, |v| v != "0");
-
-    Classification::Cacheable(ParsedCompile {
-        kind,
-        compiler: prog.clone(),
-        source: sources.remove(0),
-        output,
-        depfile,
-        has_debug_info,
-        ignore_comments,
-        normalized_args,
-    })
+    parsed.map_or_else(Classification::Passthrough, Classification::Cacheable)
 }
 
-fn classify_rustc(prog: &str, rest: &[String]) -> Classification {
-    let mut output: Option<String> = None;
-    let mut source: Option<String> = None;
-    let mut depfile: Option<String> = None;
-    let mut has_debug_info = false;
-    let mut normalized_args = Vec::new();
-    let mut i = 0;
-    while i < rest.len() {
-        let a = &rest[i];
-        match a.as_str() {
-            "-o" => {
-                i += 1;
-                output = rest.get(i).cloned();
+fn is_source(p: &str) -> bool {
+    matches!(ext(&slashes(p)), "c" | "cc" | "cpp" | "cxx" | "c++" | "C" | "m" | "mm")
+}
+
+/// The sources of modules that Clang knows by their names.
+fn is_module_source(p: &str) -> bool {
+    matches!(ext(&slashes(p)), "cppm" | "ccm" | "cxxm" | "c++m")
+}
+
+fn one_source(mut sources: Vec<String>) -> Result<String, &'static str> {
+    if sources.len() == 1 { Ok(sources.remove(0)) } else { Err("must have exactly one C, C++ or Objective-C source") }
+}
+
+fn parse_gnu(kind: CompilerKind, argv: &[String]) -> Result<ParsedCompile, &'static str> {
+    let (mut is_compile, mut lists_headers, mut embeds_cwd) = (false, false, false);
+    let (mut output, mut depfile) = (None, None);
+    let mut sources = Vec::new();
+    let mut extra_inputs = Vec::new();
+    let (mut debug, mut language, mut std) = (false, None, "");
+    let (mut is_module, mut has_modules, mut lists_modules) = (false, false, false);
+    let is_clang = kind == CompilerKind::Clang;
+    let comments_count = argv[1..].iter().any(|a| COMMENT_OPTIONS.iter().any(|o| a.starts_with(o)));
+    let mut args = argv[1..].iter().map(String::as_str);
+    while let Some(a) = args.next() {
+        std = a.strip_prefix("-std=").unwrap_or(std);
+        let mut value = || args.next().map(String::from).ok_or("an option lacks its value");
+        match a {
+            "-c" => is_compile = true,
+            "-E" | "-S" | "-M" | "-MM" => return Err("preprocess/assembly-only mode"),
+            "-MMD" => return Err("the depfile lacks system headers (-MMD)"),
+            "-MD" => lists_headers = true,
+            "-o" => output = Some(value()?),
+            "-MF" => depfile = Some(value()?),
+            "-include-pch" => extra_inputs.push(value()?),
+            "-include" => {
+                // A precompiled one next to it is used instead of it.
+                let v = value()?;
+                extra_inputs.extend([format!("{v}.gch"), format!("{v}.pch")]);
+            }
+            "-MQ" | "-MT" | "-I" | "-D" | "-U" | "-isystem" | "-iquote" | "-idirafter" | "-iprefix" | "-iwithprefix"
+            | "-iwithprefixbefore" | "-imacros" | "-isysroot" | "-F" | "-iframework" | "-target" | "-arch"
+            | "--param" => {
+                value()?;
+            }
+            "--precompile" if is_clang => is_module = true,
+            "-fmodule-file-deps" if is_clang => lists_modules = true,
+            s if is_clang && s.starts_with("-fmodule-file=") => {
+                let (_, pcm) = s["-fmodule-file=".len()..].split_once('=').ok_or("header units aren't tracked")?;
+                extra_inputs.push(pcm.to_string());
+                has_modules = true;
+            }
+            s if UNSAFE_OPTIONS.iter().any(|o| s.starts_with(o)) => return Err("an option reads or writes more files"),
+            s if s.starts_with("-x") => {
+                let lang = if s == "-x" { value()? } else { s[2..].to_string() };
+                let is_module = is_clang && lang == "c++-module";
+                if !is_module && ["header", "module", "assembler", "ir", "cuda", "hip"].iter().any(|l| lang.contains(l)) {
+                    return Err("PCH, module, assembly or another language");
+                }
+                language = Some(lang);
+            }
+            s if s.starts_with("-MF") => depfile = Some(s[3..].to_string()),
+            s if s.starts_with("-o") => output = Some(s[2..].to_string()),
+            s if s.starts_with("-g") || s.starts_with("-fprofile") || s.starts_with("-fcoverage") => {
+                embeds_cwd |= s != "-g0";
+                debug |= s != "-g0";
+            }
+            s if !s.starts_with('-') && (is_source(s) || is_clang && is_module_source(s)) => sources.push(s.to_string()),
+            _ => {}
+        }
+    }
+    if has_modules && !lists_modules {
+        return Err("no list of the modules (needs -fmodule-file-deps)");
+    }
+    if !is_compile && !is_module {
+        return Err("not a -c compilation (link or query)");
+    }
+    let source = one_source(sources)?;
+    let output = output.filter(|o| o != "-").ok_or("no explicit output path")?;
+    if !lists_headers || depfile.is_none() {
+        return Err("no list of the headers (needs -MD -MF)");
+    }
+    let is_cxx = match &language {
+        Some(l) => l.contains("c++"),
+        None => matches!(ext(&slashes(&source)), "cc" | "cpp" | "cxx" | "c++" | "C" | "mm") || is_module_source(&source),
+    };
+    if is_module {
+        if !is_cxx || !is_module_source(&source) && language.as_deref() != Some("c++-module") {
+            return Err("precompiles something else than a module");
+        }
+        // The file has the text of the source, and the path of the folder.
+        embeds_cwd = true;
+    }
+    let comments = if comments_count || is_module {
+        Comments::Count
+    } else if is_cxx && !["98", "03", "0x", "11"].iter().any(|y| std.ends_with(y)) {
+        Comments::SkipInCxx
+    } else {
+        Comments::SkipInC
+    };
+    let compiler = argv[0].clone();
+    Ok(ParsedCompile { kind, compiler, source, output, depfile, embeds_cwd, extra_inputs, debug, comments, rust: None })
+}
+
+/// The settings of `-C` that neither read nor write other files, for a library, which isn't linked. `target-cpu=native`
+/// depends on the machine.
+const RUST_CODEGEN: &[&str] = &[
+    "code-model", "codegen-units", "control-flow-guard", "debug-assertions", "debuginfo", "default-linker-libraries",
+    "embed-bitcode", "extra-filename", "force-frame-pointers", "force-unwind-tables", "link-arg", "linker", "lto", "metadata",
+    "no-prepopulate-passes", "no-redzone", "no-vectorize-loops", "no-vectorize-slp", "opt-level", "overflow-checks",
+    "panic", "prefer-dynamic", "relocation-model", "soft-float", "strip", "symbol-mangling-version", "target-cpu",
+    "target-feature",
+];
+
+/// Only libraries: the others are linked, with files that only the linker knows. All that isn't known is refused.
+fn parse_rustc(argv: &[String]) -> Result<ParsedCompile, &'static str> {
+    const LONG: &[&str] = &[
+        "--crate-name", "--crate-type", "--emit", "--extern", "--target", "--edition", "--cfg", "--check-cfg",
+        "--cap-lints", "--codegen", "--color", "--error-format", "--json", "--remap-path-prefix", "--diagnostic-width",
+        "--allow", "--warn", "--deny", "--forbid",
+    ];
+    let mut rust = RustCompile { target: None, externs: Vec::new(), metadata: None };
+    let (mut source, mut output, mut depfile, mut link) = (None, None, None, None);
+    let mut is_library = false;
+    let mut args = argv[1..].iter().map(String::as_str);
+    while let Some(a) = args.next() {
+        let (name, value) = if LONG.contains(&a) {
+            (a, args.next().ok_or("an option lacks its value")?)
+        } else if let Some((n, v)) = a.split_once('=').filter(|(n, _)| LONG.contains(n)) {
+            (n, v)
+        } else if matches!(a, "-g" | "-O") {
+            continue;
+        } else if a.starts_with('-') && a.len() > 1 && a.is_char_boundary(2) {
+            let (n, v) = a.split_at(2);
+            if !matches!(n, "-C" | "-L" | "-l" | "-o" | "-A" | "-W" | "-D" | "-F") {
+                return Err("an option that isn't known to be safe");
+            }
+            (n, if v.is_empty() { args.next().ok_or("an option lacks its value")? } else { v })
+        } else if a.ends_with(".rs") && source.is_none() {
+            source = Some(a.to_string());
+            continue;
+        } else {
+            return Err("must have exactly one Rust source");
+        };
+        match name {
+            "--crate-type" => is_library = matches!(value, "lib" | "rlib") || return Err("not a library (rlib)"),
+            "--target" if value.ends_with(".json") => return Err("the target is described in a file"),
+            "--target" => rust.target = Some(value.to_string()),
+            "--extern" => {
+                let (_, file) = value.split_once('=').ok_or("a crate without its file")?;
+                if !matches!(ext(&slashes(file)), "rlib" | "rmeta") {
+                    return Err("uses a crate that isn't an rlib, such as a procedural macro");
+                }
+                rust.externs.push(file.to_string());
             }
             "--emit" => {
-                i += 1;
-                if let Some(v) = rest.get(i) {
-                    if v.contains("dep-info=") {
-                        if let Some((_, p)) = v.split_once("dep-info=") {
-                            depfile = Some(p.to_string());
-                        }
+                for e in value.split(',') {
+                    match e.split_once('=') {
+                        Some(("dep-info", p)) => depfile = Some(p.to_string()),
+                        Some(("link", p)) => link = Some(p.to_string()),
+                        Some(("metadata", p)) => rust.metadata = Some(p.to_string()),
+                        None if e == "link" => {}
+                        _ => return Err("writes something else, or somewhere"),
                     }
-                    normalized_args.push(a.clone());
-                    normalized_args.push(v.clone());
                 }
             }
-            "-g" => {
-                has_debug_info = true;
-                normalized_args.push(a.clone());
+            "-o" => output = Some(value.to_string()),
+            "-C" | "--codegen" => {
+                let setting = value.split('=').next().unwrap_or_default().replace('_', "-");
+                if !RUST_CODEGEN.contains(&setting.as_str()) || value.ends_with("=native") {
+                    return Err("a setting that isn't known to be safe");
+                }
             }
-            s if s.starts_with("--emit=dep-info=") => {
-                depfile = Some(s.trim_start_matches("--emit=dep-info=").to_string());
-                normalized_args.push(s.to_string());
-            }
-            s if s.ends_with(".rs") && !s.starts_with('-') => {
-                source = Some(s.to_string());
-            }
-            _ => normalized_args.push(a.clone()),
+            _ => {}
         }
-        i += 1;
     }
-    let (Some(source), Some(output)) = (source, output) else {
-        return Classification::Passthrough("rustc invocation lacks single .rs source or -o output");
-    };
-    let ignore_comments = !has_debug_info
-        && std::env::var("LITHIFY_RUST_IGNORE_COMMENTS").map_or(true, |v| v != "0");
-    Classification::Cacheable(ParsedCompile {
+    if !is_library {
+        return Err("not a library (rlib)");
+    }
+    Ok(ParsedCompile {
         kind: CompilerKind::Rustc,
-        compiler: prog.to_string(),
-        source,
-        output,
-        depfile,
-        has_debug_info,
-        ignore_comments,
-        normalized_args,
+        compiler: argv[0].clone(),
+        source: source.ok_or("must have exactly one Rust source")?,
+        output: link.or(output).ok_or("no explicit output path")?,
+        depfile: Some(depfile.ok_or("no list of the sources (needs --emit dep-info=)")?),
+        embeds_cwd: true,
+        extra_inputs: rust.externs.clone(),
+        debug: false,
+        // Those for documentation are code.
+        comments: Comments::Count,
+        rust: Some(rust),
     })
 }
 
-/// Comment-stripped 64-bit FNV-1a hash for C/C++ (or raw hash if comment stripping is off).
-/// Preserves string literals, line counts, and detects non-deterministic `__DATE__`/`__TIME__`/`__TIMESTAMP__`.
-pub fn hash_source_content(bytes: &[u8], strip_comments: bool) -> (u64, bool) {
-    let has_nondet = has_nondeterministic_macros(bytes);
-    if !strip_comments {
-        return (fnv1a_64(bytes), has_nondet);
-    }
-    let mut h: u64 = 0xcbf29ce484222325;
-    let mut feed = |b: u8| {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    };
-    let mut i = 0;
-    while i < bytes.len() {
-        let c = bytes[i];
-        // Line comment `//` (keep `///` doc comments for Rust compatibility)
-        if c == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' && bytes.get(i + 2) != Some(&b'/') {
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        // String or char literal
-        if c == b'"' || c == b'\'' {
-            let q = c;
-            feed(c);
-            i += 1;
-            while i < bytes.len() && bytes[i] != q {
-                if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    feed(bytes[i]);
-                    feed(bytes[i + 1]);
-                    i += 2;
-                } else {
-                    feed(bytes[i]);
-                    i += 1;
-                }
-            }
-            if i < bytes.len() {
-                feed(bytes[i]);
-                i += 1;
-            }
-            continue;
-        }
-        feed(c);
-        i += 1;
-    }
-    (h, has_nondet)
+/// A crate as `rustc -Zls=root` describes it: its name and hash, and those of all crates that it was compiled with.
+struct CrateInfo {
+    name: String,
+    hash: String,
+    /// The name of a crate of Rust's own has a suffix.
+    deps: Vec<(String, String)>,
+    uses_macros: bool,
 }
 
-fn has_nondeterministic_macros(bytes: &[u8]) -> bool {
-    if std::env::var("SOURCE_DATE_EPOCH").is_ok() {
-        return false;
+/// None if anything isn't as expected: this isn't a stable output.
+fn parse_crate_info(text: &str) -> Option<CrateInfo> {
+    let mut lines = text.lines().map(str::trim);
+    let mut field = |name: &str| lines.find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.split(' ').next());
+    let (name, hash) = (field("name")?.to_string(), field("hash")?.to_string());
+    let mut info = CrateInfo { name, hash, deps: Vec::new(), uses_macros: field("proc_macro")? != "false" };
+    lines.find(|l| *l == "=External Dependencies=")?;
+    for l in lines.take_while(|l| !l.is_empty()) {
+        let words: Vec<&str> = l.split_whitespace().collect();
+        let [_, name, "hash", hash, "host_hash", rest @ ..] = &words[..] else { return None };
+        let kind = rest.iter().skip_while(|w| **w != "kind").nth(1)?;
+        info.uses_macros |= !matches!(*kind, "Unconditional" | "Conditional");
+        info.deps.push((name.to_string(), hash.to_string()));
     }
-    bytes.windows(8).any(|w| w == b"__DATE__" || w == b"__TIME__")
-        || bytes.windows(13).any(|w| w == b"__TIMESTAMP__")
+    (!info.deps.is_empty()).then_some(info)
+}
+
+/// The names of what is in an archive.
+fn archive_members(b: &[u8]) -> Option<Vec<String>> {
+    let mut rest = b.strip_prefix(b"!<arch>\n")?;
+    let mut long_names: &[u8] = b"";
+    let mut names = Vec::new();
+    while !rest.is_empty() {
+        let header = std::str::from_utf8(rest.get(..60)?).ok()?;
+        let (name, size) = (header[..16].trim_end(), header[48..58].trim_end().parse::<usize>().ok()?);
+        let data = rest.get(60..60 + size)?;
+        rest = rest.get(60 + size + size % 2..).unwrap_or_default();
+        let text = |b: &[u8]| String::from_utf8_lossy(b).trim_end_matches(['\0', '/', '\n']).to_string();
+        names.push(match name {
+            "//" => {
+                long_names = data;
+                continue;
+            }
+            "/" | "/SYM64/" => continue,
+            _ => {
+                if let Some(len) = name.strip_prefix("#1/") {
+                    text(data.get(..len.parse().ok()?)?)
+                } else if let Some(at) = name.strip_prefix('/') {
+                    let start = long_names.get(at.parse::<usize>().ok()?..)?;
+                    text(start.split(|c| matches!(c, b'\n' | b'\0')).next()?)
+                } else {
+                    text(name.as_bytes())
+                }
+            }
+        });
+    }
+    Some(names)
+}
+
+/// Whether a library only has what was compiled from its crate, and not C libraries that are linked into it: nothing
+/// tells which files these come from.
+fn has_only_its_crate(rlib: &[u8], name: &str) -> bool {
+    let is_own = |m: &String| {
+        matches!(m.as_str(), "lib.rmeta" | "lib.rmeta-link" | "rust.metadata.bin")
+            || m.starts_with("__.SYMDEF")
+            || m.ends_with(".rcgu.o") && m.contains(&format!(".{name}."))
+    };
+    archive_members(rlib).is_some_and(|m| m.iter().all(is_own))
+}
+
+fn parse_msvc(argv: &[String]) -> Result<ParsedCompile, &'static str> {
+    let (mut is_compile, mut lists_headers) = (false, false);
+    let mut output = None;
+    let mut sources = Vec::new();
+    let mut args = argv[1..].iter().map(String::as_str);
+    while let Some(a) = args.next() {
+        let Some(o) = a.strip_prefix(['/', '-']) else {
+            if is_source(a) {
+                sources.push(a.to_string());
+            }
+            continue;
+        };
+        if UNSAFE_OPTIONS.iter().any(|u| format!("-{o}").starts_with(u)) {
+            return Err("an option reads or writes more files");
+        }
+        match o {
+            "c" => is_compile = true,
+            "showIncludes" => lists_headers = true,
+            "E" | "P" | "EP" | "Zs" | "o" | "link" | "Zi" | "ZI" => return Err("doesn't only write an object"),
+            "I" | "D" | "U" | "imsvc" | "external:I" => {
+                args.next();
+            }
+            s if s.starts_with("Fo") => {
+                let p = s[2..].strip_prefix(':').unwrap_or(&s[2..]);
+                if p.is_empty() || p.ends_with(['/', '\\']) {
+                    return Err("no explicit output path");
+                }
+                output = Some(p.to_string());
+            }
+            s if [
+                "showIncludes:", "Fd", "Fa", "FA", "Fe", "Fm", "Fp", "FR", "Fr", "Fi", "FU", "AI", "Yc", "Yu", "Yl", "MP",
+                "analyze", "sourceDependencies", "scanDependencies", "ifc", "reference", "headerUnit", "exportHeader",
+                "interface", "internalPartition", "translateInclude", "experimental:", "doc", "clr", "Tc", "Tp", "clang:",
+                "winmd", "ZW",
+            ]
+            .iter()
+            .any(|u| s.starts_with(u)) =>
+            {
+                return Err("an option reads or writes more files");
+            }
+            _ => {}
+        }
+    }
+    if !is_compile {
+        return Err("not a /c compilation (link or query)");
+    }
+    let source = one_source(sources)?;
+    let output = output.ok_or("no explicit output path")?;
+    if !lists_headers {
+        return Err("no list of the headers (needs /showIncludes)");
+    }
+    Ok(ParsedCompile {
+        kind: CompilerKind::Msvc,
+        compiler: argv[0].clone(),
+        source,
+        output,
+        depfile: None,
+        embeds_cwd: true,
+        extra_inputs: vec![],
+        debug: false,
+        // What it reads depends on the code page.
+        comments: Comments::Count,
+        rust: None,
+    })
+}
+
+/// Whether what a source compiles to depends on more than the text of it and its headers: on the time, or on files
+/// that only the assembler reads.
+fn reads_more_than_text(bytes: &[u8]) -> bool {
+    let fixed_date = std::env::var("SOURCE_DATE_EPOCH").is_ok();
+    bytes.iter().enumerate().any(|(i, c)| match c {
+        b'_' => {
+            let s = &bytes[i..];
+            s.starts_with(b"__TIMESTAMP__")
+                || !fixed_date && (s.starts_with(b"__DATE__") || s.starts_with(b"__TIME__"))
+        }
+        b'.' => bytes[i..].starts_with(b".incbin") || bytes[i..].starts_with(b".include"),
+        _ => false,
+    })
+}
+
+/// The headers from the output of `/showIncludes`. In another language than English there are none.
+fn parse_show_includes(stdout: &str) -> Vec<String> {
+    let mut found: Vec<String> = stdout
+        .lines()
+        .filter_map(|l| l.trim_start().strip_prefix("Note: including file:"))
+        .map(|p| normalize(&slashes(p.trim())))
+        .collect();
+    found.sort();
+    found.dedup();
+    found
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct FileState {
+    modified: Duration,
+    len: u64,
+    hash: u64,
+    uncacheable: bool,
+    /// The hash and the length of the code, and whether it needs C++14.
+    code: Option<(u64, usize, bool)>,
+    /// It may have an `#embed`, and any byte of that file matters.
+    embeds: bool,
+}
+
+impl FileState {
+    fn new(modified: Duration, bytes: &[u8]) -> Self {
+        let code = code_of(bytes);
+        let text = code.as_ref().map_or(bytes, |c| &c.text);
+        FileState {
+            modified,
+            len: bytes.len() as u64,
+            hash: fnv1a_64(bytes),
+            uncacheable: reads_more_than_text(bytes),
+            embeds: text.windows(5).any(|w| w == b"embed"),
+            code: code.map(|c| (fnv1a_64(&c.text), c.text.len(), c.needs_cxx)),
+        }
+    }
+
+    /// What has to stay the same.
+    fn text(&self, comments: Comments) -> String {
+        match (comments, self.code) {
+            (Comments::SkipInC, Some((hash, len, false))) | (Comments::SkipInCxx, Some((hash, len, _))) => {
+                format!("code-{hash:016x}-{len:x}")
+            }
+            _ => format!("{:016x}-{:x}", self.hash, self.len),
+        }
+    }
+
+    /// Whether it was surely written before `start`. Time stamps are coarser than the clock.
+    fn is_older_than(&self, start: Duration) -> bool {
+        self.modified + Duration::from_millis(20) <= start
+    }
+}
+
+fn stamp(path: &str) -> Option<(Duration, u64)> {
+    let m = fs::metadata(path).ok().filter(|m| m.is_file())?;
+    Some((m.modified().ok()?.duration_since(UNIX_EPOCH).ok()?, m.len()))
+}
+
+/// Which rustc it is, behind the one of rustup.
+struct RustTool {
+    stamp: String,
+    /// The names of the files in the folder of the standard library, without what follows a dot.
+    libraries: HashSet<String>,
+}
+
+fn output_of(prog: &str, args: &[&str], cwd: &str, env: &[(&str, &str)]) -> Option<String> {
+    let mut c = Command::new(program_path(prog));
+    let out = c.args(args).current_dir(cwd).envs(env.iter().copied()).stdin(Stdio::null()).output().ok()?;
+    out.status.success().then(|| String::from_utf8(out.stdout).ok())?
+}
+
+impl RustTool {
+    fn find(prog: &str, cwd: &str, target: Option<&str>) -> Option<Self> {
+        let mut stamp = output_of(prog, &["-vV"], cwd, &[])?;
+        let host = stamp.lines().find_map(|l| l.strip_prefix("host: "))?.trim().to_string();
+        let sysroot = slashes(output_of(prog, &["--print", "sysroot"], cwd, &[])?.trim());
+        let own = format!("{sysroot}/lib/rustlib/{}/lib", target.unwrap_or(&host));
+        stamp.push_str(&sysroot);
+        let mut libraries = HashSet::new();
+        for dir in [format!("{sysroot}/bin"), format!("{sysroot}/lib"), own.clone()] {
+            let mut files = Vec::new();
+            for e in fs::read_dir(&dir).ok()?.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if let Some((modified, len)) = self::stamp(&e.path().to_string_lossy()) {
+                    files.push(format!("{name}:{len}:{}\n", modified.as_nanos()));
+                }
+                if dir == own {
+                    let stem = name.split('.').next().unwrap_or_default();
+                    libraries.extend([stem.to_string(), stem.strip_prefix("lib").unwrap_or(stem).to_string()]);
+                }
+            }
+            files.sort();
+            stamp.extend(files);
+        }
+        Some(RustTool { stamp: sha1(&stamp), libraries })
+    }
+}
+
+/// What is stored of a compile.
+struct Stored {
+    /// The sources and headers besides those in the key, and their hashes.
+    headers: Vec<(String, String)>,
+    files: Vec<(String, Vec<u8>)>,
+    /// Variables of the environment that the source reads, and their values.
+    env: Vec<(String, Option<String>)>,
+    /// Files that could have been meant instead of the headers, and weren't.
+    shadows: Vec<String>,
+}
+
+fn shadows_of(p: &ParsedCompile, argv: &[String], build_dir: &str, headers: &[String]) -> Vec<String> {
+    let source = [normalize(&slashes(&p.source))];
+    shadow::candidates(&mut Folders::default(), build_dir, &shadow::include_dirs(argv), &source, headers)
 }
 
 /// Shared in-process Lithify cache session (lives across an entire `kaon compile` build).
-/// Keeps an L0 RAM hash table of every header/source file so common headers are hashed ONCE per build!
 pub struct CacheSession {
     pub dir: String,
     cas: CasStore,
-    /// L0 RAM cache: `(abs_path, strip_comments) -> (content_hash, has_nondet)`
-    l0_hashes: Mutex<HashMap<(String, bool), (u64, bool)>>,
+    /// L0 RAM cache by absolute path, with the time of reading. What was changed since, also by a step of this build, is
+    /// read again.
+    l0_hashes: Mutex<HashMap<String, (FileState, Duration)>>,
+    /// By program, folder and target.
+    rust_tools: Mutex<HashMap<String, Option<Arc<RustTool>>>>,
+    /// By path and hash.
+    crates: Mutex<HashMap<String, Option<Arc<CrateInfo>>>>,
     /// Compiler binary stamp cache: `compiler_path -> stamp_string`
     compiler_stamps: Mutex<HashMap<String, String>>,
     pub hits: AtomicU64,
@@ -338,6 +903,8 @@ impl CacheSession {
             dir,
             cas,
             l0_hashes: Mutex::new(HashMap::new()),
+            rust_tools: Mutex::new(HashMap::new()),
+            crates: Mutex::new(HashMap::new()),
             compiler_stamps: Mutex::new(HashMap::new()),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
@@ -346,16 +913,59 @@ impl CacheSession {
         }
     }
 
-    fn hash_file_cached(&self, path: &str, strip_comments: bool) -> Option<(u64, bool)> {
-        let key = (path.to_string(), strip_comments);
-        if let Some(&v) = self.l0_hashes.lock().unwrap().get(&key) {
+    fn file_state(&self, path: &str) -> Option<FileState> {
+        let (modified, len) = stamp(path)?;
+        // One that was read right after it was written could have been written again, with the same time stamp.
+        if let Some((s, read)) = self.l0_hashes.lock().unwrap().get(path)
+            && (s.modified, s.len) == (modified, len)
+            && s.is_older_than(*read)
+        {
             self.l0_hash_hits.fetch_add(1, Ordering::Relaxed);
-            return Some(v);
+            return Some(s.clone());
         }
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         let bytes = fs::read(path).ok()?;
-        let res = hash_source_content(&bytes, strip_comments);
-        self.l0_hashes.lock().unwrap().insert(key, res);
-        Some(res)
+        if bytes.len() as u64 != len {
+            return None;
+        }
+        let s = FileState::new(modified, &bytes);
+        self.l0_hashes.lock().unwrap().insert(path.to_string(), (s.clone(), now));
+        Some(s)
+    }
+
+    fn rust_tool(&self, prog: &str, cwd: &str, target: Option<&str>) -> Option<Arc<RustTool>> {
+        // Others wait for the first one, instead of asking too.
+        let mut tools = self.rust_tools.lock().unwrap();
+        let find = || RustTool::find(prog, cwd, target).map(Arc::new);
+        tools.entry(format!("{prog}\0{cwd}\0{target:?}")).or_insert_with(find).clone()
+    }
+
+    fn crate_info(&self, prog: &str, cwd: &str, file: &str) -> Option<Arc<CrateInfo>> {
+        let key = format!("{file}\0{}", self.file_state(file)?.text(Comments::Count));
+        if let Some(i) = self.crates.lock().unwrap().get(&key) {
+            return i.clone();
+        }
+        // It only prints what is in the file.
+        let text = output_of(prog, &["-Zls=root", file], cwd, &[("RUSTC_BOOTSTRAP", "1")]);
+        let info = text.and_then(|t| parse_crate_info(&t)).map(Arc::new);
+        self.crates.lock().unwrap().insert(key, info.clone());
+        info
+    }
+
+    /// Whether all crates that went into a library are known by what is in the key. A crate has the hashes of those that it
+    /// was compiled with, and the compiler takes no others for them.
+    fn knows_all_crates(&self, p: &ParsedCompile, rust: &RustCompile, build_dir: &str, rlib: &[u8]) -> bool {
+        let info = |f: &String| self.crate_info(&p.compiler, build_dir, &resolve_path(build_dir, f));
+        let (Some(own), Some(tool)) = (info(&p.output), self.rust_tool(&p.compiler, build_dir, rust.target.as_deref()))
+        else {
+            return false;
+        };
+        let Some(externs) = rust.externs.iter().map(info).collect::<Option<Vec<_>>>() else { return false };
+        let is_known = |(name, hash): &(String, String)| {
+            tool.libraries.contains(name)
+                || externs.iter().any(|e| e.name == *name && e.hash == *hash || e.deps.iter().any(|d| d.0 == *name && d.1 == *hash))
+        };
+        !own.uses_macros && own.deps.iter().all(is_known) && has_only_its_crate(rlib, &own.name)
     }
 
     fn compiler_stamp(&self, prog: &str) -> String {
@@ -363,46 +973,92 @@ impl CacheSession {
             return s.clone();
         }
         let resolved = program_path(prog);
-        let stamp = if let Ok(meta) = fs::metadata(&resolved) {
-            let mtime = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_secs());
-            format!("{resolved}:{}:{mtime}", meta.len())
-        } else {
-            resolved
+        let stamp = match stamp(&resolved) {
+            Some((modified, len)) => format!("{resolved}:{len}:{}", modified.as_nanos()),
+            None => resolved,
         };
         self.compiler_stamps.lock().unwrap().insert(prog.to_string(), stamp.clone());
         stamp
     }
 
-    fn manifest_key(&self, p: &ParsedCompile, src_hash: u64) -> String {
-        let stamp = self.compiler_stamp(&p.compiler);
-        let mut s = format!(
-            "kmf1|{}|{}|{:016x}|{}\n",
-            p.kind.as_str(),
-            stamp,
-            src_hash,
-            p.ignore_comments
-        );
-        for a in &p.normalized_args {
+    /// The key has the arguments as they are, and with them the paths of the source, the object and the depfile.
+    /// Relative ones mean the same in other build folders, as headers are looked up from the current one.
+    fn manifest_key(&self, p: &ParsedCompile, argv: &[String], build_dir: &str, src: &FileState) -> Option<String> {
+        let source = src.text(p.comments);
+        let compiler = match &p.rust {
+            Some(r) => self.rust_tool(&p.compiler, build_dir, r.target.as_deref())?.stamp.clone(),
+            None => self.compiler_stamp(&p.compiler),
+        };
+        let mut s = format!("kmf5|{}|{compiler}|{source}\0", p.kind.as_str());
+        if p.rust.is_some() {
+            let mut vars: Vec<_> = std::env::vars_os().filter(|(k, _)| k.to_string_lossy().starts_with("RUST")).collect();
+            vars.sort();
+            s.push_str(&format!("{vars:?}\0"));
+        }
+        for a in argv {
             s.push_str(a);
             s.push('\0');
         }
-        for var in ["CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "INCLUDE", "SOURCE_DATE_EPOCH"] {
+        if p.embeds_cwd {
+            s.push_str(&format!("cwd={build_dir}\0"));
+        }
+        for f in &p.extra_inputs {
+            let full = resolve_path(build_dir, f);
+            // GCC also takes a folder with several precompiled ones.
+            if Path::new(&full).is_dir() {
+                return None;
+            }
+            let state = self.file_state(&full).map_or("none".into(), |f| f.text(Comments::Count));
+            s.push_str(&format!("{f}={state}\0"));
+        }
+        for var in [
+            "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH", "OBJCPLUS_INCLUDE_PATH", "INCLUDE",
+            "EXTERNAL_INCLUDE", "CL", "_CL_", "SOURCE_DATE_EPOCH", "GCC_EXEC_PREFIX", "COMPILER_PATH", "SDKROOT",
+            "MACOSX_DEPLOYMENT_TARGET", "CCC_OVERRIDE_OPTIONS", "VCToolsInstallDir", "WindowsSdkDir", "LANG", "LC_ALL",
+            "LC_MESSAGES", "VSLANG",
+        ] {
             if let Ok(v) = std::env::var(var) {
-                s.push_str(var);
-                s.push('=');
-                s.push_str(&v);
-                s.push('\0');
+                s.push_str(&format!("{var}={v}\0"));
             }
         }
-        sha1(&s)
+        Some(sha1(&s))
     }
 
     fn manifest_path(&self, mkey: &str) -> String {
         format!("{}/manifests/{}/{mkey}.json", self.dir, &mkey[..2])
+    }
+
+    /// Restores the object, and the depfile, of an earlier compile whose headers are the same as those here now.
+    fn restore(&self, mpath: &str, build_dir: &str, p: &ParsedCompile, argv: &[String]) -> Option<(String, String)> {
+        let manifest = json::from_str::<Json>(&fs::read_to_string(mpath).ok()?).ok()?;
+        let is_same = |h: &Json| -> Option<bool> {
+            let state = self.file_state(&resolve_path(build_dir, h[0].as_str()?))?;
+            // Those for which comments count were stored with the hash of the whole file.
+            let known = h[1].as_str()?;
+            Some(!state.uncacheable && (state.text(Comments::Count) == known || state.text(p.comments) == known))
+        };
+        for entry in manifest["entries"].as_array()?.iter().rev() {
+            let (Some(blob_key), Some(headers)) = (entry["blob_key"].as_str(), entry["headers"].as_array()) else {
+                continue;
+            };
+            let is_set = |v: &Json| v[0].as_str().is_some_and(|n| env_value(n).as_deref() == v[1].as_str());
+            if headers.iter().all(|h| is_same(h) == Some(true))
+                && entry["env"].as_array().is_some_and(|e| e.iter().all(is_set))
+                && entry["shadows"].as_array().is_some_and(|known| {
+                    let headers: Vec<String> = headers.iter().filter_map(|h| h[0].as_str().map(String::from)).collect();
+                    let is_known = |s: &String| known.iter().any(|k| k.as_str() == Some(s));
+                    shadows_of(p, argv, build_dir, &headers).iter().all(is_known)
+                })
+                && self.cas.restore_bundle(blob_key, build_dir).is_some()
+            {
+                let saved_ms = entry["compile_ms"].as_i64().unwrap_or(0).max(0) as u64;
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                self.time_saved_ms.fetch_add(saved_ms, Ordering::Relaxed);
+                let text = |k: &str| entry[k].as_str().unwrap_or_default().to_string();
+                return Some((text("stdout"), text("stderr")));
+            }
+        }
+        None
     }
 
     /// Executes a compile command in-process with direct-mode manifest + KCAS lookup.
@@ -415,67 +1071,22 @@ impl CacheSession {
         let Classification::Cacheable(parsed) = classify(argv) else {
             return None;
         };
-
-        let src_full = resolve_path(build_dir, &parsed.source);
-        let (src_hash, src_nondet) = self.hash_file_cached(&src_full, parsed.ignore_comments)?;
-        if src_nondet {
+        let build_dir = &absolute(build_dir);
+        let source = self.file_state(&resolve_path(build_dir, &parsed.source))?;
+        if source.uncacheable {
             return None;
         }
-        let mkey = self.manifest_key(&parsed, src_hash);
+        let mkey = self.manifest_key(&parsed, argv, build_dir, &source)?;
         let mpath = self.manifest_path(&mkey);
-
-        // 1. Direct-mode manifest lookup (zero compiler & zero preprocessor spawn!)
-        if let Ok(text) = fs::read_to_string(&mpath) {
-            if let Ok(manifest) = json::from_str::<Json>(&text) {
-                if let Some(entries) = manifest["entries"].as_array() {
-                    for entry in entries {
-                        let Some(blob_key) = entry["blob_key"].as_str() else { continue };
-                        let Some(headers) = entry["headers"].as_array() else { continue };
-                        let mut all_match = true;
-                        let mut dep_paths = Vec::with_capacity(headers.len());
-                        for h in headers {
-                            let Some(hp) = h[0].as_str() else { all_match = false; break };
-                            let Some(expected_hex) = h[1].as_str() else { all_match = false; break };
-                            let Some((cur_hash, nondet)) = self.hash_file_cached(hp, parsed.ignore_comments) else {
-                                all_match = false;
-                                break;
-                            };
-                            if nondet || format!("{cur_hash:016x}") != expected_hex {
-                                all_match = false;
-                                break;
-                            }
-                            dep_paths.push(hp.to_string());
-                        }
-                        if all_match {
-                            if self.cas.restore_bundle(blob_key, build_dir).is_some() {
-                                // Synthesize depfile so executor updates `.kaon_deps` seamlessly.
-                                if let Some(ref df) = parsed.depfile {
-                                    let df_full = resolve_path(build_dir, df);
-                                    let mut dtext = format!("{}: {}", parsed.output, parsed.source);
-                                    for hp in &dep_paths {
-                                        dtext.push_str(" \\\n  ");
-                                        dtext.push_str(&hp.replace(' ', "\\ "));
-                                    }
-                                    dtext.push('\n');
-                                    let _ = fs::write(&df_full, dtext);
-                                }
-                                let saved_ms = entry["compile_ms"].as_i64().unwrap_or(0).max(0) as u64;
-                                self.hits.fetch_add(1, Ordering::Relaxed);
-                                self.time_saved_ms.fetch_add(saved_ms, Ordering::Relaxed);
-                                let stdout = entry["stdout"].as_str().unwrap_or_default().to_string();
-                                let stderr = entry["stderr"].as_str().unwrap_or_default().to_string();
-                                return Some(Ok((0, stdout, stderr, true)));
-                            }
-                        }
-                    }
-                }
-            }
+        if let Some((stdout, stderr)) = self.restore(&mpath, build_dir, &parsed, argv) {
+            return Some(Ok((0, stdout, stderr, true)));
         }
 
-        // 2. Cache miss -> run actual compiler directly, record depfile headers, store in KCAS + manifest.
+        let object = resolve_path(build_dir, &parsed.output);
+        let object_before = stamp(&object);
+        let started = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         let t0 = Instant::now();
-        let prog = program_path(&argv[0]);
-        let out = match Command::new(prog)
+        let out = match Command::new(program_path(&argv[0]))
             .args(&argv[1..])
             .current_dir(build_dir)
             .stdin(Stdio::null())
@@ -492,50 +1103,104 @@ impl CacheSession {
         let stderr = String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n");
         self.misses.fetch_add(1, Ordering::Relaxed);
 
-        if code == 0 {
-            let out_full = resolve_path(build_dir, &parsed.output);
-            if let Ok(obj_bytes) = fs::read(&out_full) {
-                // Collect discovered header dependencies from `.d` depfile (if present).
-                let mut hdr_entries: Vec<(String, u64)> = Vec::new();
-                let mut any_nondet = false;
-                if let Some(ref df) = parsed.depfile {
-                    let df_full = resolve_path(build_dir, df);
-                    if let Ok(dtext) = fs::read_to_string(&df_full) {
-                        for dep in parse_gcc_depfile(&dtext) {
-                            let abs = resolve_path(build_dir, &dep);
-                            if abs == src_full {
-                                continue;
-                            }
-                            if let Some((hh, nd)) = self.hash_file_cached(&abs, parsed.ignore_comments) {
-                                if nd {
-                                    any_nondet = true;
-                                    break;
-                                }
-                                hdr_entries.push((abs, hh));
-                            }
-                        }
-                    }
+        // Nothing is stored for a compile that left the old object as it was.
+        if code == 0
+            && stamp(&object) != object_before
+            && let Some(mut result) = self.result_of(&parsed, build_dir, &source, started, (&stdout, &stderr))
+        {
+            let headers: Vec<String> = result.headers.iter().map(|(h, _)| h.clone()).collect();
+            let there = shadows_of(&parsed, argv, build_dir, &headers);
+            result.shadows = shadow::seen_by(build_dir, started.as_nanos() as u64, there);
+            // An input that is read before the compiler could still have been changed until now.
+            if self.manifest_key(&parsed, argv, build_dir, &source).as_ref() == Some(&mkey) {
+                let mut seed = format!("{mkey}|{:?}|{:?}|", result.env, result.shadows);
+                for (path, state) in &result.headers {
+                    seed.push_str(&format!("{path}:{state};"));
                 }
-                if !any_nondet {
-                    let mut blob_seed = format!("{mkey}|");
-                    for (hp, hh) in &hdr_entries {
-                        blob_seed.push_str(&format!("{hp}:{hh:016x};"));
-                    }
-                    let blob_key = sha1(&blob_seed);
-                    if self.cas.put_bundle(&blob_key, &[(parsed.output.clone(), obj_bytes)]).is_ok() {
-                        let _ = self.append_manifest(&mpath, &blob_key, &hdr_entries, compile_ms, &stdout, &stderr);
-                    }
+                let blob_key = sha1(&seed);
+                if self.cas.put_bundle(&blob_key, build_dir, &result.files).is_ok() {
+                    let _ = self.append_manifest(&mpath, &blob_key, &result, compile_ms, &stdout, &stderr);
                 }
             }
         }
         Some(Ok((code, stdout, stderr, false)))
     }
 
+    /// None if it can't be stored.
+    fn result_of(
+        &self,
+        p: &ParsedCompile,
+        build_dir: &str,
+        source: &FileState,
+        started: Duration,
+        (stdout, stderr): (&str, &str),
+    ) -> Option<Stored> {
+        let mut files = vec![(p.output.clone(), fs::read(resolve_path(build_dir, &p.output)).ok()?)];
+        let mut env = Vec::new();
+        if let Some(rust) = &p.rust {
+            if !self.knows_all_crates(p, rust, build_dir, &files[0].1) {
+                return None;
+            }
+            if let Some(m) = &rust.metadata {
+                files.push((m.clone(), fs::read(resolve_path(build_dir, m)).ok()?));
+            }
+        }
+        let src_full = resolve_path(build_dir, &p.source);
+        // Those in the key have their hash there, from before and after the compiler ran.
+        let in_key: Vec<String> = p.extra_inputs.iter().map(|f| resolve_path(build_dir, f)).collect();
+        let found = match &p.depfile {
+            Some(d) => {
+                let bytes = fs::read(resolve_path(build_dir, d)).ok()?;
+                let text = std::str::from_utf8(&bytes).ok()?;
+                let found = parse_gcc_depfile(text);
+                env = depfile_env(text);
+                // Every depfile starts with the source. Without it, this one isn't what it should be.
+                if !found.iter().any(|f| resolve_path(build_dir, f) == src_full) {
+                    return None;
+                }
+                files.push((d.clone(), bytes));
+                found
+            }
+            // Without any, the messages may just be in another language.
+            None => Some(parse_show_includes(stdout)).filter(|f| !f.is_empty())?,
+        };
+        if self.file_state(&src_full)? != *source || !source.is_older_than(started) {
+            return None;
+        }
+        let mut states = Vec::with_capacity(found.len() + 1);
+        for h in found {
+            let full = resolve_path(build_dir, &h);
+            if full == src_full || in_key.contains(&full) {
+                continue;
+            }
+            let state = self.file_state(&full)?;
+            if state.uncacheable || !state.is_older_than(started) {
+                return None;
+            }
+            states.push((h, state));
+        }
+        // Messages show lines of the source, with their comments.
+        let comments_count = !stdout.trim().is_empty()
+            || !stderr.trim().is_empty()
+            || source.embeds
+            || states.iter().any(|(_, s)| s.embeds)
+            || p.debug && has_checksum(&files[0].1, &fs::read(&src_full).ok()?);
+        let comments = if comments_count {
+            // The key only has the code of the source.
+            states.push((p.source.clone(), source.clone()));
+            Comments::Count
+        } else {
+            p.comments
+        };
+        let headers = states.into_iter().map(|(h, s)| (h, s.text(comments))).collect();
+        Some(Stored { headers, files, env, shadows: Vec::new() })
+    }
+
     fn append_manifest(
         &self,
         mpath: &str,
         blob_key: &str,
-        headers: &[(String, u64)],
+        result: &Stored,
         compile_ms: u64,
         stdout: &str,
         stderr: &str,
@@ -546,13 +1211,17 @@ impl CacheSession {
             .and_then(|j| j["entries"].as_array().cloned())
             .unwrap_or_default();
         entries.retain(|e| e["blob_key"].as_str() != Some(blob_key));
-        let hdr_json: Vec<Json> = headers
-            .iter()
-            .map(|(p, h)| json!([p.clone(), format!("{h:016x}")]))
-            .collect();
+        let hdr_json: Vec<Json> = result.headers.iter().map(|(p, h)| json!([p.clone(), h.clone()])).collect();
+        // A variable that isn't set has no value.
+        let env = result.env.iter().map(|(n, v)| match v {
+            Some(v) => json!([n.clone(), v.clone()]),
+            None => json!([n.clone()]),
+        });
         entries.push(json!({
             "blob_key": blob_key,
             "headers": hdr_json,
+            "env": env.collect::<Vec<Json>>(),
+            "shadows": result.shadows.iter().map(|s| json!(s.clone())).collect::<Vec<Json>>(),
             "compile_ms": compile_ms as i64,
             "stdout": stdout,
             "stderr": stderr,
@@ -566,7 +1235,7 @@ impl CacheSession {
             mkdir(parent)?;
         }
         let tmp = format!("{mpath}.tmp.{}", std::process::id());
-        let body = json!({"version": 1, "entries": entries}).to_string();
+        let body = json!({"version": 2, "entries": entries}).to_string();
         fs::write(&tmp, body).map_err(|e| format!("manifest write: {e}"))?;
         let _ = fs::rename(&tmp, mpath);
         let _ = fs::remove_file(&tmp);
@@ -682,9 +1351,8 @@ pub fn cache_cmd(args: &[String]) -> Result<u8, String> {
                     println!("  Compiler:          {}", p.compiler);
                     println!("  Source:            {}", p.source);
                     println!("  Output:            {}", p.output);
-                    println!("  Depfile:           {}", p.depfile.as_deref().unwrap_or("(none)"));
-                    println!("  Debug info:        {}", if p.has_debug_info { "yes" } else { "no" });
-                    println!("  Comment-stripping: {}", if p.ignore_comments { "active" } else { "off" });
+                    println!("  Headers from:      {}", p.depfile.as_deref().unwrap_or("/showIncludes"));
+                    println!("  Shared between build folders: {}", if p.embeds_cwd { "no" } else { "yes" });
                     Ok(0)
                 }
                 Classification::Passthrough(reason) => {
@@ -812,38 +1480,547 @@ pub fn cache_cmd(args: &[String]) -> Result<u8, String> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn comment_stripping_keeps_hash_identical_across_comment_edits() {
-        let a = b"int f() {\n  // first comment\n  return 42;\n}\n";
-        let b = b"int f() {\n  // totally different comment!\n  return 42;\n}\n";
-        let (ha, na) = hash_source_content(a, true);
-        let (hb, nb) = hash_source_content(b, true);
-        assert!(!na && !nb);
-        assert_eq!(ha, hb);
+    fn argv(cmd: &str) -> Vec<String> {
+        cmd.split_whitespace().map(String::from).collect()
+    }
 
-        let c = b"const char* d = __DATE__;\n";
-        let (_, nc) = hash_source_content(c, true);
-        assert!(nc);
+    fn cacheable(cmd: &str) -> bool {
+        matches!(classify(&argv(cmd)), Classification::Cacheable(_))
+    }
+
+    /// A folder for one test, with a cache in it. Every compile has a new session, as every build has.
+    struct Lab(String);
+
+    impl Lab {
+        /// None without the compiler.
+        fn new(name: &str, compiler: &str) -> Option<Self> {
+            crate::util::which(compiler)?;
+            let dir = std::env::temp_dir().join(format!("kaon-lithify-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            Some(Self(slashes(&dir.to_string_lossy())))
+        }
+
+        fn write(&self, file: &str, text: &str) {
+            let p = format!("{}/{file}", self.0);
+            fs::create_dir_all(dirname(&p)).unwrap();
+            fs::write(p, text).unwrap();
+        }
+
+        /// Compiles in a folder, and returns whether it was a hit.
+        fn run(&self, folder: &str, cmd: &str) -> bool {
+            // What was just written isn't stored.
+            std::thread::sleep(Duration::from_millis(40));
+            let s = CacheSession::new(Some(format!("{}/cache", self.0)));
+            let (code, _, stderr, hit) = s.try_execute(&format!("{}/{folder}", self.0), &argv(cmd)).unwrap().unwrap();
+            assert_eq!(code, 0, "{stderr}");
+            hit
+        }
+
+        fn object_has(&self, file: &str, text: &str) -> bool {
+            fs::read(format!("{}/{file}", self.0)).unwrap().windows(text.len()).any(|w| w == text.as_bytes())
+        }
+    }
+
+    impl Drop for Lab {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const CC: &str = "clang -c m.c -MD -MF m.d -o m.o";
+
+    #[test]
+    fn classifies_what_is_safe() {
+        let Classification::Cacheable(p) = classify(&argv("clang++ -O2 -MD -MQ foo.o -MF foo.o.d -o foo.o -c foo.cpp"))
+        else {
+            panic!("not cacheable");
+        };
+        assert_eq!((p.kind, p.source.as_str(), p.output.as_str()), (CompilerKind::Clang, "foo.cpp", "foo.o"));
+        assert_eq!(p.depfile.as_deref(), Some("foo.o.d"));
+        assert!(!p.embeds_cwd);
+
+        for cmd in [
+            "x86_64-w64-mingw32-gcc -g -c a.c -o a.o -MD -MF a.d",
+            "clang-23 -include-pch x.pch -c a.cpp -oa.o -MD -MFa.d",
+            "cl /nologo /EHsc /O2 /showIncludes /c a.cpp /Foa.obj",
+            "clang-cl -showIncludes -c a.cpp /Fo:a.obj",
+        ] {
+            assert!(cacheable(cmd), "{cmd}");
+        }
+        for cmd in [
+            "clang++ foo.o -o app.exe",
+            // No headers, or not all of them.
+            "clang -c a.c -o a.o",
+            "clang -c a.c -o a.o -MF a.d",
+            "clang -c a.c -o a.o -MD",
+            "clang -c a.c -o a.o -MMD -MF a.d",
+            "clang-cl /c a.c /Foa.obj",
+            "cl /c a.c /Foa.obj /showIncludes:user",
+            // Other files.
+            "clang++ -c a.cpp -o a.o -MD -MF a.d -fmodule-file=m=m.pcm",
+            "clang++ -c a.cpp -o a.o -MD -MF a.d -fprofile-use=x.profdata",
+            "gcc -c a.c -o a.o -MD -MF a.d --coverage",
+            "gcc -c a.c -o a.o -MD -MF a.d -gsplit-dwarf",
+            "cl /c a.c /Foa.obj /showIncludes /Zi",
+            "clang -c a.S -o a.o -MD -MF a.d",
+            "clang -x c++-header -c a.cpp -o a.pch -MD -MF a.d",
+            "clang -c a.c b.c -o a.o -MD -MF a.d",
+            "clang-tidy -c a.c -o a.o -MD -MF a.d",
+            "rustc --extern l=libl.rlib m.rs --emit=dep-info=m.d --emit=link -o m.exe",
+            "nvcc -c a.cu -o a.o -MD -MF a.d",
+        ] {
+            assert!(!cacheable(cmd), "{cmd}");
+        }
+    }
+
+    impl Lab {
+        /// Runs a command without the cache.
+        fn compile(&self, cmd: &str) {
+            let argv = argv(cmd);
+            let out = Command::new(program_path(&argv[0])).args(&argv[1..]).current_dir(&self.0).output().unwrap();
+            assert!(out.status.success(), "{cmd}: {}", String::from_utf8_lossy(&out.stderr));
+        }
+
+        /// Whether each was a hit, and that it is what the compiler makes.
+        fn runs(&self, cmds: &[(&str, &str)]) -> Vec<bool> {
+            let run = |(cmd, output): &(&str, &str)| {
+                let hit = self.run("", cmd);
+                let read = || fs::read(format!("{}/{output}", self.0)).unwrap();
+                let from_cache = read();
+                self.compile(cmd);
+                assert!(read() == from_cache, "the compiler makes something else: {cmd}");
+                hit
+            };
+            cmds.iter().map(run).collect()
+        }
     }
 
     #[test]
-    fn classifies_clang_gcc_rustc_and_passthroughs() {
-        let cc: Vec<String> = ["clang++", "-O2", "-c", "foo.cpp", "-o", "foo.o", "-MF", "foo.o.d"]
-            .into_iter()
-            .map(String::from)
-            .collect();
-        match classify(&cc) {
-            Classification::Cacheable(p) => {
-                assert_eq!(p.kind, CompilerKind::Clang);
-                assert_eq!(p.source, "foo.cpp");
-                assert_eq!(p.output, "foo.o");
-                assert_eq!(p.depfile.as_deref(), Some("foo.o.d"));
-                assert!(p.ignore_comments);
-            }
-            other => panic!("expected Cacheable, got {other:?}"),
+    fn modules_with_all_that_they_import() {
+        let Some(lab) = Lab::new("modules", "clang++") else { return };
+        let low = "-fmodule-file=low=low.pcm -fmodule-file-deps";
+        let both = format!("-fmodule-file=mid=mid.pcm {low}");
+        let pcm = |n: &str, m: &str| format!("clang++ -std=c++20 -x c++-module --precompile {m} -MD -MF {n}.d -o {n}.pcm {n}.cppm");
+        let (a, b) = (pcm("low", ""), pcm("mid", low));
+        let c = format!("clang++ -std=c++20 {both} -MD -MF main.d -o main.o -c main.cpp");
+        let d = format!("clang++ -std=c++20 {low} -MD -MF mid.o.d -o mid.o -c mid.cppm");
+        let all = [(a.as_str(), "low.pcm"), (b.as_str(), "mid.pcm"), (c.as_str(), "main.o"), (d.as_str(), "mid.o")];
+        lab.write("low.h", "#define LOW 1\n");
+        lab.write("low.cppm", "module;\n#include \"low.h\"\nexport module low;\nexport inline int low() { return LOW; }\n");
+        lab.write("mid.cppm", "export module mid;\nimport low;\nexport inline int mid() { return low(); }\n");
+        lab.write("main.cpp", "import mid;\nint main() { return mid(); }\n");
+        assert_eq!(lab.runs(&all), [false; 4]);
+        assert_eq!(lab.runs(&all), [true; 4]);
+        // Only the header of the module that `main` doesn't name.
+        lab.write("low.h", "#define LOW 2\n");
+        assert_eq!(lab.runs(&all), [false; 4]);
+        lab.write("low.h", "#define LOW 1\n");
+        assert_eq!(lab.runs(&all), [true; 4]);
+        lab.write("main.cpp", "import mid; // a comment\nint main() { return mid(); }\n");
+        assert_eq!(lab.runs(&all), [true; 4]);
+
+        assert!(!cacheable("clang++ -std=c++20 -fmodule-file=m=m.pcm -MD -MF a.d -o a.o -c a.cpp"));
+        assert!(!cacheable("clang++ -std=c++20 -fmodule-file=m.pcm -fmodule-file-deps -MD -MF a.d -o a.o -c a.cpp"));
+        assert!(!cacheable("clang++ -std=c++20 -x c++-header --precompile -MD -MF a.d -o a.pch a.h"));
+    }
+
+    fn rlib(name: &str, more: &str) -> String {
+        format!("rustc --edition=2021 --crate-name {name} --crate-type rlib --emit dep-info={name}.d --emit link=lib{name}.rlib {more} {name}.rs")
+    }
+
+    #[test]
+    fn crates_with_all_that_they_use() {
+        let Some(lab) = Lab::new("crates", "rustc") else { return };
+        let (low, mid) = (rlib("low", ""), rlib("mid", "--extern low=liblow.rlib -L."));
+        let all = [(low.as_str(), "liblow.rlib"), (mid.as_str(), "libmid.rlib")];
+        lab.write("low.rs", "mod part;\npub fn low() -> String { part::part() }\n");
+        lab.write("part.rs", "#[inline] pub fn part() -> String { include_str!(\"text.txt\").to_string() }\n");
+        lab.write("text.txt", "one");
+        lab.write("mid.rs", "pub fn mid() -> String { low::low() }\n");
+        assert_eq!(lab.runs(&all), [false; 2]);
+        assert_eq!(lab.runs(&all), [true; 2]);
+        for (file, old, new) in [
+            ("text.txt", "one", "two"),
+            ("part.rs", "#[inline] pub fn part() -> String { include_str!(\"text.txt\").to_string() }\n", "pub fn part() -> String { String::new() }\n"),
+        ] {
+            lab.write(file, new);
+            assert_eq!(lab.runs(&all), [false; 2], "{file}");
+            lab.write(file, old);
+            assert_eq!(lab.runs(&all), [true; 2], "{file}");
         }
 
-        let link: Vec<String> = ["clang++", "foo.o", "-o", "app.exe"].into_iter().map(String::from).collect();
-        assert!(matches!(classify(&link), Classification::Passthrough(_)));
+        // A crate that only the source names.
+        lab.write("ext.rs", "extern crate low;\npub fn ext() -> String { low::low() }\n");
+        let ext = rlib("ext", "-L.");
+        assert_eq!(lab.runs(&[(&ext, "libext.rlib"), (&ext, "libext.rlib")]), [false; 2]);
+
+        // A macro that runs, from a crate that names it for others.
+        let dll = format!("{}mac{}", std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX);
+        lab.write("mac.rs", "extern crate proc_macro;\nuse proc_macro::TokenStream;\n#[proc_macro]\npub fn seven(_: TokenStream) -> TokenStream { \"7\".parse().unwrap() }\n");
+        lab.write("again.rs", "pub use mac::seven;\n");
+        lab.write("uses.rs", "pub fn uses() -> i32 { again::seven!() }\n");
+        lab.compile(&format!("rustc --edition=2021 --crate-name mac --crate-type proc-macro -o {dll} mac.rs"));
+        let again = rlib("again", &format!("--extern mac={dll}"));
+        assert!(!cacheable(&again));
+        lab.compile(&again);
+        let uses = rlib("uses", "--extern again=libagain.rlib -L.");
+        assert!(cacheable(&uses));
+        assert_eq!(lab.runs(&[(&uses, "libuses.rlib"), (&uses, "libuses.rlib")]), [false; 2]);
+
+        // A C library that goes into the crate.
+        if crate::util::which("clang").is_some() && crate::util::which("llvm-ar").is_some() {
+            lab.write("c.c", "int c(void) { return 1; }\n");
+            lab.compile("clang -c c.c -o c.o");
+            lab.compile("llvm-ar rcs libnative.a c.o");
+            let link = "#[link(name = \"libnative.a\", kind = \"static\", modifiers = \"+verbatim\")]";
+            lab.write("has.rs", &format!("{link}\nextern \"C\" {{ fn c() -> i32; }}\npub fn has() -> i32 {{ unsafe {{ c() }} }}\n"));
+            let has = rlib("has", "-L.");
+            assert_eq!(lab.runs(&[(&has, "libhas.rlib"), (&has, "libhas.rlib")]), [false; 2]);
+        }
+    }
+
+    #[test]
+    fn rust_options_that_are_safe() {
+        let ok = "--crate-type rlib --emit=dep-info=a.d,link=liba.rlib a.rs";
+        for more in ["", "-g -O -Copt-level=3 -C codegen-units=1", "--cfg x --extern b=libb.rlib -Ldependency=x -Dwarnings"] {
+            assert!(cacheable(&format!("rustc {more} {ok}")), "{more}");
+        }
+        for more in [
+            "-C incremental=x", "-Ctarget-cpu=native", "-C profile-use=x", "-Zx", "--sysroot x", "--extern b", "--test",
+            "--extern m=m.dll", "--extern m=libm.so", "--target x.json", "--out-dir x", "b.rs", "--crate-type bin", "-v",
+            "-C save-temps", "-C llvm-args=x", "--emit asm=a.s", "--emit metadata", "-",
+        ] {
+            // The type counts that comes last.
+            assert!(!cacheable(&format!("rustc {ok} {more}")), "{more}");
+        }
+        assert!(!cacheable("rustc --crate-type rlib --emit=link=liba.rlib a.rs"));
+    }
+
+    #[test]
+    fn unexpected_crate_info_is_refused() {
+        let text = "Crate info:\nname mid\nhash 26 stable_crate_id StableCrateId(1)\nproc_macro false\n=External Dependencies=\n\
+                    1 std-3c hash c3 host_hash None kind Unconditional public\n2 low hash eb host_hash None kind Unconditional public\n\n";
+        let i = parse_crate_info(text).unwrap();
+        assert_eq!((i.name.as_str(), i.hash.as_str(), i.uses_macros), ("mid", "26", false));
+        assert_eq!(i.deps[1], ("low".to_string(), "eb".to_string()));
+        assert!(parse_crate_info(&text.replacen("Unconditional", "MacrosOnly", 1)).unwrap().uses_macros);
+        for (a, b) in [("=External", "=Other"), ("low hash", "low svh"), ("kind", "sort"), ("proc_macro false\n", "")] {
+            assert!(parse_crate_info(&text.replace(a, b)).is_none(), "{a}");
+        }
+    }
+
+    fn code(text: &str) -> Option<(String, bool)> {
+        code_of(text.as_bytes()).map(|c| (String::from_utf8(c.text).unwrap(), c.needs_cxx))
+    }
+
+    #[test]
+    fn edits_in_comments_are_the_same_code() {
+        for (a, b) in [
+            ("int a; // one\n", "int a; // two, it's \"longer\"\n"),
+            ("int a; // one\n", "int a;\n"),
+            ("// año\nint a;\n", "// €\nint a;\n"),
+            ("/* a\n b */\nint a;\n", "/* longer\n than that */\nint a;\n"),
+            ("f(/* a */ 1);\n", "f(/* b */ 1);\n"),
+            ("int a; /* a */ // b\r\nint b;\r\n", "int a;\nint b;\n"),
+            ("auto s = R\"x(//)\" /* )x\"; // a\n", "auto s = R\"x(//)\" /* )x\"; // b\n"),
+            ("int n = 1'000; // a\n", "int n = 1'000; // b\n"),
+            ("#include <a> // a > b\n", "#include <a> // it's\n"),
+            ("#define A a \\\n  /* a */ b\n", "#define A a \\\n  /* b */ b\n"),
+        ] {
+            assert!(code(a).is_some() && code(a) == code(b), "{a:?} {:?}\n{b:?} {:?}", code(a), code(b));
+        }
+    }
+
+    #[test]
+    fn edits_of_code_are_not_taken_for_comments() {
+        for (a, b) in [
+            // Not in comments.
+            ("s = \"http://a\";\n", "s = \"http://b\";\n"),
+            ("int n = 1'000; s = \"http://a\"; t = \"it's\";\n", "int n = 1'000; s = \"http://b\"; t = \"it's\";\n"),
+            ("s = R\"(\"//a)\";\n", "s = R\"(\"//b)\";\n"),
+            ("s = u8R\"x()\" /*a*/)x\";\n", "s = u8R\"x()\" /*b*/)x\";\n"),
+            ("c = '\"'; s = \"//a\";\n", "c = '\"'; s = \"//b\";\n"),
+            ("s = \"\\\\\"; t = \"//a\";\n", "s = \"\\\\\"; t = \"//b\";\n"),
+            ("s = \"a\\\n//a\";\n", "s = \"a\\\n//b\";\n"),
+            ("#include <a//b.h>\n", "#include <a//c.h>\n"),
+            ("/* http://x */ a;\n", "/* http://x */ b;\n"),
+            ("a = b //* c */ 2\n;\n", "a = b //* c */ 2\n+1;\n"),
+            // Compilers don't agree, or it is in the middle of a token.
+            ("/\\\n/ a\n", "/\\\n/ b\n"),
+            ("// a \\ \nint a;\n", "// a \\ \nint b;\n"),
+            ("// a ??/\nint a;\n", "// a ??/\nint b;\n"),
+            ("#error don't // a\n", "#error don't // b\n"),
+            // The comment goes on.
+            ("// a \\\n b\n", "// a \\\n c\n"),
+            ("// a \\\n int a;\n", "// a\n int a;\n"),
+            // Another place.
+            ("/* a */ int a;\n", "/* aa */ int a;\n"),
+            ("/* a\n */ int a;\n", "/* a */ int a;\n"),
+            ("// a\nint a;\n", "// a\n//b\nint a;\n"),
+            // The line end in a comment doesn't end the directive.
+            ("#define A /*\n*/ b\n", "#define A\n   b\n"),
+            // Warnings.
+            ("/* fallthrough */\n", "/* */\n"),
+            ("/* /* */\n", "/*    */\n"),
+            ("// \u{202e}\n", "//\n"),
+            ("a/**/b\n", "ab\n"),
+        ] {
+            let same = code(a).is_some() && code(a) == code(b);
+            assert!(!same, "{a:?} {b:?}: {:?}", code(a));
+        }
+        for text in ["s = R\"(a)\";\n", "n = 1'0;\n"] {
+            let s = FileState::new(Duration::ZERO, text.as_bytes());
+            assert!(s.text(Comments::SkipInCxx).starts_with("code-") && !s.text(Comments::SkipInC).starts_with("code-"));
+        }
+        assert_eq!(code("s = \"a\"R\"(b)\";\n"), None);
+    }
+
+    #[test]
+    fn options_that_make_comments_count() {
+        for (cmd, comments) in [
+            ("clang++ -c a.cpp", Comments::SkipInCxx),
+            ("clang++ -std=c++23 -g -Wall -Wextra -c a.cpp", Comments::SkipInCxx),
+            ("clang++ -std=gnu++11 -c a.cpp", Comments::SkipInC),
+            ("clang -std=c17 -c a.c", Comments::SkipInC),
+            ("clang -x c++ -c a.c", Comments::SkipInCxx),
+            ("clang -x c -c a.cpp", Comments::SkipInC),
+            ("clang -std=c90 -c a.c", Comments::Count),
+            ("clang++ -Wdocumentation -c a.cpp", Comments::Count),
+            ("clang++ -flto -c a.cpp", Comments::Count),
+        ] {
+            let Classification::Cacheable(p) = classify(&argv(&format!("{cmd} -o a.o -MD -MF a.d"))) else {
+                panic!("{cmd}");
+            };
+            assert_eq!(p.comments, comments, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn md5_as_specified() {
+        let hex = |s: &str| md5(s.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>();
+        assert_eq!(hex(""), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(hex("abc"), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(hex(&"1234567890".repeat(8)), "57edf4a22be3c955ac49da2e2107b67a");
+        // Each length of the padding.
+        for n in 50..70 {
+            assert_ne!(hex(&"a".repeat(n)), hex(&"a".repeat(n + 1)));
+        }
+    }
+
+    /// A hit after an edit in a comment has to be what the compiler makes from the edited source.
+    #[test]
+    fn comments_that_get_into_objects_count() {
+        let Some(lab) = Lab::new("comments", "clang++") else { return };
+        let source = |c: &str, code: &str| {
+            format!("// {c}\n#include \"m.h\"\nint f(int a) {{ // {c}\n  return a / h() + __LINE__{code}; /* {c} */\n}}\n")
+        };
+        let header = |c: &str| format!("/* {c}\n * {c} */\ninline int h() {{ return 2; }} // {c}\n");
+        // Clang only writes CodeView into objects for Windows.
+        let codeview = ("-g -gcodeview", !cfg!(windows));
+        for (options, hits) in [("-O2", true), ("-O2 -g -gdwarf-4", true), ("-g -gdwarf-5", false), codeview] {
+            let cmd = format!("clang++ {options} -c m.cpp -MD -MF m.d -o m.o");
+            let object = || fs::read(format!("{}/m.o", lab.0)).unwrap();
+            lab.write("m.cpp", &source("one", ""));
+            lab.write("m.h", &header("one"));
+            assert!(!lab.run("", &cmd), "{options}");
+            assert!(lab.run("", &cmd), "{options}");
+            for (cpp, h) in [("another one", "one"), ("another one", "http://\"two")] {
+                lab.write("m.cpp", &source(cpp, ""));
+                lab.write("m.h", &header(h));
+                assert_eq!(lab.run("", &cmd), hits, "{options}");
+                let from_cache = object();
+                let argv = argv(&cmd);
+                assert!(Command::new(program_path(&argv[0])).args(&argv[1..]).current_dir(&lab.0).status().unwrap().success());
+                assert!(object() == from_cache, "{options}: the compiler makes another object");
+            }
+            lab.write("m.cpp", &source("another one", " + 1"));
+            assert!(!lab.run("", &cmd), "{options}");
+        }
+        // The message shows the line, with its comment.
+        let cmd = "clang++ -Wall -c w.cpp -MD -MF w.d -o w.o";
+        for (text, hit) in [("int f() { int a; return 0; } // a\n", false), ("int f() { int a; return 0; } // b\n", false)] {
+            lab.write("w.cpp", text);
+            assert_eq!(lab.run("", cmd), hit);
+            assert!(lab.run("", cmd));
+        }
+    }
+
+    /// Compares with what Clang takes for comments, in the folders of KAON_CPP_CORPUS, separated by `;`.
+    #[test]
+    #[ignore = "needs a folder with sources"]
+    fn finds_the_comments_that_clang_finds() {
+        let Ok(folders) = std::env::var("KAON_CPP_CORPUS") else { return };
+        let mut folders: Vec<_> = folders.split(';').map(std::path::PathBuf::from).collect();
+        let mut files = Vec::new();
+        while let Some(d) = folders.pop() {
+            for e in fs::read_dir(d).unwrap().flatten() {
+                match e.file_type().unwrap().is_dir() {
+                    true => folders.push(e.path()),
+                    false if e.metadata().unwrap().len() < 300_000 => files.push(e.path()),
+                    false => {}
+                }
+            }
+        }
+        // A sample that is spread over all of them.
+        files.sort_by_cached_key(|p| fnv1a_64(p.to_string_lossy().as_bytes()));
+        files.truncate(std::env::var("KAON_CPP_FILES").ok().and_then(|n| n.parse().ok()).unwrap_or(600));
+        let dir = std::env::temp_dir().join(format!("kaon-lexer-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let tokens = |path: &Path| -> Vec<String> {
+            let mut c = Command::new(program_path("clang"));
+            c.args(["-cc1", "-x", "c++", "-std=c++23", "-dump-raw-tokens"]).arg(path);
+            let out = c.output().unwrap();
+            let text = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
+            let is_code = |l: &&str| l.contains("Loc=<") && !l.starts_with("comment") && !l.starts_with("unknown");
+            let place = |l: &str| {
+                let (token, at) = l.rsplit_once("Loc=<").unwrap();
+                let mut at = at.split('>').next().unwrap().rsplitn(3, ':');
+                let (col, line) = (at.next().unwrap(), at.next().unwrap());
+                format!("{line}:{col} {}", token.trim_end())
+            };
+            text.lines().filter(is_code).map(place).collect()
+        };
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let (compared, unsure) = (AtomicU64::new(0), AtomicU64::new(0));
+        std::thread::scope(|s| {
+            for t in 0..8 {
+                let (files, dir, next, tokens, compared, unsure) = (&files, &dir, &next, &tokens, &compared, &unsure);
+                s.spawn(move || {
+                    while let Some(f) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        let Some(code) = code_of(&fs::read(f).unwrap()) else {
+                            unsure.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        };
+                        let text: Vec<u8> = code.text.iter().map(|c| if *c == 1 { b'\n' } else { *c }).collect();
+                        let without = dir.join(format!("{t}.cpp"));
+                        fs::write(&without, text).unwrap();
+                        let (a, b) = (tokens(f), tokens(&without));
+                        if let Some((a, b)) = a.iter().zip(&b).find(|(a, b)| a != b) {
+                            panic!("{}: {a} is {b}", f.display());
+                        }
+                        assert_eq!(a.len(), b.len(), "{}", f.display());
+                        compared.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        let _ = fs::remove_dir_all(&dir);
+        println!("{} files are the same, {} count as they are", compared.into_inner(), unsure.into_inner());
+    }
+
+    #[test]
+    fn time_and_assembler_files_are_not_cached() {
+        for text in ["int t = sizeof __TIMESTAMP__;", "asm(\".incbin \\\"x\\\"\");"] {
+            assert!(reads_more_than_text(text.as_bytes()), "{text}");
+        }
+        assert!(!reads_more_than_text(b"int __TIM = 1.5; // __DATE_"));
+    }
+
+    #[test]
+    fn hits_only_with_the_same_headers() {
+        let Some(l) = Lab::new("headers", "clang") else { return };
+        for (dir, v) in [("a", "one"), ("b", "two")] {
+            l.write(&format!("{dir}/m.c"), "#include \"v.h\"\nconst char *v = V;\n");
+            l.write(&format!("{dir}/v.h"), &format!("#define V \"value-{v}\"\n"));
+        }
+        assert!(!l.run("a", CC));
+        assert!(l.run("a", CC));
+        // Another project, whose source and arguments are the same, but not its header.
+        assert!(!l.run("b", CC));
+        assert!(l.object_has("b/m.o", "value-two") && !l.object_has("b/m.o", "value-one"));
+
+        // A header that changes, and one that changes back.
+        l.write("a/v.h", "#define V \"value-new\"\n");
+        assert!(!l.run("a", CC));
+        assert!(l.object_has("a/m.o", "value-new"));
+        l.write("a/v.h", "#define V \"value-one\"\n");
+        fs::remove_file(format!("{}/a/m.d", l.0)).unwrap();
+        assert!(l.run("a", CC));
+        assert!(l.object_has("a/m.o", "value-one"));
+        assert!(fs::read_to_string(format!("{}/a/m.d", l.0)).unwrap().contains("v.h"));
+
+        // All the same in another folder. With debug information, the object has its path.
+        l.write("c/m.c", "#include \"v.h\"\nconst char *v = V;\n");
+        l.write("c/v.h", "#define V \"value-one\"\n");
+        assert!(l.run("c", CC));
+        let debug = format!("{CC} -g");
+        assert!(!l.run("a", &debug) && l.run("a", &debug) && !l.run("c", &debug));
+    }
+
+    #[test]
+    fn every_edit_of_a_string_counts() {
+        let Some(l) = Lab::new("strings", "clang++") else { return };
+        let cmd = "clang++ -std=c++20 -c m.cpp -MD -MF m.d -o m.o";
+        for (i, text) in [
+            "int n = 1'000; const char *a = \"it's\"; const char *s = \"http://@\";\n",
+            "const char *s = R\"(say \"http://@)\";\n",
+            "/* http://x */ const char *s = \"@\";\n",
+        ]
+        .iter()
+        .enumerate()
+        {
+            for v in ["old", "new"] {
+                l.write(&format!("{i}/m.cpp"), &text.replace('@', v));
+                assert!(!l.run(&i.to_string(), cmd), "{text}");
+                assert!(l.object_has(&format!("{i}/m.o"), v), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn each_output_is_written() {
+        let Some(l) = Lab::new("outputs", "clang") else { return };
+        l.write("p/m.c", "int f(void) { return 1; }\n");
+        for out in ["one.o", "two.o", "one.o"] {
+            let _ = fs::remove_file(format!("{}/p/{out}", l.0));
+            l.run("p", &format!("clang -c m.c -MD -MF m.d -o {out}"));
+            assert!(Path::new(&format!("{}/p/{out}", l.0)).is_file(), "{out}");
+        }
+    }
+
+    #[test]
+    fn precompiled_headers_count() {
+        let Some(l) = Lab::new("pch", "clang++") else { return };
+        l.write("p/m.cpp", "const char *v = V;\n");
+        for v in ["old", "new"] {
+            l.write("p/h.h", &format!("#define V \"value-{v}\"\n"));
+            let pch = Command::new(program_path("clang++"))
+                .args(["-x", "c++-header", "-c", "h.h", "-o", "h.pch"])
+                .current_dir(format!("{}/p", l.0))
+                .status();
+            assert!(pch.unwrap().success());
+            assert!(!l.run("p", "clang++ -include-pch h.pch -c m.cpp -MD -MF m.d -o m.o"));
+            assert!(l.object_has("p/m.o", &format!("value-{v}")));
+        }
+    }
+
+    #[test]
+    fn msvc_headers_come_from_show_includes() {
+        assert_eq!(parse_show_includes("m.c\nNote: including file:  .\\b.h\nNote: including file: C:\\x\\a.h\n").len(), 2);
+        let Some(l) = Lab::new("msvc", "clang-cl") else { return };
+        let cmd = "clang-cl /c m.c /showIncludes /Fom.obj";
+        l.write("p/m.c", "#include \"v.h\"\nconst char *v = V;\n");
+        for v in ["old", "new"] {
+            l.write("p/v.h", &format!("#define V \"value-{v}\"\n"));
+            assert!(!l.run("p", cmd));
+            assert!(l.object_has("p/m.obj", &format!("value-{v}")));
+        }
+        assert!(l.run("p", cmd));
+    }
+
+    #[test]
+    fn what_changes_during_the_compile_is_not_stored() {
+        let Some(l) = Lab::new("fresh", "clang") else { return };
+        l.write("p/m.c", "#include \"v.h\"\nint v = V;\n");
+        l.write("p/v.h", "#define V 1\n");
+        // As if the header had been saved while the compiler ran.
+        let later = SystemTime::now() + Duration::from_secs(60);
+        let header = fs::File::options().write(true).open(format!("{}/p/v.h", l.0)).unwrap();
+        header.set_modified(later).unwrap();
+        assert!(!l.run("p", CC));
+        assert!(!l.run("p", CC));
+        header.set_modified(SystemTime::now()).unwrap();
+        assert!(!l.run("p", CC));
+        assert!(l.run("p", CC));
     }
 }

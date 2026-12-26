@@ -235,8 +235,17 @@ fn build_clang_args(
     (compiler, args, cwd, lang_flag)
 }
 
-fn cache_key_for(tc: &ClangToolchain, file_path: &str, text: &str, args: &[String], extra: &str) -> u64 {
+fn cache_key_for(
+    ws: &CppWorkspaceIndex,
+    tc: &ClangToolchain,
+    file_path: &str,
+    text: &str,
+    args: &[String],
+    extra: &str,
+) -> u64 {
     let mut buf = Vec::with_capacity(text.len() + 256);
+    // The answer also depends on the headers and modules that the file uses.
+    buf.extend_from_slice(&ws.dependency_stamp(file_path).to_le_bytes());
     buf.extend_from_slice(tc.version.as_bytes());
     buf.push(0);
     buf.extend_from_slice(extra.as_bytes());
@@ -346,7 +355,7 @@ pub fn query_sema_ast(ws: &CppWorkspaceIndex, file_path: &str, text: &str) -> Op
     tc.clang_pp.as_ref()?;
 
     let (compiler, args, cwd, lang_flag) = build_clang_args(ws, file_path, true);
-    let key = cache_key_for(tc, file_path, text, &args, "ast-v2");
+    let key = cache_key_for(ws, tc, file_path, text, &args, "ast-v2");
 
     if let Some(cached) = sema_cache_get(&ws.root, "ast", key) {
         if let Ok(val) = json::from_str::<Json>(&cached) {
@@ -573,7 +582,7 @@ pub fn query_macros_and_branches(ws: &CppWorkspaceIndex, file_path: &str, text: 
     tc.clang_pp.as_ref()?;
 
     let (compiler, args, cwd, lang_flag) = build_clang_args(ws, file_path, false);
-    let key = cache_key_for(tc, file_path, text, &args, "macros-v1");
+    let key = cache_key_for(ws, tc, file_path, text, &args, "macros-v1");
 
     let raw_dm = if let Some(cached) = sema_cache_get(&ws.root, "macros", key) {
         (cached, true)
@@ -832,7 +841,7 @@ pub fn run_clang_tidy(
     let (_, args, cwd, _) = build_clang_args(ws, file_path, false);
 
     let checks_str = checks.unwrap_or("bugprone-*,modernize-use-nullptr,modernize-use-override,performance-*");
-    let key = cache_key_for(tc, file_path, &text, &args, &format!("tidy-v1:{checks_str}"));
+    let key = cache_key_for(ws, tc, file_path, &text, &args, &format!("tidy-v1:{checks_str}"));
 
     if let Some(cached) = sema_cache_get(&ws.root, "tidy", key) {
         if let Ok(val) = json::from_str::<Json>(&cached) {
@@ -1055,7 +1064,7 @@ pub fn run_clang_scan_deps(ws: &CppWorkspaceIndex, file_path: &str) -> Option<P1
     let text = fs::read_to_string(file_path).ok()?;
     let (compiler, args, cwd, _) = build_clang_args(ws, file_path, false);
 
-    let key = cache_key_for(tc, file_path, &text, &args, "p1689-v1");
+    let key = cache_key_for(ws, tc, file_path, &text, &args, "p1689-v1");
     if let Some(cached) = sema_cache_get(&ws.root, "p1689", key) {
         if let Ok(val) = json::from_str::<Json>(&cached) {
             return Some(parse_p1689_json(&val, file_path, true));

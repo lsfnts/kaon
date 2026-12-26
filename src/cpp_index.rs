@@ -457,6 +457,37 @@ impl CppWorkspaceIndex {
         self.rebuild_derived_maps();
     }
 
+    /// Changes with the files that `file` includes and imports, also through others, as they are on disk.
+    /// Of files outside of the workspace, only those included directly from it count.
+    pub fn dependency_stamp(&self, file: &str) -> u64 {
+        let first = normalize(&slashes(file));
+        let mut seen: HashSet<String> = HashSet::from([first.clone()]);
+        let mut todo = vec![first];
+        let mut found: Vec<String> = Vec::new();
+        while let Some(f) = todo.pop() {
+            let Some(fi) = self.files.get(&f) else { continue };
+            // What wasn't there when this was indexed may be now.
+            let includes = fi.includes.iter().filter_map(|i| match &i.resolved {
+                Some(r) => Some(r.clone()),
+                // Not with `is_file`, which remembers what folders had.
+                None => find_include(dirname(&f), &i.header, &self.all_include_dirs, &self.root, |p| Path::new(p).is_file()),
+            });
+            let imports = fi.module_imports.iter().filter_map(|m| {
+                m.resolved.clone().or_else(|| self.module_map.get(&m.module_name).cloned())
+            });
+            for dep in includes.chain(imports) {
+                if seen.insert(dep.clone()) {
+                    let meta = fs::metadata(&dep).ok();
+                    let time = meta.as_ref().and_then(|m| m.modified().ok());
+                    found.push(format!("{dep}\0{:?}\0{time:?}\n", meta.map(|m| m.len())));
+                    todo.push(dep);
+                }
+            }
+        }
+        found.sort();
+        khash64(found.concat().as_bytes())
+    }
+
     /// Returns all translation units that `#include` the given header (available compilation contexts).
     pub fn header_contexts_for(&self, header: &str) -> Vec<String> {
         self.header_includers.get(&path_key(header)).cloned().unwrap_or_default()
@@ -1040,7 +1071,7 @@ impl CppWorkspaceIndex {
             let argv: Vec<String> = if let Some(a) = item["arguments"].as_array() {
                 a.iter().filter_map(|v| v.as_str().map(String::from)).collect()
             } else if let Some(cmd) = item["command"].as_str() {
-                split_cmd_simple(cmd)
+                split_command(cmd, cfg!(windows))
             } else {
                 continue;
             };
@@ -1333,22 +1364,54 @@ fn is_cpp_keyword(w: &str) -> bool {
     )
 }
 
-fn split_cmd_simple(cmd: &str) -> Vec<String> {
+/// Splits the `command` of `compile_commands.json` as the system does: a program on Windows, or a shell elsewhere.
+fn split_command(cmd: &str, windows: bool) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
-    let mut in_q = false;
-    for c in cmd.chars() {
+    // Also set by quotes with nothing in them.
+    let mut started = false;
+    let mut quote: Option<char> = None;
+    let mut chars = cmd.chars().peekable();
+    while let Some(c) = chars.next() {
         match c {
-            '"' => in_q = !in_q,
-            ' ' | '\t' if !in_q => {
-                if !cur.is_empty() {
+            // Backslashes only escape in front of a double quote: 2n of them are n, and one more makes it a character.
+            '\\' if windows => {
+                let mut n = 1;
+                while chars.next_if_eq(&'\\').is_some() {
+                    n += 1;
+                }
+                let before_quote = chars.peek() == Some(&'"');
+                cur.extend(std::iter::repeat_n('\\', if before_quote { n / 2 } else { n }));
+                if before_quote && n % 2 == 1 {
+                    cur.extend(chars.next());
+                }
+                started = true;
+            }
+            '\\' if quote != Some('\'') => {
+                match chars.next() {
+                    // In double quotes it stays in front of most characters.
+                    Some(n) if quote.is_some() && !"\"\\$`\n".contains(n) => cur.extend(['\\', n]),
+                    Some('\n') => {}
+                    Some(n) => cur.push(n),
+                    None => {}
+                }
+                started = true;
+            }
+            '"' | '\'' if quote == Some(c) => quote = None,
+            '"' if quote.is_none() => (quote, started) = (Some(c), true),
+            '\'' if quote.is_none() && !windows => (quote, started) = (Some(c), true),
+            ' ' | '\t' | '\n' if quote.is_none() => {
+                if std::mem::take(&mut started) {
                     out.push(std::mem::take(&mut cur));
                 }
             }
-            _ => cur.push(c),
+            _ => {
+                cur.push(c);
+                started = true;
+            }
         }
     }
-    if !cur.is_empty() {
+    if started {
         out.push(cur);
     }
     out
@@ -1896,6 +1959,16 @@ fn parse_include_target(s: &str) -> Option<(String, bool)> {
 }
 
 fn resolve_include(file_dir: &str, header: &str, include_dirs: &[String], root: &str) -> Option<String> {
+    find_include(file_dir, header, include_dirs, root, is_file)
+}
+
+fn find_include(
+    file_dir: &str,
+    header: &str,
+    include_dirs: &[String],
+    root: &str,
+    is_file: impl Fn(&str) -> bool,
+) -> Option<String> {
     let local = normalize(&slashes(&join(file_dir, header)));
     if is_file(&local) {
         return Some(local);
@@ -1932,6 +2005,11 @@ fn count_braces(s: &str) -> (usize, usize) {
         i += 1;
     }
     (opens, closes)
+}
+
+/// Whether a byte is part of an identifier. Those of characters outside ASCII are, as in `año`.
+pub fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
 }
 
 fn scan_ident_refs(file: &str, text: &str, ident: &str, out: &mut Vec<(String, usize, usize, usize)>) {
@@ -1978,9 +2056,8 @@ fn scan_ident_refs(file: &str, text: &str, ident: &str, out: &mut Vec<(String, u
                 continue;
             }
             if i + ilen <= b.len() && &b[i..i + ilen] == ib {
-                let left_ok = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_');
-                let right_ok =
-                    i + ilen == b.len() || !(b[i + ilen].is_ascii_alphanumeric() || b[i + ilen] == b'_');
+                let left_ok = i == 0 || !is_ident_byte(b[i - 1]);
+                let right_ok = i + ilen == b.len() || !is_ident_byte(b[i + ilen]);
                 if left_ok && right_ok {
                     out.push((file.to_string(), line_idx, i, i + ilen));
                     i += ilen;
@@ -2035,6 +2112,47 @@ int add(int a, int b) {
         let mut refs = Vec::new();
         scan_ident_refs("/a.cpp", src, "add", &mut refs);
         assert_eq!(refs.len(), 2);
+    }
+
+    #[test]
+    fn identifiers_can_have_characters_outside_ascii() {
+        let mut out = Vec::new();
+        scan_ident_refs("a.cpp", "int año = 1, a = año;", "a", &mut out);
+        assert_eq!(out, [("a.cpp".to_string(), 0, 14, 15)]);
+    }
+
+    #[test]
+    fn splits_commands_as_the_system_does() {
+        let win = |c: &str| split_command(c, true);
+        assert_eq!(win(r#"clang++ "-DV=\"1.0 b\"" -DP=c\\d "C:\a b\x.cpp" """#), ["clang++", r#"-DV="1.0 b""#, r"-DP=c\\d", r"C:\a b\x.cpp", ""]);
+        assert_eq!(win(r#"a "b\\" it's"#), ["a", r"b\", "it's"]);
+        let sh = |c: &str| split_command(c, false);
+        assert_eq!(sh(r#"g++ '-DV="1.0"' -DW=\"x\" "a\"b\c" 'it'\''s' ''"#), ["g++", r#"-DV="1.0""#, r#"-DW="x""#, r#"a"b\c"#, "it's", ""]);
+        assert_eq!(sh(r"a\ b  c"), ["a b", "c"]);
+    }
+
+    #[test]
+    fn dependency_stamp_follows_headers() {
+        let dir = normalize(&slashes(&std::env::temp_dir().join(format!("kaon_stamp_{}", std::process::id())).to_string_lossy()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let write = |f: &str, t: &str| fs::write(join(&dir, f), t).unwrap();
+        write("a.cpp", "#include \"a.h\"\n#include \"later.h\"\n");
+        write("a.h", "#include \"b.h\"\n");
+        write("b.h", "int b;\n");
+        write("other.h", "int o;\n");
+        let mut ws = CppWorkspaceIndex::new(&dir);
+        ws.index_workspace();
+        let stamp = || ws.dependency_stamp(&join(&dir, "a.cpp"));
+        let first = stamp();
+        write("other.h", "int other;\n");
+        assert_eq!(stamp(), first);
+        write("b.h", "int bb;\n");
+        let second = stamp();
+        assert_ne!(second, first);
+        write("later.h", "");
+        assert_ne!(stamp(), second);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

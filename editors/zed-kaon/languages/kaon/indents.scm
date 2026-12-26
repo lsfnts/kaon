@@ -1,14 +1,5 @@
-[
-  (if_condition)
-  (foreach_command)
-  (list)
-  (dictionaries)
-] @indent
-
-[
-  "endif"
-  "endforeach"
-  "]"
-  "}"
-  ")"
-] @outdent
+(_ "[" "]" @end) @indent
+(_ "{" "}" @end) @indent
+(_ "(" ")" @end) @indent
+(if_condition "endif" @end) @indent
+(foreach_command "endforeach" @end) @indent

@@ -8,9 +8,17 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 pub const LANGS: &[&str] = &["c", "cpp", "objc", "objcpp"];
-const LAUNCHERS: &[&str] = &["lithify", "sccache", "ccache", "kache"];
-/// Those that Kaon uses by itself if they are in `PATH`, the best one first.
-const DEFAULT_LAUNCHERS: &[&str] = &["lithify", "sccache", "ccache"];
+const LAUNCHERS: &[&str] = &["sccache", "ccache", "kache"];
+/// Those that Kaon uses by itself without its own cache if they are in `PATH`, the best one first.
+const DEFAULT_LAUNCHERS: &[&str] = &["sccache", "ccache"];
+
+/// Lithify is part of Kaon, so a compiler that was given with it in front, as in `lithify clang`, is used directly.
+pub fn without_lithify(mut cmd: Vec<String>) -> Vec<String> {
+    if cmd.len() > 1 && stem(&slashes(&cmd[0])) == "lithify" {
+        cmd.remove(0);
+    }
+    cmd
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Machine {
@@ -258,19 +266,9 @@ impl Compiler {
                 ("c" | "objc", false) => &["cc", "gcc", "clang"],
                 (_, false) => &["c++", "g++", "clang++"],
             };
-            // Kaon embeds Lithify directly in-process inside `exec.rs` (zero wrapper spawn overhead).
-            // Only prepend an external launcher if explicitly requested via LITHIFY_EXTERNAL=1 or
-            // for non-Lithify launchers (sccache/ccache) when embedded cache is disabled.
-            let use_external_lithify = std::env::var("LITHIFY_EXTERNAL").ok().as_deref() == Some("1");
             let embedded_disabled = std::env::var("LITHIFY_DISABLE").ok().as_deref() == Some("1")
                 || std::env::var("KAON_NO_CACHE").ok().as_deref() == Some("1");
-            let launcher = DEFAULT_LAUNCHERS.iter().find(|&&l| {
-                if l == "lithify" {
-                    use_external_lithify && which(l).is_some()
-                } else {
-                    embedded_disabled && which(l).is_some()
-                }
-            });
+            let launcher = DEFAULT_LAUNCHERS.iter().find(|l| embedded_disabled && which(l).is_some());
             names
                 .iter()
                 .filter(|n| which(n).is_some())
@@ -291,6 +289,7 @@ impl Compiler {
     }
 
     fn probe(lang: &'static str, cmd: Vec<String>, host: &Machine, cache: &Rc<Cache>) -> Result<Compiler, String> {
+        let cmd = without_lithify(cmd);
         let has_launcher = cmd.len() > 1 && LAUNCHERS.contains(&stem(&slashes(&cmd[0])));
         let link_cmd = cmd[usize::from(has_launcher)..].to_vec();
         if which(&link_cmd[0]).is_none() {

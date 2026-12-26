@@ -38,7 +38,7 @@ impl Backend<'_> {
             self.out,
             "rule rust_COMPILER\n  command = {} $ARGS $in\n  deps = gcc\n  depfile = $DEPFILE\n  \
              description = Compiling Rust crate $out\n\n",
-            escape(&command(&r.launcher.iter().chain(&r.host_cmd).cloned().collect::<Vec<_>>()))
+            escape(&command(&r.host_cmd))
         )
         .unwrap();
     }
