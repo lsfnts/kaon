@@ -14,7 +14,7 @@
 //! - **Generate Out-of-Line Definition** (`refactor.rewrite.definition`): generates a qualified
 //!   `Class::method(...)` stub in the paired `.cpp` file (or below the class).
 
-use crate::clang_sema::{SemaInfo, query_sema_ast};
+use crate::clang_sema::SemaInfo;
 use crate::cpp_index::{CppWorkspaceIndex, is_ident_byte};
 use std::collections::{HashMap, HashSet};
 
@@ -471,7 +471,6 @@ pub fn extract_variable(
 // ---------------------------------------------------------------------------
 
 pub fn extract_function(
-    ws: &CppWorkspaceIndex,
     file: &str,
     text: &str,
     sl: usize,
@@ -479,7 +478,7 @@ pub fn extract_function(
     el: usize,
     ec: usize,
     fn_name: &str,
-    use_sema: bool,
+    types: &dyn Fn() -> Option<SemaInfo>,
 ) -> Option<RefactorAction> {
     let selected = line_slice(text, sl, sc, el, ec)?;
     let trimmed = selected.trim();
@@ -497,7 +496,7 @@ pub fn extract_function(
         return None;
     }
 
-    let sema = if use_sema { query_sema_ast(ws, file, text) } else { None };
+    let sema = types();
     let before_decls = collect_local_decls(&lines, fn_sig_ln, sl.saturating_sub(1), sema.as_ref());
     let inside_decls = collect_local_decls(&lines, sl, el, sema.as_ref());
 
@@ -1400,14 +1399,14 @@ pub fn collect_refactor_actions(
     sc: usize,
     el: usize,
     ec: usize,
-    use_sema: bool,
+    types: &dyn Fn() -> Option<SemaInfo>,
 ) -> Vec<RefactorAction> {
     let mut actions = Vec::new();
     if (sl, sc) < (el, ec) {
         if let Some(a) = extract_variable(file, text, sl, sc, el, ec, "extracted") {
             actions.push(a);
         }
-        if let Some(a) = extract_function(ws, file, text, sl, sc, el, ec, "extracted_helper", use_sema) {
+        if let Some(a) = extract_function(file, text, sl, sc, el, ec, "extracted_helper", types) {
             actions.push(a);
         }
     }
@@ -1513,7 +1512,8 @@ int compute(int scale) {
         let mut ws = CppWorkspaceIndex::new(&dir);
         ws.index_workspace();
 
-        let act = extract_function(&ws, &fpath, src, 3, 2, 3, 38, "calc_mag", true).unwrap();
+        let types = || crate::clang_sema::query_sema_ast(&ws, &fpath, src);
+        let act = extract_function(&fpath, src, 3, 2, 3, 38, "calc_mag", &types).unwrap();
         let out = apply_text_edits(src, &act.edits);
         assert!(out.contains("[[nodiscard]] static int calc_mag("), "out:\n{out}");
         assert!(out.contains("const Vec2& v") || out.contains("auto& v"), "out:\n{out}");

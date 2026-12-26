@@ -22,15 +22,17 @@
 
 use crate::cas::fnv1a_64;
 use crate::cpp_index::{
-    CppSymbol, CppWorkspaceIndex, SEMANTIC_TOKEN_MODIFIERS, SEMANTIC_TOKEN_TYPES, SYM_CLASS,
-    SYM_ENUM, SYM_FUNCTION, SYM_METHOD, SYM_NAMESPACE, SYM_STRUCT, compute_folding_ranges,
-    compute_selection_ranges, is_ident_byte,
+    CppSymbol, CppWorkspaceIndex, Open, OpenFile, SEMANTIC_TOKEN_MODIFIERS, SEMANTIC_TOKEN_TYPES, SYM_CLASS,
+    SYM_ENUM, SYM_FUNCTION, SYM_METHOD, SYM_NAMESPACE, SYM_STRUCT, Uses, compute_folding_ranges,
+    compute_selection_ranges, is_ident_byte, path_key,
 };
 use crate::fmt::{format_cpp, format_source, is_cpp_file};
 use crate::json;
 use crate::json::Value as Json;
+use crate::live::{CheckCmd, Stop};
 use crate::parse::{self, Expr, ExprKind, Stmt};
 use crate::util::{dirname, is_file, join, mkdir, normalize, slashes, which};
+use crate::worker::{Client, Doc, Job, Latest, Out, Worker, send};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -92,9 +94,10 @@ const CPP_KEYWORDS: &[&str] = &[
 // LSP 3.18 Position Encoding & Incremental Text Sync
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PositionEncoding {
     Utf8,
+    #[default]
     Utf16,
     Utf32,
 }
@@ -183,7 +186,7 @@ impl<'a> Columns<'a> {
     }
 
     /// Converts all positions in a message. They are in the file `path`, unless an object around them names another.
-    fn convert(&mut self, v: &mut Json, path: &str) {
+    pub fn convert(&mut self, v: &mut Json, path: &str) {
         match v {
             Json::Array(a) => a.iter_mut().for_each(|x| self.convert(x, path)),
             Json::Object(m) => {
@@ -291,6 +294,11 @@ pub struct SharedHub {
     pub diag_cache: HashMap<(String, u64), (String, Vec<Json>)>,
     pub enable_compiler_diag: bool,
     pub active_clients: AtomicUsize,
+    /// What the last check of a file found out, and clang-tidy, with the text that it's about.
+    pub latest: HashMap<String, Arc<Latest>>,
+    pub tidy: HashMap<String, (Arc<str>, crate::clang_sema::TidyReport)>,
+    /// Workspaces that are being read.
+    indexing: HashSet<String>,
 }
 
 impl Default for SharedHub {
@@ -302,7 +310,99 @@ impl Default for SharedHub {
             diag_cache: HashMap::new(),
             enable_compiler_diag: true,
             active_clients: AtomicUsize::new(0),
+            latest: HashMap::new(),
+            tidy: HashMap::new(),
+            indexing: HashSet::new(),
         }
+    }
+}
+
+/// For checks in the background.
+impl SharedHub {
+    /// Adds a workspace that will be read. Returns its folder, or nothing if it's there already.
+    pub fn begin_index(&mut self, root: &str) -> Option<String> {
+        let root = normalize(&slashes(root));
+        if root.is_empty() || self.workspaces.contains_key(&root) {
+            return None;
+        }
+        self.workspaces.insert(root.clone(), CppWorkspaceIndex::new(&root));
+        self.indexing.insert(root.clone());
+        Some(root)
+    }
+
+    pub fn end_index(&mut self, root: String, mut ws: CppWorkspaceIndex) {
+        // What was opened in the meantime is newer than what is on disk.
+        for (file, fi) in self.workspaces.remove(&root).unwrap_or_default().files {
+            ws.put_file(file, fi);
+        }
+        self.indexing.remove(&root);
+        self.workspaces.insert(root, ws);
+    }
+
+    pub fn is_indexing(&self, d: &Doc) -> bool {
+        self.indexing.contains(&self.workspace_key_for(&uri_to_path(&d.uri), &d.roots))
+    }
+
+    pub fn known_diagnostics(&self, d: &Doc, open: &Open) -> Option<(String, Vec<Json>)> {
+        self.diag_cache.get(&self.key(d, open)).cloned()
+    }
+
+    /// Looks at all headers of the file, so it isn't for free.
+    pub fn key(&self, d: &Doc, open: &Open) -> (String, u64) {
+        self.key_and_uses(d, open).0
+    }
+
+    /// The same with the open files that the file uses.
+    pub fn key_and_uses(&self, d: &Doc, open: &Open) -> ((String, u64), Vec<String>) {
+        self.diagnostics_key(&uri_to_path(&d.uri), &d.text, &d.roots, open)
+    }
+
+    pub fn job(&self, d: &Doc, open: &Open, edited: Vec<OpenFile>) -> Job {
+        let path = uri_to_path(&d.uri);
+        let ws = self.workspaces.get(&self.workspace_key_for(&path, &d.roots)).filter(|_| self.enable_compiler_diag);
+        let clang = ws.and_then(|ws| crate::clang_sema::clang_cmd(ws, &path));
+        Job {
+            modules: ws.filter(|_| clang.is_some()).and_then(|ws| crate::clice_cli::module_plan(ws, &path, open)),
+            clang,
+            gcc: ws.and_then(|ws| syntax_cmd(&path, ws)).filter(|c| c.is_gcc),
+            edited,
+        }
+    }
+
+    /// Keeps the result of a check. Returns the diagnostics with their name.
+    pub fn finish(&mut self, key: (String, u64), diags: Vec<Json>, latest: Option<Latest>) -> (String, Vec<Json>) {
+        let id = format!("{:016x}", key.1);
+        if self.diag_cache.len() > 1000 {
+            self.diag_cache.clear();
+        }
+        if self.latest.len() > 100 {
+            self.latest.clear();
+        }
+        if let Some(l) = latest {
+            self.latest.insert(key.0.clone(), Arc::new(l));
+        }
+        self.diag_cache.insert(key, (id.clone(), diags.clone()));
+        (id, diags)
+    }
+
+    pub fn tidy_report(&self, path: &str, text: &str) -> Option<&crate::clang_sema::TidyReport> {
+        self.tidy.get(path).filter(|(of, _)| **of == *text).map(|(_, r)| r)
+    }
+
+    /// The types of what a file declares. With a worker, those that are known now.
+    fn types(&self, live: bool, ws: &CppWorkspaceIndex, path: &str, text: &str) -> Option<crate::clang_sema::SemaInfo> {
+        if live {
+            return self.latest.get(path).map(|l| l.symbols_in(text));
+        }
+        crate::clang_sema::query_sema_ast(ws, path, text)
+    }
+
+    /// The definition of a macro, in the same way.
+    fn macro_line(&self, live: bool, ws: &CppWorkspaceIndex, path: &str, text: &str, name: &str) -> Option<String> {
+        if live {
+            return self.latest.get(path)?.macros.defines.get(name).cloned();
+        }
+        crate::clang_sema::query_macros_and_branches(ws, path, text)?.defines.get(name).cloned()
     }
 }
 
@@ -339,10 +439,15 @@ impl SharedHub {
     }
 
     /// What the diagnostics of a file depend on: its text, and the headers and modules that it uses.
-    fn diagnostics_key(&self, path: &str, text: &str, client_roots: &[String]) -> (String, u64) {
-        let ws = self.workspaces.get(&self.workspace_key_for(path, client_roots));
-        let stamp = ws.filter(|_| is_cpp_file(path)).map_or(0, |ws| ws.dependency_stamp(path));
-        (path.to_string(), fnv1a_64(format!("{:016x}{stamp:016x}", fnv1a_64(text.as_bytes())).as_bytes()))
+    fn diagnostics_key(&self, path: &str, text: &str, client_roots: &[String], open: &Open) -> ((String, u64), Vec<String>) {
+        let ws = self.workspaces.get(&self.workspace_key_for(path, client_roots)).filter(|_| is_cpp_file(path));
+        let uses = ws.map_or(Uses { stamp: 0, open: Vec::new() }, |ws| ws.uses(path, open));
+        let mut key = format!("{:016x}{:016x}", fnv1a_64(text.as_bytes()), uses.stamp);
+        // Until all is saved, it's Clang that says what is wrong.
+        if uses.open.iter().any(|k| !open[k].is_saved()) && ws.and_then(|ws| syntax_cmd(path, ws)).is_some_and(|c| c.is_gcc) {
+            key.push('-');
+        }
+        ((path.to_string(), fnv1a_64(key.as_bytes())), uses.open)
     }
 
     /// Diagnostics for the open files of a client that changed without an edit, as after one of a header.
@@ -350,7 +455,8 @@ impl SharedHub {
         let mut out = Vec::new();
         for (uri, text) in &session.docs {
             let path = uri_to_path(uri);
-            if is_cpp_file(&path) && !self.diag_cache.contains_key(&self.diagnostics_key(&path, text, &session.roots)) {
+            let key = || self.diagnostics_key(&path, text, &session.roots, &Open::new()).0;
+            if is_cpp_file(&path) && !self.diag_cache.contains_key(&key()) {
                 let (_, diags) = self.diagnostics_for(uri, text, &session.roots);
                 out.push(json!({
                     "jsonrpc": "2.0",
@@ -365,7 +471,7 @@ impl SharedHub {
     /// Computes or returns cached `(result_id, diagnostics)` for a file + buffer.
     pub fn diagnostics_for(&mut self, uri: &str, text: &str, client_roots: &[String]) -> (String, Vec<Json>) {
         let path = uri_to_path(uri);
-        let cache_key = self.diagnostics_key(&path, text, client_roots);
+        let (cache_key, _) = self.diagnostics_key(&path, text, client_roots, &Open::new());
         let h = cache_key.1;
         if self.diag_cache.len() > 1000 {
             self.diag_cache.clear();
@@ -396,20 +502,67 @@ impl SharedHub {
 /// Per-client session state (lightweight; multiple concurrent sessions share one `Arc<RwLock<SharedHub>>`).
 pub struct ClientSession {
     pub docs: HashMap<String, String>,
+    /// The C++ files among them, for the worker.
+    open: Open,
     pub roots: Vec<String>,
     pub encoding: PositionEncoding,
     pub shutdown: bool,
     pub cancelled: HashSet<String>,
+    /// Checks files in the background. Without one, each message is answered when all is done.
+    pub worker: Option<Worker>,
+    pub client: Client,
+}
+
+impl ClientSession {
+    fn doc(&self, uri: &str, text: &str) -> Doc {
+        Doc { uri: uri.into(), text: text.into(), roots: self.roots.clone() }
+    }
+
+    fn open_roots(&self, hub: &Arc<RwLock<SharedHub>>, roots: &[String]) {
+        for r in roots {
+            match &self.worker {
+                Some(w) => w.index(hub, r),
+                None => hub.write().unwrap().ensure_workspace(r),
+            }
+        }
+    }
+
+    /// Takes the new text of a file, and gives its diagnostics unless the worker sends them later.
+    fn changed(&mut self, hub: &Arc<RwLock<SharedHub>>, uri: &str, text: &str) -> Option<Json> {
+        let path = uri_to_path(uri);
+        let mut h = hub.write().unwrap();
+        if is_cpp_file(&path) {
+            h.update_file(&path, text, &self.roots);
+            if let Some(w) = &self.worker {
+                let doc = self.doc(uri, text);
+                self.open.insert(path_key(&path), OpenFile::new(&path, &doc.text));
+                w.changed(doc);
+                return None;
+            }
+        }
+        if self.worker.is_some() && self.client.pulls {
+            return None;
+        }
+        let (_, diags) = h.diagnostics_for(uri, text, &self.roots);
+        Some(json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": {"uri": uri, "diagnostics": diags}
+        }))
+    }
 }
 
 impl Default for ClientSession {
     fn default() -> Self {
         Self {
             docs: HashMap::new(),
+            open: Open::new(),
             roots: Vec::new(),
             encoding: PositionEncoding::Utf16,
             shutdown: false,
             cancelled: HashSet::new(),
+            worker: None,
+            client: Client::default(),
         }
     }
 }
@@ -481,7 +634,7 @@ fn read_lsp_message<R: BufRead>(reader: &mut R) -> Option<String> {
     String::from_utf8(body).ok()
 }
 
-fn write_lsp_message<W: Write>(writer: &mut W, msg: &Json) {
+pub fn write_lsp_message<W: Write>(writer: &mut W, msg: &Json) {
     let body = msg.to_string();
     let _ = write!(writer, "Content-Length: {}\r\n\r\n{}", body.len(), body);
     let _ = writer.flush();
@@ -522,6 +675,25 @@ pub fn run_cpp_diagnostics(file_path: &str, text: &str, cpp: &CppWorkspaceIndex)
 
 /// What the compiler says about `text`, or nothing if there is no compiler. That it couldn't check it is an error.
 pub fn check_syntax(file_path: &str, text: &str, cpp: &CppWorkspaceIndex) -> Result<Option<Vec<Json>>, String> {
+    let Some(mut cmd) = syntax_cmd(file_path, cpp) else { return Ok(None) };
+    let compiler = cmd.compiler.clone();
+    let stop = Stop::default();
+    if !cmd.is_gcc && let Some(p) = crate::clice_cli::module_plan(cpp, file_path, &Open::new()) {
+        cmd.add_modules(&p.build(None, &stop));
+    }
+    let said = crate::live::messages(&cmd, text, &stop, false).map_err(|e| format!("can't run {compiler}: {e}"))?;
+    let (success, stderr) = said.unwrap_or_default();
+    let diags = parse_compiler_diagnostics(&stderr);
+    if !success && !diags.iter().any(|d| d["severity"].as_u64() == Some(1)) {
+        // An error in a header, or in how the compiler was called.
+        let line = stderr.lines().find(|l| l.contains("error")).or(stderr.lines().next()).unwrap_or("no message");
+        return Err(format!("{compiler} failed: {}", line.trim()));
+    }
+    Ok(Some(diags))
+}
+
+/// How to check a file with the compiler of the project, if there is one.
+fn syntax_cmd(file_path: &str, cpp: &CppWorkspaceIndex) -> Option<CheckCmd> {
     let lower = file_path.to_ascii_lowercase();
     let is_c = lower.ends_with(".c");
     let is_header = lower.ends_with(".h") || lower.ends_with(".hpp") || lower.ends_with(".hh") || lower.ends_with(".hxx");
@@ -552,85 +724,41 @@ pub fn check_syntax(file_path: &str, text: &str, cpp: &CppWorkspaceIndex) -> Res
         } else if which("gcc").is_some() {
             "gcc".into()
         } else {
-            return Ok(None);
+            return None;
         }
     } else if let Some(ref cpp_bin) = tc.clang_pp {
         cpp_bin.clone()
     } else if which("g++").is_some() {
         "g++".into()
     } else {
-        return Ok(None);
+        return None;
     };
     let is_clang = name_of(&compiler).contains("clang");
     let is_gcc = !is_clang && ["gcc", "g++"].iter().any(|n| name_of(&compiler).contains(n));
 
-    let prog = crate::util::program_path(&compiler);
-    let mut cmd = Command::new(&prog);
-    // GCC refuses to compile with options that only Clang has.
-    cmd.arg("-fsyntax-only").env("LC_ALL", "C");
-    if is_gcc {
-        cmd.arg(GCC_BYTE_COLUMNS);
-    }
-
+    let mut args = Vec::new();
+    let mut cwd = String::new();
     let file_dir = dirname(file_path);
     if !file_dir.is_empty() {
-        cmd.arg(format!("-I{file_dir}"));
+        args.push(format!("-I{file_dir}"));
     }
 
     if let Some(entry) = cc {
         for a in &entry.args {
             if !a.ends_with(".c") && !a.ends_with(".cpp") && !a.ends_with(".cc") && !a.ends_with(".cxx") {
-                cmd.arg(a);
+                args.push(a.clone());
             }
         }
         if !is_c && entry.std_flag.is_none() {
-            cmd.arg("-std=c++23");
+            args.push("-std=c++23".into());
         }
         if !entry.directory.is_empty() && std::path::Path::new(&entry.directory).is_dir() {
-            cmd.current_dir(&entry.directory);
+            cwd = entry.directory.clone();
         }
     } else if !is_c {
-        cmd.arg("-std=c++23");
+        args.push("-std=c++23".into());
     }
-    if !is_c && is_clang {
-        for flag in crate::clice_cli::ensure_module_pcms(cpp, file_path) {
-            cmd.arg(flag);
-        }
-    }
-    // The last one counts, and Kaon itself builds with colors.
-    cmd.args(["-fdiagnostics-color=never", "-x", lang_flag, "-"]);
-
-    let mut out = feed(&mut cmd, text).map_err(|e| format!("can't run {compiler}: {e}"))?;
-    if is_gcc && !out.0 && out.1.contains(GCC_BYTE_COLUMNS) {
-        // Before GCC 11 columns are bytes anyway.
-        let args: Vec<_> = cmd.get_args().filter(|a| *a != GCC_BYTE_COLUMNS).map(|a| a.to_os_string()).collect();
-        let mut old = Command::new(&prog);
-        old.args(args).env("LC_ALL", "C");
-        if let Some(d) = cmd.get_current_dir() {
-            old.current_dir(d);
-        }
-        out = feed(&mut old, text).map_err(|e| format!("can't run {compiler}: {e}"))?;
-    }
-    let (success, stderr) = out;
-    let diags = parse_compiler_diagnostics(&stderr);
-    if !success && !diags.iter().any(|d| d["severity"].as_u64() == Some(1)) {
-        // An error in a header, or in how the compiler was called.
-        let line = stderr.lines().find(|l| l.contains("error")).or(stderr.lines().next()).unwrap_or("no message");
-        return Err(format!("{compiler} failed: {}", line.trim()));
-    }
-    Ok(Some(diags))
-}
-
-const GCC_BYTE_COLUMNS: &str = "-fdiagnostics-column-unit=byte";
-
-/// Runs a compiler with `text` as its input. Returns whether it succeeded, and what it said.
-fn feed(cmd: &mut Command, text: &str) -> std::io::Result<(bool, String)> {
-    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(text.as_bytes());
-    }
-    let out = child.wait_with_output()?;
-    Ok((out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned()))
+    Some(CheckCmd { compiler, is_gcc, args, cwd, lang: lang_flag, ..Default::default() })
 }
 
 pub fn parse_compiler_diagnostics(stderr: &str) -> Vec<Json> {
@@ -971,6 +1099,10 @@ fn handle_in_bytes(
     let method = msg["method"].as_str().unwrap_or_default();
     let id = &msg["id"];
     let mut out = Vec::new();
+    if msg["method"].is_null() {
+        // The answer to a request from here.
+        return out;
+    }
 
     // Respect `$/cancelRequest`
     if !id.is_null() {
@@ -987,7 +1119,9 @@ fn handle_in_bytes(
 
     match method {
         "$/cancelRequest" => {
-            if !msg["params"]["id"].is_null() {
+            if let Some(w) = &session.worker {
+                w.cancel(&msg["params"]["id"]);
+            } else if !msg["params"]["id"].is_null() {
                 session.cancelled.insert(msg["params"]["id"].to_string());
             }
         }
@@ -1016,12 +1150,19 @@ fn handle_in_bytes(
                     session.roots.push(r);
                 }
             }
-            {
-                let mut h = hub.write().unwrap();
-                for r in &session.roots {
-                    h.ensure_workspace(r);
-                }
+            let can = &msg["params"]["capabilities"];
+            let refreshes = |what: &str| can["workspace"][what]["refreshSupport"].as_bool().unwrap_or(false);
+            session.client = Client {
+                encoding: session.encoding,
+                pulls: !can["textDocument"]["diagnostic"].is_null(),
+                refreshes_diagnostics: refreshes("diagnostics"),
+                refreshes_hints: refreshes("inlayHint"),
+                refreshes_tokens: refreshes("semanticTokens"),
+            };
+            if let Some(w) = &session.worker {
+                w.client(session.client.clone());
             }
+            session.open_roots(hub, &session.roots);
 
             let tok_types: Vec<Json> = SEMANTIC_TOKEN_TYPES.iter().map(|&s| Json::from(s)).collect();
             let tok_mods: Vec<Json> = SEMANTIC_TOKEN_MODIFIERS.iter().map(|&s| Json::from(s)).collect();
@@ -1033,6 +1174,7 @@ fn handle_in_bytes(
                     "capabilities": {
                         "positionEncoding": session.encoding.as_str(),
                         "textDocumentSync": {
+                            // Files that an editor has open are as they are there, saved or not.
                             "openClose": true,
                             "change": 2,
                             "save": {"includeText": true}
@@ -1105,13 +1247,12 @@ fn handle_in_bytes(
         }
         "workspace/didChangeWorkspaceFolders" => {
             if let Some(added) = msg["params"]["event"]["added"].as_array() {
-                let mut h = hub.write().unwrap();
                 for f in added {
                     if let Some(u) = f["uri"].as_str() {
                         let p = uri_to_path(u);
                         if !p.is_empty() && !session.roots.contains(&p) {
                             session.roots.push(p.clone());
-                            h.ensure_workspace(&p);
+                            session.open_roots(hub, &[p]);
                         }
                     }
                 }
@@ -1131,14 +1272,18 @@ fn handle_in_bytes(
                 for c in changes {
                     if let Some(u) = c["uri"].as_str() {
                         let path = uri_to_path(u);
-                        if is_cpp_file(&path) {
+                        // What is open here may have edits that the disk doesn't.
+                        if is_cpp_file(&path) && !session.docs.contains_key(u) {
                             if let Ok(txt) = std::fs::read_to_string(&path) {
                                 h.update_file(&path, &txt, &session.roots);
                             }
                         }
                     }
                 }
-                out.extend(h.changed_diagnostics(session));
+                match &session.worker {
+                    Some(w) => w.others_changed(),
+                    None => out.extend(h.changed_diagnostics(session)),
+                }
             }
         }
         "textDocument/didOpen" => {
@@ -1147,17 +1292,7 @@ fn handle_in_bytes(
                 msg["params"]["textDocument"]["text"].as_str(),
             ) {
                 session.docs.insert(uri.to_string(), text.to_string());
-                let path = uri_to_path(uri);
-                let mut h = hub.write().unwrap();
-                if is_cpp_file(&path) {
-                    h.update_file(&path, text, &session.roots);
-                }
-                let (_, diags) = h.diagnostics_for(uri, text, &session.roots);
-                out.push(json!({
-                    "jsonrpc": "2.0",
-                    "method": "textDocument/publishDiagnostics",
-                    "params": {"uri": uri, "diagnostics": diags}
-                }));
+                out.extend(session.changed(hub, uri, text));
             }
         }
         "textDocument/didChange" => {
@@ -1176,18 +1311,8 @@ fn handle_in_bytes(
                             current = new_text.to_string();
                         }
                     }
-                    session.docs.insert(uri.to_string(), current.clone());
-                    let path = uri_to_path(uri);
-                    let mut h = hub.write().unwrap();
-                    if is_cpp_file(&path) {
-                        h.update_file(&path, &current, &session.roots);
-                    }
-                    let (_, diags) = h.diagnostics_for(uri, &current, &session.roots);
-                    out.push(json!({
-                        "jsonrpc": "2.0",
-                        "method": "textDocument/publishDiagnostics",
-                        "params": {"uri": uri, "diagnostics": diags}
-                    }));
+                    out.extend(session.changed(hub, uri, &current));
+                    session.docs.insert(uri.to_string(), current);
                 }
             }
         }
@@ -1197,25 +1322,28 @@ fn handle_in_bytes(
                     session.docs.insert(uri.to_string(), t.to_string());
                 }
                 if let Some(text) = session.docs.get(uri).cloned() {
-                    let path = uri_to_path(uri);
-                    let mut h = hub.write().unwrap();
-                    if is_cpp_file(&path) {
-                        h.update_file(&path, &text, &session.roots);
-                    }
-                    let (_, diags) = h.diagnostics_for(uri, &text, &session.roots);
-                    out.push(json!({
-                        "jsonrpc": "2.0",
-                        "method": "textDocument/publishDiagnostics",
-                        "params": {"uri": uri, "diagnostics": diags}
-                    }));
+                    out.extend(session.changed(hub, uri, &text));
                     // Other files may include this one.
-                    out.extend(h.changed_diagnostics(session));
+                    match &session.worker {
+                        Some(w) => w.others_changed(),
+                        None => out.extend(hub.write().unwrap().changed_diagnostics(session)),
+                    }
                 }
             }
         }
         "textDocument/didClose" => {
             if let Some(uri) = msg["params"]["textDocument"]["uri"].as_str() {
                 session.docs.remove(uri);
+                let path = uri_to_path(uri);
+                // What wasn't saved is gone.
+                if session.open.remove(&path_key(&path)).is_some_and(|f| !f.is_saved())
+                    && let Ok(text) = std::fs::read_to_string(&path)
+                {
+                    hub.write().unwrap().update_file(&path, &text, &session.roots);
+                }
+                if let Some(w) = &session.worker {
+                    w.closed(uri);
+                }
             }
         }
         // LSP 3.17 / 3.18 Pull Diagnostics
@@ -1228,8 +1356,18 @@ fn handle_in_bytes(
                 .cloned()
                 .or_else(|| std::fs::read_to_string(uri_to_path(uri)).ok())
                 .unwrap_or_default();
-            let mut h = hub.write().unwrap();
-            let (result_id, diags) = h.diagnostics_for(uri, &text, &session.roots);
+            let known = if let Some(w) = session.worker.as_ref().filter(|_| is_cpp_file(&uri_to_path(uri))) {
+                let doc = session.doc(uri, &text);
+                let h = hub.read().unwrap();
+                let Some(known) = h.known_diagnostics(&doc, &session.open).filter(|_| !h.is_indexing(&doc)) else {
+                    w.pull(id, prev_id, doc);
+                    return out;
+                };
+                known
+            } else {
+                hub.write().unwrap().diagnostics_for(uri, &text, &session.roots)
+            };
+            let (result_id, diags) = known;
             let result = if prev_id == Some(result_id.as_str()) {
                 json!({"kind": "unchanged", "resultId": result_id})
             } else {
@@ -1249,7 +1387,13 @@ fn handle_in_bytes(
             let mut items = Vec::new();
             let mut h = hub.write().unwrap();
             for (uri, text) in &session.docs {
-                let (rid, diags) = h.diagnostics_for(uri, text, &session.roots);
+                let (rid, diags) = if session.worker.is_some() && is_cpp_file(&uri_to_path(uri)) {
+                    // The others are being checked.
+                    let Some(known) = h.known_diagnostics(&session.doc(uri, text), &session.open) else { continue };
+                    known
+                } else {
+                    h.diagnostics_for(uri, text, &session.roots)
+                };
                 if prev_map.get(uri).map(String::as_str) == Some(rid.as_str()) {
                     items.push(json!({"uri": uri, "kind": "unchanged", "resultId": rid}));
                 } else {
@@ -1307,7 +1451,7 @@ fn handle_in_bytes(
                             }));
                         }
                         if h.enable_compiler_diag {
-                            if let Some(sema) = crate::clang_sema::query_sema_ast(ws, &path, text) {
+                            if let Some(sema) = h.types(session.worker.is_some(), ws, &path, text) {
                                 for s in sema.symbols {
                                     if s.is_auto && s.line >= sl && s.line <= el {
                                         hints.push(json!({
@@ -1528,16 +1672,15 @@ fn handle_in_bytes(
                     if let Some(w) = word_at(t, line, ch) {
                         let mut md = ws.find_definitions(&w, &path).first().map(|sym| format_cpp_hover(sym));
                         if h.enable_compiler_diag {
-                            if let Some(macros) = crate::clang_sema::query_macros_and_branches(ws, &path, t) {
-                                if let Some(def_line) = macros.defines.get(&w) {
-                                    let macro_md = format!("```cpp\n{def_line}\n```\n\n*(Macro expansion from Clang)*");
-                                    md = Some(match md {
-                                        Some(existing) => format!("{existing}\n\n{macro_md}"),
-                                        None => macro_md,
-                                    });
-                                }
+                            let live = session.worker.is_some();
+                            if let Some(def_line) = h.macro_line(live, ws, &path, t, &w) {
+                                let macro_md = format!("```cpp\n{def_line}\n```\n\n*(Macro expansion from Clang)*");
+                                md = Some(match md {
+                                    Some(existing) => format!("{existing}\n\n{macro_md}"),
+                                    None => macro_md,
+                                });
                             }
-                            if let Some(sema) = crate::clang_sema::query_sema_ast(ws, &path, t) {
+                            if let Some(sema) = h.types(live, ws, &path, t) {
                                 if let Some(ss) = sema.find_at(line, ch, &w) {
                                     let sema_md = crate::clang_sema::SemaInfo::format_hover(ss);
                                     md = Some(match md {
@@ -1798,7 +1941,7 @@ fn handle_in_bytes(
                         let subs = ws.find_subtypes(&w);
                         if !subs.is_empty() { subs } else { ws.find_definitions(&w, &path) }
                     } else if method == "textDocument/typeDefinition" && h.enable_compiler_diag {
-                        if let Some(sema) = crate::clang_sema::query_sema_ast(ws, &path, text) {
+                        if let Some(sema) = h.types(session.worker.is_some(), ws, &path, text) {
                             if let Some(type_name) = sema
                                 .find_at(line, ch, &w)
                                 .and_then(|s| crate::clang_sema::SemaInfo::extract_type_ident(&s.qual_type))
@@ -2073,7 +2216,9 @@ fn handle_in_bytes(
                         let sc = msg["params"]["range"]["start"]["character"].as_u64().unwrap_or(0) as usize;
                         let el = msg["params"]["range"]["end"]["line"].as_u64().unwrap_or(sl as u64) as usize;
                         let ec = msg["params"]["range"]["end"]["character"].as_u64().unwrap_or(sc as u64) as usize;
-                        for act in crate::refactor::collect_refactor_actions(ws, &path, t, sl, sc, el, ec, h.enable_compiler_diag) {
+                        let live = session.worker.is_some();
+                        let types = || h.types(live, ws, &path, t).filter(|_| h.enable_compiler_diag);
+                        for act in crate::refactor::collect_refactor_actions(ws, &path, t, sl, sc, el, ec, &types) {
                             let mut by_uri: HashMap<String, Vec<Json>> = HashMap::new();
                             for e in act.edits {
                                 let u = if e.file == path { uri.to_string() } else { path_to_uri(&e.file) };
@@ -2105,7 +2250,7 @@ fn handle_in_bytes(
                             }
                         }
                         if diag_msgs.is_empty() {
-                            if let Some((_, cached)) = h.diag_cache.get(&h.diagnostics_key(&path, t, &session.roots)) {
+                            if let Some((_, cached)) = h.known_diagnostics(&session.doc(uri, t), &session.open) {
                                 for d in cached {
                                     if let Some(m) = d["message"].as_str() {
                                         diag_msgs.push(m.to_string());
@@ -2139,7 +2284,17 @@ fn handle_in_bytes(
                     if h.enable_compiler_diag {
                         let wk = h.workspace_key_for(&path, &session.roots);
                         if let Some(ws) = h.workspaces.get(&wk) {
-                            if let Some(report) = crate::clang_sema::run_clang_tidy(ws, &path, None) {
+                            let report = if let Some(w) = &session.worker {
+                                let known = h.tidy_report(&path, t).cloned();
+                                // It reads the file from the disk.
+                                if known.is_none() && std::fs::read_to_string(&path).is_ok_and(|saved| saved == *t) {
+                                    w.tidy(session.doc(uri, t));
+                                }
+                                known
+                            } else {
+                                crate::clang_sema::run_clang_tidy(ws, &path, None)
+                            };
+                            if let Some(report) = report {
                                 for fix in report.fixes.into_iter().take(12) {
                                     let (sl, sc) = crate::clang_sema::byte_offset_to_line_col(t, fix.offset);
                                     let (el, ec) = crate::clang_sema::byte_offset_to_line_col(t, fix.offset + fix.length);
@@ -2204,9 +2359,10 @@ fn handle_in_bytes(
 // Transport Loops: Stdio, Multi-Client TCP Daemon, & Auto-Attach Proxy
 // ---------------------------------------------------------------------------
 
-fn serve_stream<R: BufRead, W: Write>(reader: &mut R, writer: &mut W, hub: &Arc<RwLock<SharedHub>>) -> u8 {
+fn serve_stream<R: BufRead>(reader: &mut R, writer: Box<dyn Write + Send>, hub: &Arc<RwLock<SharedHub>>) -> u8 {
     hub.read().unwrap().active_clients.fetch_add(1, Ordering::Relaxed);
-    let mut session = ClientSession::default();
+    let out: Out = Arc::new(std::sync::Mutex::new(writer));
+    let mut session = ClientSession { worker: Some(Worker::start(hub, &out)), ..Default::default() };
     let mut exit_code = 0u8;
 
     while let Some(raw) = read_lsp_message(reader) {
@@ -2216,7 +2372,7 @@ fn serve_stream<R: BufRead, W: Write>(reader: &mut R, writer: &mut W, hub: &Arc<
             break;
         }
         for resp in handle_message(&msg, &mut session, hub) {
-            write_lsp_message(writer, &resp);
+            send(&out, &resp);
         }
     }
 
@@ -2249,7 +2405,7 @@ fn random_token() -> Result<String, String> {
 }
 
 /// The folder of the user for what the server and its clients share. Never one that others can write to.
-fn user_dir() -> Result<String, String> {
+pub fn user_dir() -> Result<String, String> {
     let var = |n: &str| std::env::var(n).ok().filter(|v| !v.is_empty());
     let base = if cfg!(windows) {
         var("LOCALAPPDATA")
@@ -2406,8 +2562,7 @@ pub fn run_lsp_tcp_server(bind_addr: &str, addr_file: Option<&str>) -> Result<u8
             }
             let Ok(read_stream) = stream.try_clone() else { return };
             let mut reader = BufReader::new(read_stream);
-            let mut writer = stream;
-            let _ = serve_stream(&mut reader, &mut writer, &hub_clone);
+            serve_stream(&mut reader, Box::new(stream), &hub_clone);
         });
     }
     Ok(0)
@@ -2564,11 +2719,11 @@ pub fn run_lsp_cmd(args: &[String]) -> Result<u8, String> {
 
     // Default: single-client stdio
     let stdin = std::io::stdin();
-    let stdout = std::io::stdout();
     let mut reader = BufReader::new(stdin.lock());
-    let mut writer = stdout.lock();
     let hub = Arc::new(RwLock::new(SharedHub::default()));
-    Ok(serve_stream(&mut reader, &mut writer, &hub))
+    let code = serve_stream(&mut reader, Box::new(std::io::stdout()), &hub);
+    crate::live::forget_headers();
+    Ok(code)
 }
 
 #[cfg(test)]
@@ -2777,6 +2932,250 @@ mod tests {
         let out = handle_message(&json!({"method": "textDocument/didSave", "params": save}), &mut c, &hub);
         let of_source = out.iter().find(|m| m["params"]["uri"].as_str() == Some(path_to_uri(&source).as_str()));
         assert_eq!(errors(of_source.expect("the source is checked again")), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A client of a real server.
+    struct Editor {
+        stream: TcpStream,
+        incoming: std::sync::mpsc::Receiver<Json>,
+        id: u64,
+    }
+
+    impl Editor {
+        fn new(dir: &str, capabilities: Json) -> Editor {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = l.local_addr().unwrap();
+            std::thread::spawn(move || {
+                let s = l.accept().unwrap().0;
+                let hub = Arc::new(RwLock::new(SharedHub::default()));
+                serve_stream(&mut BufReader::new(s.try_clone().unwrap()), Box::new(s), &hub)
+            });
+            let stream = TcpStream::connect(addr).unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let (tx, incoming) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                while let Some(m) = read_lsp_message(&mut reader) {
+                    let _ = tx.send(json::from_str(&m).unwrap());
+                }
+            });
+            let mut e = Editor { stream, incoming, id: 0 };
+            e.ask("initialize", json!({"rootUri": path_to_uri(dir), "capabilities": capabilities}));
+            e
+        }
+
+        fn tell(&mut self, method: &str, params: Json) {
+            write_lsp_message(&mut self.stream, &json!({"jsonrpc": "2.0", "method": method, "params": params}));
+        }
+
+        fn request(&mut self, method: &str, params: Json) -> u64 {
+            self.id += 1;
+            write_lsp_message(&mut self.stream, &json!({"jsonrpc": "2.0", "id": self.id, "method": method, "params": params}));
+            self.id
+        }
+
+        fn wait(&mut self, what: &str, is_it: impl Fn(&Json) -> bool) -> Json {
+            loop {
+                let m = self.incoming.recv_timeout(Duration::from_secs(40)).unwrap_or_else(|_| panic!("no {what}"));
+                if is_it(&m) {
+                    return m;
+                }
+            }
+        }
+
+        fn ask(&mut self, method: &str, params: Json) -> Json {
+            let id = self.request(method, params);
+            self.wait(method, |m| m["id"].as_u64() == Some(id))["result"].clone()
+        }
+
+        fn open(&mut self, uri: &str, text: &str) {
+            self.tell("textDocument/didOpen", json!({"textDocument": {"uri": uri, "text": text}}));
+        }
+
+        fn edit(&mut self, uri: &str, text: &str) {
+            self.tell("textDocument/didChange", json!({"textDocument": {"uri": uri}, "contentChanges": [{"text": text}]}));
+        }
+    }
+
+    /// Lines with errors.
+    fn errors_in(items: &Json) -> Vec<u64> {
+        let of = |d: &&Json| d["severity"] == 1u64;
+        items.as_array().unwrap().iter().filter(of).map(|d| d["range"]["start"]["line"].as_u64().unwrap()).collect()
+    }
+
+    fn live_project(name: &str) -> Option<String> {
+        crate::clang_sema::ClangToolchain::discover().clang_pp.as_ref()?;
+        let dir = std::env::temp_dir().join(format!("kaon_{name}_{}", std::process::id()));
+        let dir = normalize(&slashes(&dir.to_string_lossy()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(format!("{dir}/a.h"), "#pragma once\n#include <vector>\nstruct A { int n; };\nA make();\n").unwrap();
+        Some(dir)
+    }
+
+    #[test]
+    fn checks_in_the_background() {
+        let Some(dir) = live_project("live") else { return };
+        let mut e = Editor::new(&dir, json!({"workspace": {"inlayHint": {"refreshSupport": true}}}));
+        let uri = path_to_uri(&format!("{dir}/a.cpp"));
+        let text = |body: &str| format!("#include \"a.h\"\n{body}int main() {{\n  auto a = make();\n  return a.n;\n}}\n");
+        let sent = |m: &Json| m["method"] == "textDocument/publishDiagnostics" && m["params"]["uri"].as_str() == Some(&uri);
+        e.open(&uri, &text(""));
+        assert_eq!(errors_in(&e.wait("first check", sent)["params"]["diagnostics"]), [0u64; 0]);
+        e.wait("refresh", |m| m["method"] == "workspace/inlayHint/refresh");
+
+        let at = |line: usize| json!({"textDocument": {"uri": uri.as_str()}, "position": {"line": line, "character": 7}});
+        let hints = json!({"textDocument": {"uri": uri.as_str()}, "range": {"start": {"line": 0, "character": 0}, "end": {"line": 99, "character": 0}}});
+        let places = |h: &Json| -> Vec<(u64, String)> {
+            let one = |i: &Json| (i["position"]["line"].as_u64().unwrap(), i["label"].as_str().unwrap().to_string());
+            h.as_array().unwrap().iter().map(one).collect()
+        };
+        assert_eq!(places(&e.ask("textDocument/inlayHint", hints.clone())), [(2, ": A".to_string())]);
+
+        // After many edits only the last one is checked. In the meantime, what is known has moved with the lines.
+        for i in 0..20 {
+            e.edit(&uri, &text(&format!("int x{i} = nope;\n")));
+        }
+        assert_eq!(places(&e.ask("textDocument/inlayHint", hints)), [(3, ": A".to_string())]);
+        let hover = e.ask("textDocument/hover", at(3))["contents"]["value"].as_str().unwrap().to_string();
+        assert!(hover.contains("Clang Sema"), "{hover}");
+        let mut checks = 0;
+        loop {
+            let m = e.wait("the last text", sent);
+            checks += 1;
+            if errors_in(&m["params"]["diagnostics"]) == [1] {
+                break;
+            }
+        }
+        assert!(checks <= 2, "{checks} checks");
+        // Undone, it's known already.
+        e.edit(&uri, &text(""));
+        assert!(errors_in(&e.wait("the first text", sent)["params"]["diagnostics"]).is_empty());
+
+        // A header that changed counts for what includes it.
+        let header = format!("{dir}/a.h");
+        std::fs::write(&header, "#pragma once\nstruct A { int m; };\nA make();\n").unwrap();
+        e.tell("workspace/didChangeWatchedFiles", json!({"changes": [{"uri": path_to_uri(&header), "type": 2}]}));
+        assert_eq!(errors_in(&e.wait("check after the header", sent)["params"]["diagnostics"]), [3]);
+        // One in the header itself is shown where it's included.
+        std::fs::write(&header, "#pragma once\nstruct A { int n; };\nA make();\nint wrong = nope;\n").unwrap();
+        e.tell("workspace/didChangeWatchedFiles", json!({"changes": [{"uri": path_to_uri(&header), "type": 2}]}));
+        assert_eq!(errors_in(&e.wait("check of the header", sent)["params"]["diagnostics"]), [0]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Waits for the diagnostics that a file has in the end.
+    fn wait_for_errors(e: &mut Editor, uri: &str, lines: &[u64]) {
+        let is_it = |m: &Json| {
+            m["method"] == "textDocument/publishDiagnostics"
+                && m["params"]["uri"].as_str() == Some(uri)
+                && errors_in(&m["params"]["diagnostics"]) == lines
+        };
+        e.wait(&format!("errors in {lines:?} of {uri}"), is_it);
+    }
+
+    /// An edit of a header or a module counts for the files that use it before it's saved.
+    #[test]
+    fn edits_that_are_not_saved_count_for_others() {
+        let Some(dir) = live_project("open") else { return };
+        std::fs::write(format!("{dir}/m.cppm"), "export module m;\nexport int two() { return 2; }\n").unwrap();
+        let mut e = Editor::new(&dir, json!({}));
+        let uri = |f: &str| path_to_uri(&format!("{dir}/{f}"));
+        let (a, b, header, module) = (uri("a.cpp"), uri("b.cpp"), uri("a.h"), uri("m.cppm"));
+        let on_disk = |f: &str| std::fs::read_to_string(format!("{dir}/{f}")).unwrap();
+        e.open(&a, "#include \"a.h\"\n\nint x = make().n;\n");
+        wait_for_errors(&mut e, &a, &[]);
+        e.open(&b, "#include \"a.h\"\nimport m;\nint x = make().n;\nint y = two();\n");
+        wait_for_errors(&mut e, &b, &[]);
+        e.open(&header, &on_disk("a.h"));
+        wait_for_errors(&mut e, &header, &[]);
+
+        let edited = "#pragma once\n#include <vector>\nstruct A { int m; };\nA make();\n";
+        e.edit(&header, edited);
+        wait_for_errors(&mut e, &header, &[]);
+        // The order of the two isn't known.
+        let mut left = vec![&a, &b];
+        while !left.is_empty() {
+            let m = e.wait("checks after the header", |m| m["method"] == "textDocument/publishDiagnostics");
+            assert_eq!(errors_in(&m["params"]["diagnostics"]), [2], "{m}");
+            left.retain(|u| m["params"]["uri"].as_str() != Some(u.as_str()));
+        }
+        // Saving it changes nothing for the others.
+        std::fs::write(format!("{dir}/a.h"), edited).unwrap();
+        e.tell("textDocument/didSave", json!({"textDocument": {"uri": header.as_str()}, "text": edited}));
+        wait_for_errors(&mut e, &header, &[]);
+        e.edit(&module, "");
+        let m = e.wait("the module", |m| m["method"] == "textDocument/publishDiagnostics");
+        assert_eq!(m["params"]["uri"].as_str(), Some(module.as_str()), "nothing else was checked");
+        e.edit(&module, &on_disk("m.cppm"));
+        e.edit(&header, "#pragma once\nstruct A { int n; };\nA make();\n");
+        wait_for_errors(&mut e, &a, &[]);
+
+        // The same with a module, and what isn't saved is gone when it's closed.
+        e.edit(&module, "export module m;\nexport int three() { return 3; }\n");
+        wait_for_errors(&mut e, &b, &[3]);
+        e.tell("textDocument/didClose", json!({"textDocument": {"uri": module.as_str()}}));
+        wait_for_errors(&mut e, &b, &[]);
+        e.tell("textDocument/didClose", json!({"textDocument": {"uri": header.as_str()}}));
+        wait_for_errors(&mut e, &a, &[2]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A project that is built with GCC, which only knows what is saved.
+    #[test]
+    fn checks_with_gcc() {
+        if which("g++").is_none() {
+            return;
+        }
+        let Some(dir) = live_project("gcc") else { return };
+        let entry = json!({"directory": dir.as_str(), "file": "a.cpp", "command": "g++ -std=c++20 -Wall -c a.cpp -o a.o"});
+        std::fs::write(format!("{dir}/compile_commands.json"), json!([entry]).to_string()).unwrap();
+        std::fs::write(format!("{dir}/a.cpp"), "").unwrap();
+        let mut e = Editor::new(&dir, json!({}));
+        let (a, header) = (path_to_uri(&format!("{dir}/a.cpp")), path_to_uri(&format!("{dir}/a.h")));
+        let sent = |m: &Json| m["method"] == "textDocument/publishDiagnostics" && m["params"]["uri"].as_str() == Some(&a);
+        let said = |m: &Json| m["params"]["diagnostics"][0]["message"].as_str().unwrap_or_default().to_string();
+        e.open(&a, "#include \"a.h\"\nint x = make().n + nope;\n");
+        assert!(said(&e.wait("the check", sent)).contains("was not declared"), "GCC says it");
+        let text = std::fs::read_to_string(format!("{dir}/a.h")).unwrap();
+        e.open(&header, &text);
+        wait_for_errors(&mut e, &header, &[]);
+        let edited = text + "extern int nope;\nextern int nope2;\n";
+        e.edit(&header, &edited);
+        wait_for_errors(&mut e, &a, &[]);
+        e.edit(&a, "#include \"a.h\"\nint x = make().n + nope3;\n");
+        assert!(said(&e.wait("the check by Clang", sent)).contains("undeclared identifier"));
+        std::fs::write(format!("{dir}/a.h"), &edited).unwrap();
+        e.tell("textDocument/didSave", json!({"textDocument": {"uri": header.as_str()}, "text": edited.as_str()}));
+        assert!(said(&e.wait("the check after it was saved", sent)).contains("was not declared"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn answers_requests_for_diagnostics_when_they_are_known() {
+        let Some(dir) = live_project("pull") else { return };
+        let mut e = Editor::new(&dir, json!({"textDocument": {"diagnostic": {}}}));
+        let uri = path_to_uri(&format!("{dir}/a.cpp"));
+        e.open(&uri, "#include \"a.h\"\nint x = nope;\n");
+        let of = |previous: Json| json!({"textDocument": {"uri": uri.as_str()}, "previousResultId": previous});
+        let first = e.ask("textDocument/diagnostic", of(Json::Null));
+        assert_eq!((first["kind"].as_str(), errors_in(&first["items"])), (Some("full"), vec![1]));
+        assert_eq!(e.ask("textDocument/diagnostic", of(first["resultId"].clone()))["kind"], "unchanged");
+        // Those that wait get the result of the last text, and one can be taken back.
+        e.edit(&uri, "#include \"a.h\"\n\nint x = nope;\n");
+        let (a, b) = (e.request("textDocument/diagnostic", of(Json::Null)), e.request("textDocument/diagnostic", of(Json::Null)));
+        e.tell("$/cancelRequest", json!({"id": b}));
+        e.edit(&uri, "#include \"a.h\"\n\n\nint x = nope;\n");
+        let mut answers = HashMap::new();
+        while answers.len() < 2 {
+            let m = e.wait("answers", |_| true);
+            assert_ne!(m["method"], "textDocument/publishDiagnostics", "it asks for them itself");
+            if let Some(id) = m["id"].as_u64() {
+                answers.insert(id, m);
+            }
+        }
+        assert_eq!(answers[&b]["error"]["code"].as_i64(), Some(-32800));
+        assert_eq!(errors_in(&answers[&a]["result"]["items"]), [3]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

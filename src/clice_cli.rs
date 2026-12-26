@@ -1,4 +1,4 @@
-//! Zero-dependency `clice`-parity CLI commands & On-Demand C++20/23 PCM Module Cache.
+//! Commands to query a C++ project, and the modules that a check needs.
 //!
 //! Commands:
 //! - `kaon index [stats] [--workspace DIR] [--json]`       — Resumable KCAS-v3 persisted disk index
@@ -10,18 +10,25 @@
 //! - `kaon command <FILE> [--workspace DIR] [--json]`
 //! - `kaon scan [DIR] [--json]`
 
-use crate::cas::{CompressionProfile, decode_kcas, encode_kcas_profile, khash64};
-use crate::cpp_index::{CppWorkspaceIndex, SYM_CLASS, SYM_ENUM, SYM_FUNCTION, SYM_INTERFACE, SYM_METHOD, SYM_MODULE, SYM_NAMESPACE, SYM_STRUCT};
+use crate::cas::khash64;
+use crate::clang_sema::{ClangToolchain, clang_cmd};
+use crate::cpp_index::{
+    CppWorkspaceIndex, Open, SYM_CLASS, SYM_ENUM, SYM_FUNCTION, SYM_INTERFACE, SYM_METHOD, SYM_MODULE, SYM_NAMESPACE,
+    SYM_STRUCT, file_hash, path_key,
+};
 use crate::cpp_modules;
 use crate::json;
 use crate::json::Value as Json;
+use crate::live::{self, CheckCmd, Overlay, Stop};
 use crate::paint;
-use crate::util::{absolute, is_file, join, mkdir, normalize, slashes, which};
+use crate::util::{absolute, join, mkdir, normalize, slashes, which};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
-use std::time::Instant;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 /// Finds workspace root by walking upward for `kaon.toml`, `clice.toml`, `kaon.build`,
 /// `meson.build`, `compile_commands.json`, or `.git`.
@@ -73,110 +80,112 @@ fn sym_kind_name(k: i64) -> &'static str {
 }
 
 // ---------------------------------------------------------------------------
-// On-Demand C++20/23 `.pcm` Precompilation + KCAS v3 Disk Cache
+// The modules that a file imports
 // ---------------------------------------------------------------------------
 
-/// Lazily builds and caches `.pcm` files for all local C++20/23 modules transitively imported by `file`.
-/// Returns extra Clang flags (e.g. `["-fprebuilt-module-path=<dir>"]`) to pass to `clang++ -fsyntax-only`.
-pub fn ensure_module_pcms(ws: &CppWorkspaceIndex, file: &str) -> Vec<String> {
-    let norm = normalize(&slashes(file));
-    let Some(fi) = ws.files.get(&norm) else {
-        return Vec::new();
-    };
-    if fi.module_imports.is_empty() {
-        return Vec::new();
-    }
+/// The modules of the workspace that a file imports, also through others, to be compiled in this order. It has all that
+/// is needed for that, so that nobody waits for the index in the meantime.
+pub struct ModulePlan {
+    dir: String,
+    steps: Vec<ModuleStep>,
+}
 
-    // Collect transitive local module files in post-order (dependencies before importers).
-    let mut visited = HashSet::new();
-    let mut order: Vec<(String, String)> = Vec::new();
-    fn visit(
-        ws: &CppWorkspaceIndex,
-        f: &str,
-        visited: &mut HashSet<String>,
-        order: &mut Vec<(String, String)>,
-    ) {
-        let Some(cur) = ws.files.get(f) else { return };
-        for imp in &cur.module_imports {
-            if let Some(dep_file) = &imp.resolved {
-                if visited.insert(dep_file.clone()) {
-                    visit(ws, dep_file, visited, order);
-                    if let Some(mname) = ws.files.get(dep_file).and_then(|d| d.module_name.as_ref()) {
-                        order.push((mname.clone(), dep_file.clone()));
+struct ModuleStep {
+    name: String,
+    file: String,
+    cmd: CheckCmd,
+    /// Changes with its text, how it's compiled, and all that it uses.
+    key: u64,
+}
+
+/// `None` if the file imports nothing from the workspace.
+pub fn module_plan(ws: &CppWorkspaceIndex, file: &str, open: &Open) -> Option<ModulePlan> {
+    fn visit(ws: &CppWorkspaceIndex, f: &str, open: &Open, seen: &mut HashSet<String>, steps: &mut Vec<ModuleStep>) {
+        let Some(fi) = ws.files.get(f) else { return };
+        for file in fi.module_imports.iter().filter_map(|i| i.resolved.as_ref()) {
+            if !seen.insert(file.clone()) {
+                continue;
+            }
+            visit(ws, file, open, seen, steps);
+            let own = open.get(&path_key(file)).map(|o| o.hash).or_else(|| file_hash(file));
+            let (Some(hash), Some(imported)) = (own, ws.files.get(file)) else { continue };
+            let (Some(name), Some(mut cmd)) = (imported.provides(), clang_cmd(ws, file)) else { continue };
+            cmd.args.extend(ws.all_include_dirs.iter().map(|d| format!("-I{d}")));
+            let mut key = format!("{file}\0{hash:x}\0{:x}\0{cmd:?}", ws.uses(file, open).stamp);
+            key.push_str(&ClangToolchain::discover().version);
+            for i in &imported.module_imports {
+                let before = steps.iter().find(|s| Some(&s.file) == i.resolved.as_ref());
+                key.push_str(&format!("\0{:x}", before.map_or(0, |s| s.key)));
+            }
+            steps.push(ModuleStep { name: name.clone(), file: file.clone(), cmd, key: khash64(key.as_bytes()) });
+        }
+    }
+    let file = normalize(&slashes(file));
+    let (mut seen, mut steps) = (HashSet::from([file.clone()]), Vec::new());
+    visit(ws, &file, open, &mut seen, &mut steps);
+    let dir = join(&join(&ws.root, ".kaon"), "pcm");
+    (!steps.is_empty()).then_some(ModulePlan { dir, steps })
+}
+
+impl ModulePlan {
+    /// Compiles what isn't there yet. Returns the names and the files of the modules, except for those with errors.
+    pub fn build(&self, overlay: Option<&Overlay>, stop: &Stop) -> Vec<(String, String)> {
+        // Those with errors aren't tried again before something changes.
+        static FAILED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let _ = mkdir(&self.dir);
+        let mut built = Vec::new();
+        for s in &self.steps {
+            let start = format!("{}-", s.name.replace(':', "-"));
+            let pcm = join(&self.dir, &format!("{start}{:016x}.pcm", s.key));
+            if !Path::new(&pcm).is_file() {
+                if stop.headers.load(Ordering::Relaxed) || FAILED.lock().unwrap().contains(&s.key) {
+                    continue;
+                }
+                let mut cmd = s.cmd.clone();
+                cmd.add_modules(&built);
+                if let Some(o) = overlay {
+                    cmd.add_copies(o);
+                }
+                // Others may be doing the same.
+                let tmp = format!("{pcm}.{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
+                let mut c = cmd.command();
+                c.args(["-x", "c++-module", "--precompile", &s.file, "-o", &tmp]);
+                let done = live::timed("compiling a module", || live::output_of(&mut c, &stop.headers));
+                if done.is_some() && !Path::new(&tmp).is_file() {
+                    let mut failed = FAILED.lock().unwrap();
+                    failed.push(s.key);
+                    if failed.len() > 1000 {
+                        failed.remove(0);
                     }
                 }
+                let _ = done.is_some() && fs::rename(&tmp, &pcm).is_ok();
+                let _ = fs::remove_file(&tmp);
+                self.forget_old(&start);
+            }
+            if Path::new(&pcm).is_file() {
+                built.push((s.name.clone(), pcm));
             }
         }
-    }
-    visit(ws, &norm, &mut visited, &mut order);
-    if order.is_empty() {
-        return Vec::new();
+        built
     }
 
-    let tc = crate::clang_sema::ClangToolchain::discover();
-    let Some(clang) = tc.clang_pp.clone().or_else(|| tc.clang.clone()) else {
-        return Vec::new();
-    };
-
-    let pcm_dir = join(&join(&ws.root, ".kaon"), "pcm");
-    let cas_dir = join(&join(&ws.root, ".kaon"), "pcm-cas");
-    let _ = mkdir(&pcm_dir);
-    let _ = mkdir(&cas_dir);
-
-    let mut built_any = false;
-    for (mod_name, mod_file) in &order {
-        // A module also depends on what it includes and imports.
-        let deps = ws.dependency_stamp(mod_file);
-        let Ok(src_bytes) = fs::read(mod_file) else { continue };
-        let std_flag = ws
-            .compile_cmd_for(mod_file)
-            .and_then(|c| c.std_flag.as_deref())
-            .unwrap_or("-std=c++23");
-        let safe_mod = mod_name.replace(':', "-");
-        let pcm_path = join(&pcm_dir, &format!("{safe_mod}.pcm"));
-        let key_hash = khash64(format!("{:016x} {std_flag} {deps:016x}", khash64(&src_bytes)).as_bytes());
-        let key_text = format!("{key_hash:016x}");
-        let cas_blob = join(&cas_dir, &format!("{safe_mod}-{key_text}.kcas"));
-        // Says which version of the module the `.pcm` is of.
-        let key_path = format!("{pcm_path}.key");
-
-        // Reuse cached KCAS v3 `.pcm` across sessions if available.
-        if is_file(&pcm_path) && fs::read_to_string(&key_path).is_ok_and(|k| k == key_text) {
-            built_any = true;
-            continue;
-        }
-        let _ = fs::remove_file(&key_path);
-        let cached = fs::read(&cas_blob).ok().and_then(|enc| decode_kcas(&enc).ok());
-        if cached.is_some_and(|raw| fs::write(&pcm_path, raw).is_ok()) {
-            let _ = fs::write(&key_path, &key_text);
-            built_any = true;
-            continue;
-        }
-
-        let mut cmd = Command::new(&clang);
-        cmd.arg("-x")
-            .arg("c++-module")
-            .arg(std_flag)
-            .arg("--precompile")
-            .arg(format!("-fprebuilt-module-path={pcm_dir}"));
-        for inc in &ws.all_include_dirs {
-            cmd.arg(format!("-I{inc}"));
-        }
-        cmd.arg(mod_file).arg("-o").arg(&pcm_path);
-        if cmd.output().is_ok_and(|o| o.status.success()) && is_file(&pcm_path) {
-            if let Ok(raw_pcm) = fs::read(&pcm_path) {
-                let enc = encode_kcas_profile(&raw_pcm, CompressionProfile::Deep);
-                let _ = fs::write(&cas_blob, enc);
+    /// Keeps the last versions of a module, and all that may be in use.
+    fn forget_old(&self, start: &str) {
+        let mut found: Vec<_> = fs::read_dir(&self.dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().strip_prefix(start).is_some_and(|r| r.find('.') == Some(16)))
+            .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+            .collect();
+        found.sort();
+        found.reverse();
+        for (time, path) in found.into_iter().skip(4) {
+            if time.elapsed().is_ok_and(|t| t > Duration::from_secs(600)) {
+                let _ = fs::remove_file(path);
             }
-            let _ = fs::write(&key_path, &key_text);
-            built_any = true;
         }
-    }
-
-    if built_any {
-        vec![format!("-fprebuilt-module-path={pcm_dir}")]
-    } else {
-        Vec::new()
     }
 }
 
@@ -581,7 +590,8 @@ fn refactor_ast_cmd(op: &str, args: &[String]) -> Result<u8, String> {
             let (sl, sc) = parse_pos_pair(s)?;
             let (el, ec) = parse_pos_pair(e)?;
             let fname = name_override.as_deref().unwrap_or("extracted_helper");
-            crate::refactor::extract_function(&ws, &file, &text, sl, sc, el, ec, fname, true)
+            let types = || crate::clang_sema::query_sema_ast(&ws, &file, &text);
+            crate::refactor::extract_function(&file, &text, sl, sc, el, ec, fname, &types)
         }
         "inline-var" => {
             let (ln, col) = parse_pos_pair(pos_arg)?;

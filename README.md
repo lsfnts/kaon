@@ -175,6 +175,8 @@ set the project up with both, with the same options, and run `tools/compare.py M
 | `src/introspect.rs` | `introspect`, `graph`, `analyze` (PGBO telemetry), `diff`, `doctor` (`--hygiene`, `--repro`), `clean` |
 | `src/fmt.rs` | canonical formatter for `kaon.build` / `meson.build` / `kaon.options` |
 | `src/lsp.rs` | built-in stdio JSON-RPC 2.0 Language Server (`kaon lsp`) |
+| `src/worker.rs` | checks files for the language server in the background, and stops when there is an edit |
+| `src/live.rs` | the check itself, with Clang or GCC: compiles the headers of a file once, reads those that aren't saved yet from the editor, and reads Clang's syntax tree as it's written |
 | `src/json.rs` | zero-dependency RFC 8259 SIMD JSON parser and writer |
 | `src/simd.rs` | searches text with AVX-512, AVX2, SSE4.2 or NEON |
 | `src/runner.rs` | native executor dispatch, `test` (`--affected`), `watch`, `ide` sync |
