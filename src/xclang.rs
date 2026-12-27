@@ -4,14 +4,19 @@
 //! (zero Node/external dependencies), and reports discovered Clang/LLVM toolchain info.
 
 use crate::clang_sema::toolchain_summary;
+use crate::interp::Interp;
+use crate::toolchain::{Compiler, Machine};
 use crate::util::*;
 use crate::value_of;
+use std::collections::HashMap;
 use std::path::Path;
+use std::rc::Rc;
 
 const TOOLCHAIN_USAGE: &str = "\
 usage:
   kaon toolchain xclang --target <TRIPLE> [--tree <DIR>] [--native] [--inherits <PROFILE>]
-                        [--thinlto] [--no-exceptions] [--no-rtti] [--native-arch] [-o|--out <FILE>]
+                        [--thinlto | --full-lto] [--wpd] [--no-exceptions] [--no-rtti]
+                        [--native-arch] [-o|--out <FILE>]
   kaon toolchain info [--json]
 
 Generate a Kaon native file, cross file, or profile for an xclang (or standard Clang/LLVM) tree.
@@ -74,6 +79,8 @@ pub struct XclangConfig {
     pub inherits: Option<String>,
     pub native: bool,
     pub thinlto: bool,
+    pub full_lto: bool,
+    pub wpd: bool,
     pub no_exceptions: bool,
     pub no_rtti: bool,
     pub native_arch: bool,
@@ -84,6 +91,10 @@ pub fn render_machine_file(cfg: &XclangConfig) -> String {
     let tree = slashes(&cfg.tree).trim_end_matches('/').to_string();
     let bin = |name: &str| format!("{tree}/bin/{name}{}", cfg.host_exe);
     let meta = parse_target(&cfg.target);
+    let gnu_lld = !meta.is_msvc
+        && meta.system != "darwin"
+        && meta.system != "emscripten"
+        && meta.system != "wasi";
 
     let mut c_args = vec![format!("--target={}", cfg.target)];
     let mut cpp_args = vec![format!("--target={}", cfg.target)];
@@ -93,10 +104,50 @@ pub fn render_machine_file(cfg: &XclangConfig) -> String {
         c_args.push("-march=native".into());
         cpp_args.push("-march=native".into());
     }
-    if cfg.thinlto {
+    let uses_lto = cfg.thinlto || cfg.full_lto;
+    let emits_lld_flags = gnu_lld || (uses_lto && !meta.is_msvc && meta.system != "emscripten" && meta.system != "wasi");
+    if emits_lld_flags {
+        link_args.push("-fuse-ld=lld".into());
+    }
+    if cfg.full_lto {
+        c_args.push("-flto=full".into());
+        cpp_args.push("-flto=full".into());
+        link_args.push("-flto=full".into());
+    } else if cfg.thinlto {
         c_args.push("-flto=thin".into());
         cpp_args.push("-flto=thin".into());
         link_args.push("-flto=thin".into());
+    }
+    if uses_lto {
+        if cfg.wpd {
+            cpp_args.push("-fsplit-lto-unit".into());
+            cpp_args.push("-fwhole-program-vtables".into());
+            cpp_args.push("-fvisibility=hidden".into());
+            cpp_args.push("-fvisibility-inlines-hidden".into());
+        } else if cfg.thinlto && !cfg.full_lto {
+            c_args.push("-fno-split-lto-unit".into());
+            cpp_args.push("-fno-split-lto-unit".into());
+        }
+        if !meta.is_msvc && meta.system != "emscripten" && meta.system != "wasi" {
+            link_args.push("-Wl,--lto-O3".into());
+            link_args.push("-Wl,--lto-CGO3".into());
+            link_args.push("-Wl,-mllvm,-enable-ext-tsp-block-placement=true".into());
+            link_args.push("-Wl,-mllvm,-hot-cold-split=true".into());
+            if cfg.full_lto {
+                link_args.push("-Wl,--lto-partitions=8".into());
+            } else {
+                link_args.push("-Wl,-mllvm,-import-instr-limit=150".into());
+                if gnu_lld {
+                    link_args.push("-Wl,--thinlto-jobs=all".into());
+                }
+            }
+            if gnu_lld {
+                link_args.push("-Wl,--threads=all".into());
+            }
+            if meta.system == "linux" {
+                link_args.push("-Wl,--call-graph-profile-sort=cdsort".into());
+            }
+        }
     }
     if cfg.no_exceptions {
         cpp_args.push("-fno-exceptions".into());
@@ -104,7 +155,7 @@ pub fn render_machine_file(cfg: &XclangConfig) -> String {
     if cfg.no_rtti {
         cpp_args.push("-fno-rtti".into());
     }
-    if meta.system != "darwin" && meta.system != "emscripten" && meta.system != "wasi" {
+    if gnu_lld {
         link_args.push("-Wl,--icf=safe".into());
         link_args.push("-Wl,--gc-sections".into());
     }
@@ -173,6 +224,143 @@ fn discover_xclang_tree() -> Option<String> {
     None
 }
 
+/// The path of a program in the xclang tree, if there is a tree and it has that program.
+pub fn tool(name: &str) -> Option<String> {
+    which(&format!("{}/bin/{name}", discover_xclang_tree()?))
+}
+
+/// Like `tool`, but only if `compiler` is from the xclang tree too: tools of different toolchains don't always fit.
+pub fn tool_for(compiler: &str, name: &str) -> Option<String> {
+    let tool = tool(name)?;
+    (dirname(&which(compiler)?) == dirname(&tool)).then_some(tool)
+}
+
+/// The targets that a tree has libraries for, which are in a folder with the target's name.
+fn targets(tree: &str) -> Vec<String> {
+    let names = std::fs::read_dir(tree).into_iter().flatten().flatten().filter(|e| e.path().is_dir());
+    let mut names: Vec<String> = names
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.matches('-').count() >= 2)
+        .collect();
+    names.sort();
+    names
+}
+
+/// What Rust calls a target of xclang.
+fn rust_target(triple: &str) -> String {
+    let arch = triple.split('-').next().unwrap_or_default().replace("arm64", "aarch64");
+    let rest = if triple.contains("msvc") {
+        "pc-windows-msvc"
+    } else if triple.contains("windows") || triple.contains("mingw") {
+        "pc-windows-gnullvm"
+    } else if triple.contains("apple") {
+        "apple-darwin"
+    } else if triple.contains("musl") {
+        "unknown-linux-musl"
+    } else {
+        "unknown-linux-gnu"
+    };
+    format!("{arch}-{rest}")
+}
+
+/// Prepares a build for one of xclang's targets (`b_target`), as a cross file would. `native` are the programs from
+/// native files, which are for this machine. Others that are already there, as from a profile, go before xclang's.
+pub fn apply_target(i: &mut Interp, triple: &str, native: HashMap<String, Vec<String>>) -> Result<(), String> {
+    let tree = discover_xclang_tree()
+        .ok_or("b_target needs xclang, which is neither in $XCLANG_ROOT, $KAON_LLVM_DIR nor ~/.local/xclang")?;
+    // Clang names the files with a target's settings in its own way.
+    if !is_file(&format!("{tree}/bin/{}.cfg", triple.replace("-w64-mingw32", "-w64-windows-gnu"))) {
+        return Err(format!("xclang doesn't have the target `{triple}`. It has {}", targets(&tree).join(", ")));
+    }
+    let meta = parse_target(triple);
+    let flag = format!("--target={triple}");
+    let fetched = |sdk: &str| Path::new(&format!("{tree}/sdk/{sdk}")).is_dir();
+    let missing = if meta.system == "darwin" && !cfg!(target_os = "macos") && !fetched("macos") {
+        Some(("macos", "Apple's macOS SDK", ""))
+    } else if meta.is_msvc && !fetched("windows") {
+        // Clang may find those of Visual Studio, but not always.
+        let clang = tool("clang").unwrap_or_default();
+        let ask = [clang, flag.clone(), "-fsyntax-only".into(), "-x".into(), "c".into(), "-".into()];
+        let found = run_readonly(&ask, "", &[], Some("#include <vcruntime.h>\n")).is_ok_and(|o| o.code == 0);
+        let other = if cfg!(windows) { ", or use a developer prompt of Visual Studio" } else { "" };
+        (!found).then_some(("windows", "Microsoft's libraries and Windows SDK, which Clang doesn't find", other))
+    } else {
+        None
+    };
+    if let Some((sdk, what, other)) = missing {
+        return Err(format!(
+            "`{triple}` needs {what}. If you accept the license, get it with: xclang sdk fetch {sdk} --accept-license{other}"
+        ));
+    }
+
+    i.binaries.retain(|k, v| native.get(k) != Some(v));
+    let ar = if meta.is_msvc { "llvm-lib" } else { "llvm-ar" };
+    for (name, program, takes_target) in [
+        ("c", "clang", true),
+        ("objc", "clang", true),
+        ("cpp", "clang++", true),
+        ("objcpp", "clang++", true),
+        ("windres", "llvm-windres", true),
+        ("ar", ar, false),
+        ("strip", "llvm-strip", false),
+    ] {
+        if let Some(p) = tool(program) {
+            let cmd = if takes_target { vec![p, flag.clone()] } else { vec![p] };
+            i.binaries.entry(name.into()).or_insert(cmd);
+        }
+    }
+    let rustc = native.get("rust").cloned().or_else(|| {
+        let v = std::env::var("RUSTC").ok().filter(|v| !v.trim().is_empty())?;
+        Some(v.split_whitespace().map(str::to_string).collect())
+    });
+    let mut rustc = rustc.unwrap_or_else(|| vec!["rustc".into()]);
+    rustc.extend(["--target".to_string(), rust_target(triple)]);
+    i.binaries.entry("rust".into()).or_insert(rustc);
+
+    i.native_binaries = native;
+    i.cross = true;
+    i.machine = Rc::new(Machine {
+        system: meta.system.into(),
+        cpu_family: meta.cpu_family.into(),
+        cpu: meta.cpu.into(),
+        endian: "little".into(),
+    });
+    // xclang's musl is only there as a static library.
+    if meta.is_musl && !i.opts.given.contains_key("default_library") {
+        i.opts.give(HashMap::from([("default_library".to_string(), "static".to_string())]));
+    }
+    Ok(())
+}
+
+/// What rustc needs to link with the libraries of xclang instead of GCC's, or its own.
+pub fn rust_link_args(c: &Compiler, target: &str) -> Vec<String> {
+    let args: &[&str] = if !c.xclang() {
+        &[]
+    } else if target.ends_with("-linux-musl") {
+        &["-Clink-self-contained=no"]
+    } else if target == "x86_64-unknown-linux-gnu" {
+        &["-Clink-arg=-l:libunwind.a", "-Clinker-features=-lld"]
+    } else if target.ends_with("-linux-gnu") {
+        &["-Clink-arg=-l:libunwind.a"]
+    } else {
+        &[]
+    };
+    args.iter().map(|a| a.to_string()).collect()
+}
+
+/// The same for Microsoft's ABI, where rustc calls the linker itself. xclang's code uses the C runtime as a static
+/// library, but the part of it that belongs to Windows as a shared one.
+pub fn rust_msvc_link_args(c: &Compiler) -> Vec<String> {
+    let Some(linker) = tool_for(&c.link_cmd[0], "lld-link").filter(|_| c.msvc()) else { return vec![] };
+    let mut args = vec![format!("-Clinker={linker}"), "-Ctarget-feature=+crt-static".into()];
+    let sdk = format!("{}/sdk/windows", dirname(dirname(&linker)));
+    if Path::new(&sdk).is_dir() {
+        args.push(format!("-Clink-arg=/winsysroot:{sdk}"));
+    }
+    args.extend(["/nodefaultlib:libucrt.lib", "/defaultlib:ucrt.lib", "/ignore:4099"].map(|a| format!("-Clink-arg={a}")));
+    args
+}
+
 pub fn toolchain_cmd(args: &[String]) -> Result<u8, String> {
     match args.first().map(String::as_str) {
         Some("xclang") => xclang_generate_cmd(&args[1..]),
@@ -187,9 +375,13 @@ pub fn toolchain_cmd(args: &[String]) -> Result<u8, String> {
 
 fn info_cmd(args: &[String]) -> Result<u8, String> {
     let as_json = args.iter().any(|a| a == "--json");
-    let summary = toolchain_summary();
+    let mut summary = toolchain_summary();
+    if let Some(tree) = discover_xclang_tree() {
+        summary.insert("targets".into(), targets(&tree).join(" "));
+        summary.insert("xclang".into(), tree);
+    }
     if as_json {
-        println!("{:#}", crate::json!(summary));
+        println!("{:#}", json!(summary));
     } else {
         for (k, v) in summary {
             println!("{k}: {v}");
@@ -205,6 +397,8 @@ fn xclang_generate_cmd(args: &[String]) -> Result<u8, String> {
     let mut inherits: Option<String> = None;
     let mut native = false;
     let mut thinlto = false;
+    let mut full_lto = false;
+    let mut wpd = false;
     let mut no_exceptions = false;
     let mut no_rtti = false;
     let mut native_arch = false;
@@ -226,6 +420,10 @@ fn xclang_generate_cmd(args: &[String]) -> Result<u8, String> {
             native = true;
         } else if a == "--thinlto" {
             thinlto = true;
+        } else if a == "--full-lto" {
+            full_lto = true;
+        } else if a == "--wpd" {
+            wpd = true;
         } else if a == "--no-exceptions" {
             no_exceptions = true;
         } else if a == "--no-rtti" {
@@ -255,6 +453,8 @@ fn xclang_generate_cmd(args: &[String]) -> Result<u8, String> {
         inherits,
         native,
         thinlto,
+        full_lto,
+        wpd,
         no_exceptions,
         no_rtti,
         native_arch,
@@ -288,6 +488,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn names_targets_for_rust() {
+        for (ours, rust) in [
+            ("aarch64-w64-mingw32", "aarch64-pc-windows-gnullvm"),
+            ("x86_64-pc-linux-gnu", "x86_64-unknown-linux-gnu"),
+            ("arm64-apple-macos", "aarch64-apple-darwin"),
+            ("x86_64-unknown-linux-musl", "x86_64-unknown-linux-musl"),
+            ("x86_64-pc-windows-msvc", "x86_64-pc-windows-msvc"),
+        ] {
+            assert_eq!(rust_target(ours), rust);
+        }
+    }
+
+    #[test]
     fn renders_native_mingw_profile() {
         let ini = render_machine_file(&XclangConfig {
             tree: "C:/xclang".into(),
@@ -295,10 +508,9 @@ mod tests {
             inherits: Some("release".into()),
             native: true,
             thinlto: true,
-            no_exceptions: false,
-            no_rtti: false,
             native_arch: true,
             host_exe: ".exe",
+            ..Default::default()
         });
         assert!(ini.contains("[profile]\ninherits = 'release'\n"));
         assert!(ini.contains("c = 'C:/xclang/bin/clang.exe'"));
@@ -306,9 +518,34 @@ mod tests {
         assert!(ini.contains("ar = 'C:/xclang/bin/llvm-ar.exe'"));
         assert!(ini.contains("clang-scan-deps = 'C:/xclang/bin/clang-scan-deps.exe'"));
         assert!(ini.contains("windres = 'C:/xclang/bin/llvm-windres.exe'"));
-        assert!(ini.contains("'-march=native', '-flto=thin'"));
+        assert!(ini.contains("'-march=native', '-flto=thin', '-fno-split-lto-unit'"));
+        assert!(ini.contains("'-Wl,--lto-O3', '-Wl,--lto-CGO3'"));
+        assert!(ini.contains("'-Wl,-mllvm,-enable-ext-tsp-block-placement=true'"));
+        assert!(ini.contains("'-Wl,-mllvm,-hot-cold-split=true'"));
+        assert!(ini.contains("'-Wl,-mllvm,-import-instr-limit=150'"));
+        assert!(ini.contains("'-Wl,--thinlto-jobs=all', '-Wl,--threads=all'"));
+        assert!(!ini.contains("--call-graph-profile-sort=cdsort"));
         assert!(ini.contains("'-Wl,--icf=safe', '-Wl,--gc-sections'"));
         assert!(!ini.contains("[host_machine]"));
+    }
+
+    #[test]
+    fn renders_full_lto_and_wpd_linux() {
+        let ini = render_machine_file(&XclangConfig {
+            tree: "/opt/xclang".into(),
+            target: "x86_64-unknown-linux-gnu".into(),
+            full_lto: true,
+            wpd: true,
+            host_exe: "",
+            ..Default::default()
+        });
+        assert!(ini.contains("'-flto=full'"));
+        assert!(ini.contains("'-fsplit-lto-unit', '-fwhole-program-vtables', '-fvisibility=hidden', '-fvisibility-inlines-hidden'"));
+        assert!(!ini.contains("-fno-split-lto-unit"));
+        assert!(ini.contains("'-Wl,--lto-O3', '-Wl,--lto-CGO3'"));
+        assert!(ini.contains("'-Wl,--lto-partitions=8'"));
+        assert!(ini.contains("'-Wl,--call-graph-profile-sort=cdsort'"));
+        assert!(!ini.contains("--thinlto-jobs=all"));
     }
 
     #[test]
@@ -316,13 +553,10 @@ mod tests {
         let ini = render_machine_file(&XclangConfig {
             tree: "/opt/xclang".into(),
             target: "aarch64-unknown-linux-musl".into(),
-            inherits: None,
-            native: false,
-            thinlto: false,
             no_exceptions: true,
             no_rtti: true,
-            native_arch: false,
             host_exe: "",
+            ..Default::default()
         });
         assert!(ini.contains("c = '/opt/xclang/bin/clang'"));
         assert!(ini.contains("'-fno-exceptions', '-fno-rtti'"));
@@ -336,19 +570,24 @@ mod tests {
         let msvc = render_machine_file(&XclangConfig {
             tree: "C:/xclang".into(),
             target: "x86_64-pc-windows-msvc".into(),
+            thinlto: true,
             host_exe: ".exe",
             ..Default::default()
         });
         assert!(msvc.contains("ar = 'C:/xclang/bin/llvm-lib.exe'"));
         assert!(msvc.contains("system = 'windows'"));
+        assert!(!msvc.contains("--lto-O3"));
 
         let darwin = render_machine_file(&XclangConfig {
             tree: "/opt/xclang".into(),
             target: "aarch64-apple-darwin".into(),
+            thinlto: true,
             host_exe: "",
             ..Default::default()
         });
         assert!(!darwin.contains("--icf=safe"));
+        assert!(!darwin.contains("--thinlto-jobs=all"));
+        assert!(darwin.contains("'-Wl,--lto-O3', '-Wl,--lto-CGO3'"));
         assert!(darwin.contains("system = 'darwin'"));
     }
 }

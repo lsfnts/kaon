@@ -224,6 +224,20 @@ fn tokenize_cpp(src: &str) -> Vec<String> {
             out.push("\"\"".into());
             continue;
         }
+        // Numeric literal (including C++14 digit separators like `1'000`, `0xFF'FF`)
+        if c.is_ascii_digit() {
+            i += 1;
+            while i < b.len() {
+                if b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'.' {
+                    i += 1;
+                } else if b[i] == b'\'' && i + 1 < b.len() && b[i + 1].is_ascii_alphanumeric() {
+                    i += 2;
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
         // Normal string or char literal
         if c == b'"' || c == b'\'' {
             let q = c;

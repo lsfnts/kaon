@@ -418,14 +418,19 @@ impl SharedHub {
     }
 
     pub fn workspace_key_for(&self, file_path: &str, client_roots: &[String]) -> String {
-        let norm = normalize(&slashes(file_path));
+        let norm_k = path_key(file_path);
         // Longest matching root wins.
         let mut best: Option<&str> = None;
         for r in client_roots.iter().map(String::as_str).chain(self.workspaces.keys().map(String::as_str)) {
-            if !r.is_empty() && norm.starts_with(r) && self.workspaces.contains_key(r) {
-                if best.is_none_or(|b| r.len() > b.len()) {
-                    best = Some(r);
-                }
+            if r.is_empty() || !self.workspaces.contains_key(r) {
+                continue;
+            }
+            let rk = path_key(r);
+            let matches = norm_k == rk
+                || (rk.ends_with('/') && norm_k.starts_with(&rk))
+                || norm_k.strip_prefix(&rk).is_some_and(|rest| rest.starts_with('/'));
+            if matches && best.is_none_or(|b| r.len() > b.len()) {
+                best = Some(r);
             }
         }
         best.unwrap_or("").to_string()
@@ -675,11 +680,31 @@ pub fn run_cpp_diagnostics(file_path: &str, text: &str, cpp: &CppWorkspaceIndex)
 
 /// What the compiler says about `text`, or nothing if there is no compiler. That it couldn't check it is an error.
 pub fn check_syntax(file_path: &str, text: &str, cpp: &CppWorkspaceIndex) -> Result<Option<Vec<Json>>, String> {
+    check_syntax_with_overlay(file_path, text, cpp, &Open::new())
+}
+
+/// Same as [`check_syntax`], substituting any unsaved files in `open` via Clang's `-ivfsoverlay`
+/// so callers never need to mutate files on disk.
+pub fn check_syntax_with_overlay(
+    file_path: &str,
+    text: &str,
+    cpp: &CppWorkspaceIndex,
+    open: &Open,
+) -> Result<Option<Vec<Json>>, String> {
     let Some(mut cmd) = syntax_cmd(file_path, cpp) else { return Ok(None) };
     let compiler = cmd.compiler.clone();
     let stop = Stop::default();
-    if !cmd.is_gcc && let Some(p) = crate::ide_cli::module_plan(cpp, file_path, &Open::new()) {
+    if !cmd.is_gcc && let Some(p) = crate::ide_cli::module_plan(cpp, file_path, open) {
         cmd.add_modules(&p.build(None, &stop));
+    }
+    let files: Vec<OpenFile> = open.values().cloned().collect();
+    let ov = if !cmd.is_gcc && !files.is_empty() {
+        crate::live::overlay(&files)
+    } else {
+        None
+    };
+    if let Some(ref o) = ov {
+        cmd.add_copies(o);
     }
     let said = crate::live::messages(&cmd, text, &stop, false).map_err(|e| format!("can't run {compiler}: {e}"))?;
     let (success, stderr) = said.unwrap_or_default();
@@ -1538,7 +1563,11 @@ fn handle_in_bytes(
                             }
                         }
                         for imp in &fi.module_imports {
-                            if let Some(target) = ws.module_map.get(&imp.module_name) {
+                            if let Some(target) = imp
+                                .resolved
+                                .as_deref()
+                                .or_else(|| ws.module_map.get(&imp.module_name).map(String::as_str))
+                            {
                                 links.push(json!({
                                     "range": {
                                         "start": {"line": imp.line, "character": 0},
@@ -1593,7 +1622,7 @@ fn handle_in_bytes(
                     .collect();
                 let active = ws
                     .active_header_context
-                    .get(&path)
+                    .get(&path_key(&path))
                     .map(|p| Json::from(path_to_uri(p)))
                     .unwrap_or(Json::Null);
                 json!({"active": active, "contexts": contexts})
@@ -1971,7 +2000,11 @@ fn handle_in_bytes(
                                 .module_imports
                                 .iter()
                                 .find(|imp| imp.line == line)
-                                .and_then(|imp| ws.module_map.get(&imp.module_name))
+                                .and_then(|imp| {
+                                    imp.resolved
+                                        .as_deref()
+                                        .or_else(|| ws.module_map.get(&imp.module_name).map(String::as_str))
+                                })
                             {
                                 return Some(json!({
                                     "uri": path_to_uri(target),
@@ -2340,7 +2373,13 @@ fn handle_in_bytes(
                                 crate::clang_sema::run_clang_tidy(ws, &path, None)
                             };
                             if let Some(report) = report {
-                                for fix in report.fixes.into_iter().take(12) {
+                                let cur_key = path_key(&path);
+                                for fix in report
+                                    .fixes
+                                    .into_iter()
+                                    .filter(|f| f.file.is_empty() || path_key(&f.file) == cur_key)
+                                    .take(12)
+                                {
                                     let (sl, sc) = crate::clang_sema::byte_offset_to_line_col(t, fix.offset);
                                     let (el, ec) = crate::clang_sema::byte_offset_to_line_col(t, fix.offset + fix.length);
                                     let mut ch = json::Map::new();

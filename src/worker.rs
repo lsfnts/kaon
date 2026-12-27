@@ -4,7 +4,6 @@
 use crate::clang_sema::{MacroInfo, SemaInfo, SemaSymbol, TidyJob, macro_info, tidy_job};
 use crate::ide_cli::ModulePlan;
 use crate::cpp_index::{Open, OpenFile, file_hash, path_key};
-use crate::json;
 use crate::json::Value as Json;
 use crate::live::{self, CheckCmd, Stop};
 use crate::lsp::{Columns, PositionEncoding, SharedHub, parse_compiler_diagnostics, uri_to_path, write_lsp_message};
@@ -141,7 +140,12 @@ fn diagnostics(compiler: &str, ok: bool, messages: &str) -> Vec<Json> {
     let mut error = messages.lines().find(|l| !l.trim().is_empty()).unwrap_or("no message").to_string();
     for l in messages.lines() {
         if let Some(n) = l.strip_prefix("In file included from <stdin>:") {
-            line = n.split(|c: char| !c.is_ascii_digit()).next().and_then(|n| n.parse::<usize>().ok()).unwrap_or(1) - 1;
+            line = n
+                .split(|c: char| !c.is_ascii_digit())
+                .next()
+                .and_then(|n| n.parse::<usize>().ok())
+                .unwrap_or(1)
+                .saturating_sub(1);
         }
         if l.contains("error") {
             error = l.trim().to_string();
@@ -309,9 +313,24 @@ struct State {
 }
 
 impl State {
+    fn next_ready_uri(&self) -> Option<String> {
+        let hub = self.hub.read().unwrap();
+        let ready = |u: &&String| self.docs.get(*u).is_none_or(|d| !hub.is_indexing(d));
+        self.changed
+            .iter()
+            .rev()
+            .find(ready)
+            .or_else(|| self.pulls.iter().rev().map(|(_, _, u)| u).find(ready))
+            .cloned()
+    }
+
+    fn is_tidy_ready(&self) -> bool {
+        self.tidy.as_ref().is_some_and(|d| !self.hub.read().unwrap().is_indexing(d))
+    }
+
     fn work(mut self, incoming: &Receiver<Ask>) {
         loop {
-            if self.changed.is_empty() && self.pulls.is_empty() && !self.others && self.tidy.is_none() {
+            if self.next_ready_uri().is_none() && !self.others && !self.is_tidy_ready() {
                 match incoming.recv() {
                     Ok(a) => self.take(a),
                     Err(_) => return,
@@ -324,11 +343,13 @@ impl State {
                     Err(RecvTimeoutError::Disconnected) => return,
                 }
             }
-            if let Some(uri) = self.changed.last().or(self.pulls.last().map(|(_, _, uri)| uri)).cloned() {
+            if let Some(uri) = self.next_ready_uri() {
                 self.check(&uri);
             } else if std::mem::take(&mut self.others) {
                 self.check_others();
-            } else if let Some(d) = self.tidy.take() {
+            } else if self.is_tidy_ready()
+                && let Some(d) = self.tidy.take()
+            {
                 self.run_tidy(d);
             }
         }

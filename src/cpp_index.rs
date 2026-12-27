@@ -996,7 +996,7 @@ impl CppWorkspaceIndex {
             let mut i = 0;
             let mut in_str = false;
             while i < b.len() {
-                if b[i] == b'"' && (i == 0 || b[i - 1] != b'\\') {
+                if b[i] == b'"' && !is_escaped(b, i) {
                     in_str = !in_str;
                     i += 1;
                     continue;
@@ -1515,7 +1515,7 @@ fn split_call_arg_positions(code: &str, start_after_lparen: usize) -> Vec<usize>
     let mut depth = 0usize;
     let mut in_str = false;
     while i < b.len() {
-        if b[i] == b'"' && (i == 0 || b[i - 1] != b'\\') {
+        if b[i] == b'"' && !is_escaped(b, i) {
             in_str = !in_str;
         } else if !in_str {
             match b[i] {
@@ -1700,7 +1700,7 @@ pub fn index_cpp_text(file: &str, text: &str, include_dirs: &[String], root: &st
             } else if let Some(rest) = after.strip_prefix("define") {
                 let r = rest.trim_start();
                 if let Some(name) = leading_ident(r) {
-                    let col = line.find(name).unwrap_or(0);
+                    let col = find_ident(line, name).unwrap_or(0);
                     symbols.push(CppSymbol {
                         name: name.to_string(),
                         qualified: name.to_string(),
@@ -1744,7 +1744,7 @@ pub fn index_cpp_text(file: &str, text: &str, include_dirs: &[String], root: &st
                         });
                     }
                 }
-                let col = line.find(mname).unwrap_or(0);
+                let col = find_ident(line, mname).unwrap_or(0);
                 symbols.push(CppSymbol {
                     name: mname.to_string(),
                     qualified: mname.to_string(),
@@ -1783,7 +1783,7 @@ pub fn index_cpp_text(file: &str, text: &str, include_dirs: &[String], root: &st
             if let Some((lhs, _)) = rest.split_once('=') {
                 let name = lhs.trim();
                 if is_valid_ident(name) {
-                    let col = line.find(name).unwrap_or(0);
+                    let col = find_ident(line, name).unwrap_or(0);
                     symbols.push(CppSymbol {
                         name: name.to_string(),
                         qualified: qualify(&prefix, name),
@@ -1810,7 +1810,7 @@ pub fn index_cpp_text(file: &str, text: &str, include_dirs: &[String], root: &st
             if !name_part.is_empty() && !name_part.contains('=') {
                 let short = name_part.rsplit("::").next().unwrap_or(name_part);
                 if is_valid_ident(short) {
-                    let col = line.find(short).unwrap_or(0);
+                    let col = find_ident(line, short).unwrap_or(0);
                     let qual = qualify(&prefix, name_part);
                     let idx = symbols.len();
                     symbols.push(CppSymbol {
@@ -1832,7 +1832,7 @@ pub fn index_cpp_text(file: &str, text: &str, include_dirs: &[String], root: &st
                 }
             }
         } else if let Some((kind, name, is_def, bases)) = parse_type_decl(code) {
-            let col = line.find(&name).unwrap_or(0);
+            let col = find_ident(line, &name).unwrap_or(0);
             let qual = qualify(&prefix, &name);
             let kw = match kind {
                 SYM_CLASS => "class",
@@ -1863,7 +1863,7 @@ pub fn index_cpp_text(file: &str, text: &str, include_dirs: &[String], root: &st
                 if let Some((lhs, _)) = rest.split_once('=') {
                     let name = lhs.trim();
                     if is_valid_ident(name) {
-                        let col = line.find(name).unwrap_or(0);
+                        let col = find_ident(line, name).unwrap_or(0);
                         symbols.push(CppSymbol {
                             name: name.to_string(),
                             qualified: qualify(&prefix, name),
@@ -1883,7 +1883,7 @@ pub fn index_cpp_text(file: &str, text: &str, include_dirs: &[String], root: &st
                 }
             }
         } else if let Some((name, is_def, sig, params)) = parse_func_decl(code) {
-            let col = line.find(&name).unwrap_or(0);
+            let col = find_ident(line, &name).unwrap_or(0);
             let in_class = scope_stack.iter().any(|(s, _, _)| s.is_some());
             let kind = if in_class && !name.contains("::") { SYM_METHOD } else { SYM_FUNCTION };
             let short = name.rsplit("::").next().unwrap_or(&name).to_string();
@@ -1965,12 +1965,43 @@ fn qualify(prefix: &str, name: &str) -> String {
     }
 }
 
+fn is_escaped(b: &[u8], i: usize) -> bool {
+    let mut bs = 0usize;
+    let mut k = i;
+    while k > 0 && b[k - 1] == b'\\' {
+        bs += 1;
+        k -= 1;
+    }
+    bs % 2 == 1
+}
+
+fn find_ident(line: &str, name: &str) -> Option<usize> {
+    if name.is_empty() {
+        return None;
+    }
+    let b = line.as_bytes();
+    let nlen = name.len();
+    let mut from = 0;
+    while let Some(rel) = line[from..].find(name) {
+        let s = from + rel;
+        let e = s + nlen;
+        let left_ok = s == 0 || !is_ident_byte(b[s - 1]);
+        let right_ok = e == b.len() || !is_ident_byte(b[e]);
+        if left_ok && right_ok {
+            return Some(s);
+        }
+        let step = line[s..].chars().next().map_or(1, char::len_utf8);
+        from = s + step;
+    }
+    None
+}
+
 fn strip_line_comment(s: &str) -> &str {
     let b = s.as_bytes();
     let mut in_str = false;
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'"' && (i == 0 || b[i - 1] != b'\\') {
+        if b[i] == b'"' && !is_escaped(b, i) {
             in_str = !in_str;
         } else if !in_str && b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
             return s[..i].trim_end();
@@ -2190,7 +2221,7 @@ fn count_braces(s: &str) -> (usize, usize) {
     let mut closes = 0usize;
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'"' && (i == 0 || b[i - 1] != b'\\') {
+        if b[i] == b'"' && !is_escaped(b, i) {
             in_str = !in_str;
         } else if !in_str {
             if b[i] == b'{' {
@@ -2449,30 +2480,30 @@ fn canonicalize_for_api_diff(src: &str) -> String {
             continue;
         }
         if b[i] == b'"' || b[i] == b'\'' {
+            let start = i;
             let q = b[i];
-            out.push(q as char);
             i += 1;
             while i < b.len() {
                 let c = b[i];
-                out.push(c as char);
                 i += 1;
                 if c == b'\\' && i < b.len() {
-                    out.push(b[i] as char);
                     i += 1;
                 } else if c == q {
                     break;
                 }
             }
+            out.push_str(&src[start..i]);
             continue;
         }
         if b[i] == b'#' {
             if !out.ends_with('\n') && !out.is_empty() {
                 out.push('\n');
             }
+            let start = i;
             while i < b.len() && b[i] != b'\n' {
-                out.push(b[i] as char);
                 i += 1;
             }
+            out.push_str(&src[start..i]);
             out.push('\n');
             if i < b.len() {
                 i += 1;

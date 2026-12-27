@@ -9,10 +9,34 @@ struct Project {
     dir: PathBuf,
 }
 
+fn clear_readonly(path: &Path) {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+        if meta.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(path) {
+                for entry in entries.flatten() {
+                    clear_readonly(&entry.path());
+                }
+            }
+        }
+    }
+}
+
 impl Project {
     fn new(name: &str, files: &[(&str, &str)]) -> Self {
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-        let _ = std::fs::remove_dir_all(&dir);
+        let mut dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+        if dir.exists() {
+            clear_readonly(&dir);
+            // Windows doesn't remove a folder that another program has open, such as one that watches git repositories.
+            // What is left of an earlier run would then get into this one.
+            if std::fs::remove_dir_all(&dir).is_err() && dir.exists() {
+                dir.set_file_name(format!("{name} {}", std::process::id()));
+            }
+        }
         let p = Project { dir };
         for (f, text) in files {
             p.write(f, text);
@@ -62,6 +86,120 @@ fn can_build() -> bool {
         eprintln!("skipped: needs clang");
     }
     ok
+}
+
+#[test]
+fn xclang_by_default() {
+    if !can_build() {
+        return;
+    }
+    // Any Clang does as the tree: what matters is that it is used by its path, and not as a name from PATH.
+    let exe = |n: &str| format!("{n}{}", std::env::consts::EXE_SUFFIX);
+    let path = std::env::var_os("PATH").unwrap();
+    let Some(bin) = std::env::split_paths(&path)
+        .find(|d| d.ends_with("bin") && d.join(exe("clang")).is_file() && d.join(exe("clang++")).is_file())
+    else {
+        eprintln!("skipped: clang isn't in a folder named bin");
+        return;
+    };
+    let root = bin.parent().unwrap().to_str().unwrap();
+    let p = Project::new(
+        "xclang_by_default",
+        &[
+            (
+                "kaon.build",
+                "project('x', 'c', 'cpp')\nl = static_library('l', 'l.c')\ntest('t', executable('app', 'main.cpp', link_with: l))\n",
+            ),
+            ("l.c", "int l(void) { return 0; }\n"),
+            ("main.cpp", "extern \"C\" int l(void);\nint main() { return l(); }\n"),
+        ],
+    );
+    let dir = bin.to_str().unwrap().replace('\\', "/");
+    let out = p.ok_env(&["setup", "build"], &[("XCLANG_ROOT", root), ("CC", ""), ("CXX", "")]);
+    assert!(out.contains(&format!("C compiler: {dir}/clang")), "{out}");
+    assert!(out.contains(&format!("C++ compiler: {dir}/clang++")), "{out}");
+    p.ok_env(&["test", "-C", "build"], &[("XCLANG_ROOT", root), ("CC", ""), ("CXX", "")]);
+
+    // The environment goes first.
+    let out = p.ok_env(&["setup", "given"], &[("XCLANG_ROOT", root)]);
+    assert!(out.contains("C compiler: clang (") && out.contains("C++ compiler: clang++ ("), "{out}");
+
+    // If the tree has no compiler, there are the usual names.
+    let empty = p.dir.join("empty");
+    std::fs::create_dir_all(empty.join("bin")).unwrap();
+    let env = [("XCLANG_ROOT", empty.to_str().unwrap()), ("CC", ""), ("CXX", "")];
+    let out = p.ok_env(&["setup", "usual"], &env);
+    assert!(out.contains("C compiler: ") && !out.contains(&format!("compiler: {dir}/")), "{out}");
+}
+
+/// Whether there is an xclang, with the libraries of all its targets.
+fn has_xclang() -> bool {
+    let ok = kaon(Path::new("."), &["toolchain", "info"], &[]).1.contains("x86_64-unknown-linux-musl");
+    if !ok {
+        eprintln!("skipped: needs xclang");
+    }
+    ok
+}
+
+#[test]
+fn import_std() {
+    if !can_build() || !has_xclang() {
+        return;
+    }
+    let p = Project::new(
+        "import_std",
+        &[
+            (
+                "kaon.build",
+                "project('s', 'cpp', default_options: ['cpp_std=c++23'])\na = static_library('a', 'a.cpp', cpp_args: '-DA=1')\n\
+                 test('t', executable('app', 'main.cpp', 'm.cppm', link_with: a))\n",
+            ),
+            ("a.cpp", "import std.compat;\nstd::string a() { return std::format(\"{}\", strlen(\"abc\") + A); }\n"),
+            ("m.cppm", "export module m;\nimport std;\nexport std::string m() { return \"m\"; }\n"),
+            (
+                "main.cpp",
+                "import std;\nimport m;\nstd::string a();\nint main() { std::println(\"said {}{}\", m(), a()); }\n",
+            ),
+        ],
+    );
+    p.ok(&["setup", "build"]);
+    // Both targets use the same module, as only their own defines are different.
+    assert_eq!(std::fs::read_dir(p.dir.join("build/kaon-std")).unwrap().count(), 2);
+    let out = p.ok(&["test", "-C", "build", "-v"]);
+    assert!(out.contains("said m4"), "{out}");
+    assert!(p.ok(&["compile", "-C", "build"]).contains("no work to do"));
+}
+
+#[test]
+fn xclang_target() {
+    if !can_build() || !has_xclang() {
+        return;
+    }
+    let p = Project::new(
+        "xclang_target",
+        &[
+            (
+                "kaon.build",
+                "project('t', 'c')\nassert(meson.is_cross_build() and host_machine.system() == 'linux')\n\
+                 assert(host_machine.cpu_family() == 'aarch64')\n\
+                 executable('app', 'main.c', link_with: library('l', 'l.c'))\n",
+            ),
+            ("main.c", "int l(void);\nint main(void) { return l(); }\n"),
+            ("l.c", "int l(void) { return 0; }\n"),
+        ],
+    );
+    let options = ["-Db_target=aarch64-unknown-linux-musl", "-Db_lto=true", "-Db_symbols=true"];
+    // What is meant for this machine must not get into a build for another one.
+    p.ok_env(&[&["setup", "build"], &options[..]].concat(), &[("CFLAGS", "--no-such-argument")]);
+    p.ok(&["compile", "-C", "build"]);
+    let elf = std::fs::read(p.dir.join("build/app")).unwrap();
+    assert!(elf.starts_with(b"\x7fELF") && elf[18] == 0xb7, "not for ARM64");
+    assert!(p.dir.join("build/app.gsym").exists());
+    assert!(p.dir.join("build/libl.a").exists());
+    assert!(p.dir.join("build/kaon-private/thinlto").exists());
+
+    let (ok, out) = p.kaon(&["setup", "other", "-Db_target=mips-none-elf"], &[]);
+    assert!(!ok && out.contains("doesn't have the target `mips-none-elf`"), "{out}");
 }
 
 /// How often something was built, from the output of `compile`.
@@ -671,6 +809,38 @@ fn comment_edits() {
     p.write("value.h", "#define V 2 /* another */\n");
     assert_eq!(compile(), (1, 0, 1));
     assert_eq!(result_of(&p), 2);
+}
+
+/// A compiler that is installed again brings the same headers with other times. If they are older than a precompiled
+/// header nothing makes that again, so it must still be good for what is compiled next.
+#[test]
+fn header_that_got_older() {
+    if !can_build() {
+        return;
+    }
+    let p = Project::new(
+        "older header",
+        &[
+            ("kaon.build", "project('p', 'cpp')\nexecutable('app', 'main.cpp', cpp_pch: 'pch.h')\n"),
+            ("pch.h", "#include \"value.h\"\n"),
+            ("value.h", "#define V 1\n"),
+            ("main.cpp", "int main() { return V; }\n"),
+        ],
+    );
+    let compile = || {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let out = p.ok_env(&["compile", "-C", "build"], &NO_CACHE);
+        (count(&out, "Precompiling"), count(&out, "Compiling"), result_of(&p))
+    };
+    p.ok(&["setup", "build"]);
+    assert_eq!(compile(), (1, 1, 1));
+    let header = std::fs::File::options().write(true).open(p.dir.join("value.h")).unwrap();
+    header.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(86400)).unwrap();
+    drop(header);
+    p.write("main.cpp", "int main() { return V + 1; }\n");
+    assert_eq!(compile(), (0, 1, 2));
+    p.write("value.h", "#define V 2\n");
+    assert_eq!(compile(), (1, 1, 3));
 }
 
 /// Modules that import others, and crates that use others, come from the cache until one of them changes.

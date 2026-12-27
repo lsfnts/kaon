@@ -92,9 +92,16 @@ pub fn stem(p: &str) -> &str {
     b.rfind('.').filter(|i| *i > 0).map_or(b, |i| &b[..i])
 }
 
-/// What is in a folder: by name, whether it's a file, or `None` for a link, which only the system can follow. All of it is
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EntryKind {
+    File,
+    Dir,
+    Other,
+}
+
+/// What is in a folder: by name, its entry kind, or `None` for a link, which only the system can follow. All of it is
 /// `None` if the folder can't be listed.
-type Listing = Option<HashMap<String, Option<bool>>>;
+type Listing = Option<HashMap<String, Option<EntryKind>>>;
 
 /// Folders that have been listed. Asking the system for each file took most of the time of configuring.
 static LISTINGS: LazyLock<Mutex<HashMap<String, Listing>>> = LazyLock::new(Default::default);
@@ -126,15 +133,23 @@ fn list(dir: &str) -> Listing {
         let e = e.ok()?;
         let kind = e.file_type().ok()?;
         let name = e.file_name().to_string_lossy().into_owned();
-        let entry_kind = if kind.is_symlink() { None } else { Some(kind.is_file()) };
+        let entry_kind = if kind.is_symlink() {
+            None
+        } else if kind.is_file() {
+            Some(EntryKind::File)
+        } else if kind.is_dir() {
+            Some(EntryKind::Dir)
+        } else {
+            Some(EntryKind::Other)
+        };
         Some((if WINDOWS { name.to_ascii_lowercase() } else { name }, entry_kind))
     };
     entries.map(entry).collect()
 }
 
-/// Looks up `p` in the folder cache: `Some(Some(true))` = regular file, `Some(Some(false))` = directory,
+/// Looks up `p` in the folder cache: `Some(Some(kind))` = cached entry kind,
 /// `Some(None)` = definitely absent, `None` = fall back to the OS (symlink, root, or special name).
-fn lookup_cached(p: &str) -> Option<Option<bool>> {
+fn lookup_cached(p: &str) -> Option<Option<EntryKind>> {
     let p = p.trim_end_matches('/');
     let (dir, name) = match p.rsplit_once('/') {
         Some((d, n)) if !d.is_empty() && !matches!(n, "" | "." | "..") => (d, n),
@@ -152,7 +167,7 @@ fn lookup_cached(p: &str) -> Option<Option<bool>> {
     let listing = known[dir].as_ref()?;
     match if WINDOWS { listing.get(&name.to_ascii_lowercase()) } else { listing.get(name) } {
         None => Some(None),
-        Some(Some(is_file)) => Some(Some(*is_file)),
+        Some(Some(entry_kind)) => Some(Some(*entry_kind)),
         Some(None) => None, // symlink: ask the OS
     }
 }
@@ -160,8 +175,8 @@ fn lookup_cached(p: &str) -> Option<Option<bool>> {
 /// Whether there is a file, or a link to one.
 pub fn is_file(p: &str) -> bool {
     match lookup_cached(p) {
-        Some(Some(file)) => file,
-        Some(None) => false,
+        Some(Some(EntryKind::File)) => true,
+        Some(_) => false,
         None => Path::new(p).is_file(),
     }
 }
@@ -169,8 +184,8 @@ pub fn is_file(p: &str) -> bool {
 /// Whether there is a directory, or a link to one.
 pub fn is_dir(p: &str) -> bool {
     match lookup_cached(p) {
-        Some(Some(file)) => !file,
-        Some(None) => false,
+        Some(Some(EntryKind::Dir)) => true,
+        Some(_) => false,
         None => Path::new(p).is_dir(),
     }
 }
@@ -253,6 +268,13 @@ pub fn sha1(s: &str) -> String {
         h[4] = h[4].wrapping_add(e);
     }
     format!("{:08x}{:08x}{:08x}{:08x}{:08x}", h[0], h[1], h[2], h[3], h[4])
+}
+
+/// The program that has all of LLVM's in it, if it's next to one of them. On Windows, that one may only be a launcher,
+/// which is the same file in each version.
+pub fn llvm_behind(program: &str) -> Option<String> {
+    let llvm = join(dirname(program), if WINDOWS { "llvm.exe" } else { "llvm" });
+    (!dirname(program).is_empty() && is_file(&llvm)).then_some(llvm)
 }
 
 /// Finds a program in `PATH`, or checks one that has a folder in its name.
@@ -344,6 +366,9 @@ pub static WAITED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 
 fn run_inner(cmd: &[String], cwd: &str, env: &[(String, String)], input: Option<&str>) -> Result<Output, String> {
     use std::io::Write;
+    if cmd.is_empty() {
+        return Err("can't run empty command".into());
+    }
     let mut c = Command::new(program_path(&cmd[0]));
     c.args(&cmd[1..]).stdout(Stdio::piped()).stderr(Stdio::piped());
     c.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() });
@@ -352,11 +377,24 @@ fn run_inner(cmd: &[String], cwd: &str, env: &[(String, String)], input: Option<
         c.current_dir(cwd);
     }
     let mut child = c.spawn().map_err(|e| format!("can't run {}: {e}", cmd[0]))?;
-    if let Some(text) = input {
-        // The program may end without reading everything.
-        let _ = child.stdin.take().unwrap().write_all(text.as_bytes());
+    let o = if let Some(text) = input.filter(|t| !t.is_empty()) {
+        let stdin = child.stdin.take();
+        std::thread::scope(|s| {
+            let writer = s.spawn(move || {
+                if let Some(mut pipe) = stdin {
+                    // The program may end without reading everything.
+                    let _ = pipe.write_all(text.as_bytes());
+                }
+            });
+            let out = child.wait_with_output();
+            let _ = writer.join();
+            out
+        })
+    } else {
+        drop(child.stdin.take());
+        child.wait_with_output()
     }
-    let o = child.wait_with_output().map_err(|e| format!("can't run {}: {e}", cmd[0]))?;
+    .map_err(|e| format!("can't run {}: {e}", cmd[0]))?;
     let text = |b: &[u8]| String::from_utf8_lossy(b).replace("\r\n", "\n");
     Ok(Output { code: o.status.code().unwrap_or(-1), out: text(&o.stdout), err: text(&o.stderr) })
 }

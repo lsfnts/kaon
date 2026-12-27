@@ -307,7 +307,14 @@ pub fn parse(src: &str) -> R<Vec<Stmt>> {
 /// A single expression, as in the values of a machine file.
 pub fn parse_expr(src: &str) -> R<Expr> {
     let mut p = Parser { toks: lex(src)?, at: 0 };
-    p.expr()
+    let e = p.expr()?;
+    while *p.peek() == Tok::Eol {
+        p.next();
+    }
+    if *p.peek() != Tok::Eof {
+        return Err(p.unexpected());
+    }
+    Ok(e)
 }
 
 impl Parser {
@@ -434,10 +441,16 @@ impl Parser {
         if let Tok::Id(name) = self.peek().clone() {
             match self.toks[self.at + 1].0 {
                 Tok::P("=") => {
+                    if KEYWORDS.contains(&name.as_str()) {
+                        return Err(self.unexpected());
+                    }
                     self.at += 2;
                     return Ok(Stmt::Assign(name, self.expr()?));
                 }
                 Tok::P("+=") => {
+                    if KEYWORDS.contains(&name.as_str()) {
+                        return Err(self.unexpected());
+                    }
                     self.at += 2;
                     return Ok(Stmt::PlusAssign(name, self.expr()?));
                 }

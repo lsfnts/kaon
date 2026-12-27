@@ -54,6 +54,24 @@ kaon toolchain xclang --target TRIPLE [-o FILE]  # writes a cross file, native f
 
 `toolchain xclang` takes its tools from `--tree DIR`, `$XCLANG_ROOT`, `$KAON_LLVM_DIR` or `~/.local/xclang`.
 
+Native builds of C, C++, Objective-C and Objective-C++ use xclang by default if it is in one of these folders (without
+`--tree`), along with its `llvm-ar` and `llvm-windres`. A native file or `CC`, `CXX`, `OBJC` and `OBJCXX` choose another
+compiler. Without xclang, Kaon looks for GCC and then Clang in `PATH`. More of what xclang has:
+
+- **Other targets without a cross file.** `kaon b_target=aarch64-unknown-linux-musl` builds C, C++, Objective-C and Rust
+  for any of its targets, which `kaon toolchain info` lists. `rustup target add` gets Rust's libraries, and `xclang sdk
+  fetch` those of Apple and Microsoft, whose licenses you have to accept: Kaon says what is missing. A project can't set
+  this option for itself.
+- **`import std` and `import std.compat`**, with `cpp_std` of C++20 or later. Kaon builds these modules once for all
+  targets with the same settings. This works with any Clang whose C++ library has a module manifest. After adding the first
+  such import to a target without modules, configure again.
+- **AddressSanitizer in the C++ library.** `b_sanitize=address` links with xclang's own build of it, which also finds
+  reading past the end of a string or vector that has more memory. Tests find the DLL that this needs on Windows.
+- **Fast link-time optimization.** `b_lto=true` is ThinLTO, with a cache for what didn't change. `b_lto_mode=full` is the
+  other kind.
+- **Debug symbols of their own.** `b_symbols=true` writes a small `.gsym` next to each program and shared library, and for
+  macOS a `.dSYM`. With Microsoft's ABI there is a `.pdb` anyway.
+
 `kaon --help` lists all commands and options. Set `LITHIFY_DISABLE=1` or `KAON_NO_CACHE=1` to bypass the embedded compiler cache.
 
 ## Differences from Meson

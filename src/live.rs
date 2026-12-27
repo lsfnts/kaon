@@ -74,23 +74,62 @@ pub struct Overlay {
     copies: Vec<(String, String)>,
 }
 
+struct WrittenOverlay {
+    order: Vec<String>,
+    pinned: std::collections::HashMap<String, usize>,
+}
+
+static WRITTEN: Mutex<Option<WrittenOverlay>> = Mutex::new(None);
+const OVERLAY_KEEP: usize = 100;
+
+fn evict_unpinned_overlays(w: &mut WrittenOverlay, keep: usize) {
+    let mut i = 0;
+    while w.order.len() > keep && i < w.order.len() {
+        if w.pinned.get(&w.order[i]).copied().unwrap_or(0) == 0 {
+            let path = w.order.remove(i);
+            let _ = std::fs::remove_file(path);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+impl Drop for Overlay {
+    fn drop(&mut self) {
+        let mut guard = WRITTEN.lock().unwrap();
+        if let Some(w) = guard.as_mut() {
+            for p in std::iter::once(&self.list).chain(self.copies.iter().map(|(_, c)| c)) {
+                if let Some(cnt) = w.pinned.get_mut(p) {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        w.pinned.remove(p);
+                    }
+                }
+            }
+            evict_unpinned_overlays(w, OVERLAY_KEEP);
+        }
+    }
+}
+
 /// Writes copies of the files, which have the names of their contents and stay as they are.
 pub fn overlay(files: &[OpenFile]) -> Option<Overlay> {
-    static WRITTEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    const KEEP: usize = 100;
     if files.is_empty() {
         return None;
     }
     let dir = format!("{}/open", folder()?);
-    let mut written = WRITTEN.lock().unwrap();
+    let mut guard = WRITTEN.lock().unwrap();
+    let w = guard.get_or_insert_with(|| WrittenOverlay {
+        order: Vec::new(),
+        pinned: std::collections::HashMap::new(),
+    });
     let mut keep = |text: &str| -> Option<String> {
         let path = format!("{dir}/{:016x}", crate::cas::khash64(text.as_bytes()));
-        written.retain(|p| *p != path);
+        w.order.retain(|p| *p != path);
         if !std::path::Path::new(&path).is_file() {
             mkdir(&dir).ok()?;
             std::fs::write(&path, text).ok()?;
         }
-        written.push(path.clone());
+        w.order.push(path.clone());
         Some(path)
     };
     let mut copies = files.iter().map(|f| Some((f.path.clone(), keep(&f.text)?))).collect::<Option<Vec<_>>>()?;
@@ -100,9 +139,10 @@ pub fn overlay(files: &[OpenFile]) -> Option<Overlay> {
     let by_case = if cfg!(windows) { "false" } else { "true" };
     let list = json!({"version": 0, "case-sensitive": by_case, "use-external-names": "false", "roots": roots});
     let list = keep(&list.to_string())?;
-    while written.len() > KEEP.max(copies.len() + 1) {
-        let _ = std::fs::remove_file(written.remove(0));
+    for p in std::iter::once(&list).chain(copies.iter().map(|(_, c)| c)) {
+        *w.pinned.entry(p.clone()).or_insert(0) += 1;
     }
+    evict_unpinned_overlays(w, OVERLAY_KEEP.max(copies.len() + 1));
     Some(Overlay { list, copies })
 }
 

@@ -112,6 +112,7 @@ setup options:
   --profile NAME         apply a profile (see `kaon profiles`; -D overrides it)
   --native-file FILE     compilers and options for this machine
   --cross-file FILE      compilers and options for another machine
+  -Db_target=TRIPLE      build for a target of xclang, without a cross file (see `kaon toolchain info`)
   --wipe                 forget earlier options and probe results
   --clearcache           forget earlier probe results
 
@@ -497,14 +498,23 @@ fn generate(state: &State, build: &str, clear: bool, by_hand: bool) -> Result<()
             ("LDFLAGS",&["c_link_args", "cpp_link_args", "objc_link_args", "objcpp_link_args"]),
         ] {
             let Ok(v) = std::env::var(var) else { continue };
+            let words: Vec<String> = v.split_whitespace().map(str::to_string).collect();
+            if words.is_empty() {
+                continue;
+            }
             for o in opts {
-                let e = i.opts.given.entry(o.to_string()).or_default();
-                for w in v.split_whitespace() {
-                    if !e.is_empty() {
-                        e.push(',');
-                    }
-                    e.push_str(w);
-                }
+                let mut items = i
+                    .opts
+                    .given
+                    .get(*o)
+                    .and_then(|existing| i.opts.all.get(*o).and_then(|opt| opt.parse(o, existing).ok()))
+                    .and_then(|val| match val {
+                        options::OptValue::Array(a) => Some(a),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                items.extend(words.iter().cloned());
+                i.opts.given.insert(o.to_string(), options::encode_array_opt(&items));
             }
         }
     }
@@ -521,10 +531,21 @@ fn generate(state: &State, build: &str, clear: bool, by_hand: bool) -> Result<()
             machine_file::load(&mut i, f, false)?;
         }
     }
+    let (native, for_native) = (i.binaries.clone(), i.opts.given.clone());
     for l in &layers {
         l.apply(&mut i)?;
     }
     i.opts.give(state.options.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+    let target = i.opts.given.get("b_target").cloned().unwrap_or_default();
+    if !target.is_empty() {
+        if !state.cross.is_empty() {
+            return Err("b_target takes the place of a cross file: use only one of them".into());
+        }
+        // The arguments of native files and of variables such as CFLAGS are for this machine.
+        let keep = |k: &String| k == "b_target" || state.options.contains_key(k);
+        i.opts.given.retain(|k, v| keep(k) || for_native.get(k) != Some(v));
+        xclang::apply_target(&mut i, &target, native)?;
+    }
 
     let result = i.run_file();
     cache.save();
@@ -535,6 +556,9 @@ fn generate(state: &State, build: &str, clear: bool, by_hand: bool) -> Result<()
     })?;
     if i.project_name.is_empty() {
         return Err(format!("{} doesn't call project()", build_file(&i.src).unwrap_or("kaon.build")));
+    }
+    if i.opts.text("b_target") != target {
+        return Err("a project can't set b_target for itself: give it on the command line, in custom.ini or in a profile".into());
     }
     for n in state.options.keys() {
         if !i.opts.all.contains_key(n) {

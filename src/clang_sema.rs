@@ -91,8 +91,8 @@ impl ClangToolchain {
 
         let find_tool = |name: &str| -> Option<String> {
             let exe = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
-            // Prefer explicit env/PATH first, then auto-discovered llvm-mingw / LLVM dirs.
-            if let Some(p) = which(name) {
+            // Prefer xclang, as builds do, then PATH, then auto-discovered llvm-mingw / LLVM dirs.
+            if let Some(p) = crate::xclang::tool(name).or_else(|| which(name)) {
                 return Some(normalize(&slashes(&p)));
             }
             for d in &search_dirs {
@@ -646,7 +646,11 @@ fn compute_inactive_branches(text: &str, defines: &HashMap<String, String>) -> V
                     f.reason = format!("condition `{}` is false", rest.trim());
                 }
             }
-        } else if d.starts_with("else") && d[4..].trim().is_empty() {
+        } else if d.strip_prefix("else").is_some_and(|r| {
+            let rt = r.trim_start();
+            (r.is_empty() || r.starts_with(char::is_whitespace) || r.starts_with("//") || r.starts_with("/*"))
+                && (rt.is_empty() || rt.starts_with("//") || rt.starts_with("/*"))
+        }) {
             if let Some(f) = stack.last_mut() {
                 if let Some(s) = f.inactive_start.take() {
                     if ln > s {
@@ -839,7 +843,7 @@ pub fn parse_tidy_yaml_fixes(yaml: &str) -> Vec<TidyFix> {
 
     let unquote = |s: &str| -> String {
         let t = s.trim();
-        if (t.starts_with('\'') && t.ends_with('\'')) || (t.starts_with('"') && t.ends_with('"')) {
+        if t.len() >= 2 && ((t.starts_with('\'') && t.ends_with('\'')) || (t.starts_with('"') && t.ends_with('"'))) {
             t[1..t.len() - 1].replace("''", "'").replace("\\n", "\n")
         } else {
             t.to_string()
@@ -895,9 +899,9 @@ pub fn apply_tidy_fixes(text: &str, fixes: &[TidyFix]) -> String {
 /// Converts a byte offset in `text` to 0-indexed `(line, col)`.
 pub fn byte_offset_to_line_col(text: &str, offset: usize) -> (usize, usize) {
     let clamped = offset.min(text.len());
-    let prefix = &text[..clamped];
-    let line = crate::simd::count_byte(prefix.as_bytes(), b'\n');
-    let col = prefix.rfind('\n').map(|i| clamped - i - 1).unwrap_or(clamped);
+    let prefix = &text.as_bytes()[..clamped];
+    let line = crate::simd::count_byte(prefix, b'\n');
+    let col = prefix.iter().rposition(|&b| b == b'\n').map(|i| clamped - i - 1).unwrap_or(clamped);
     (line, col)
 }
 
@@ -1416,13 +1420,26 @@ pub fn query_opt_remarks(ws: &CppWorkspaceIndex, file_path: &str, text: &str) ->
         return Vec::new();
     };
     let (_, args, cwd, _) = build_clang_args(ws, file_path);
+    let same_as_disk = fs::read_to_string(file_path).ok().as_deref() == Some(text);
+    let ov = if same_as_disk {
+        None
+    } else {
+        crate::live::overlay(&[crate::cpp_index::OpenFile::new(file_path, &std::sync::Arc::from(text))])
+    };
+    if !same_as_disk && ov.is_none() {
+        return Vec::new();
+    }
     let key = cache_key_for(ws, tc, file_path, text, &args, "opt-remarks-v1");
     if let Some(cached) = sema_cache_get(&ws.root, "optremarks", key) {
         return parse_opt_remarks(&cached, file_path);
     }
 
     let null_out = if cfg!(windows) { "NUL" } else { "/dev/null" };
-    let mut cmd = Command::new(clang_pp);
+    let mut check = CheckCmd { compiler: clang_pp.clone(), cwd, ..Default::default() };
+    if let Some(ref o) = ov {
+        check.add_copies(o);
+    }
+    let mut cmd = check.command();
     cmd.args([
         "-S",
         "-emit-llvm",
@@ -1441,9 +1458,6 @@ pub fn query_opt_remarks(ws: &CppWorkspaceIndex, file_path: &str, text: &str) ->
         }
     }
     cmd.arg(file_path);
-    if !cwd.is_empty() {
-        cmd.current_dir(&cwd);
-    }
     let Ok(out) = cmd.output() else { return Vec::new(); };
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     sema_cache_put(&ws.root, "optremarks", key, &stderr);
@@ -1654,6 +1668,15 @@ pub fn query_static_analysis(ws: &CppWorkspaceIndex, file_path: &str, text: &str
     let tc = ClangToolchain::discover();
     let clang_pp = tc.clang_pp.as_ref()?;
     let (_, args, cwd, _) = build_clang_args(ws, file_path);
+    let same_as_disk = fs::read_to_string(file_path).ok().as_deref() == Some(text);
+    let ov = if same_as_disk {
+        None
+    } else {
+        crate::live::overlay(&[crate::cpp_index::OpenFile::new(file_path, &std::sync::Arc::from(text))])
+    };
+    if !same_as_disk && ov.is_none() {
+        return None;
+    }
     let key = cache_key_for(ws, tc, file_path, text, &args, "static-analysis-v1");
     if let Some(cached) = sema_cache_get(&ws.root, "static", key) {
         return Some(StaticAnalysisReport {
@@ -1663,7 +1686,11 @@ pub fn query_static_analysis(ws: &CppWorkspaceIndex, file_path: &str, text: &str
     }
 
     let null_out = if cfg!(windows) { "NUL" } else { "/dev/null" };
-    let mut cmd = Command::new(clang_pp);
+    let mut check = CheckCmd { compiler: clang_pp.clone(), cwd, ..Default::default() };
+    if let Some(ref o) = ov {
+        check.add_copies(o);
+    }
+    let mut cmd = check.command();
     cmd.args(["--analyze", "-Xanalyzer", "-analyzer-output=text", "-o", null_out]);
     if !args.iter().any(|a| a.starts_with("-std=")) {
         cmd.arg("-std=c++23");
@@ -1674,9 +1701,6 @@ pub fn query_static_analysis(ws: &CppWorkspaceIndex, file_path: &str, text: &str
         }
     }
     cmd.arg(file_path);
-    if !cwd.is_empty() {
-        cmd.current_dir(&cwd);
-    }
     let out = cmd.output().ok()?;
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     sema_cache_put(&ws.root, "static", key, &stderr);

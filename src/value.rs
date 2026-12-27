@@ -376,6 +376,10 @@ impl Value {
                 a.len() == b.len() && a.iter().all(|(k, v)| b.iter().any(|(l, w)| k == l && v.equals(w)))
             }
             (Value::File(a), Value::File(b)) => a == b,
+            (Value::Feature(a), Value::Feature(b)) => a.name == b.name && a.state == b.state,
+            (Value::Machine(a), Value::Machine(b)) => a == b,
+            (Value::Compiler(a), Value::Compiler(b)) => Rc::ptr_eq(a, b) || (a.lang == b.lang && a.cmd == b.cmd),
+            (Value::Rustc(a), Value::Rustc(b)) => Rc::ptr_eq(a, b) || a.cmd == b.cmd,
             (Value::Target(a), Value::Target(b)) => Rc::ptr_eq(a, b),
             (Value::BothLibs(a), Value::BothLibs(b)) => Rc::ptr_eq(a, b),
             (Value::Custom(a), Value::Custom(b)) => Rc::ptr_eq(a, b),
@@ -385,6 +389,11 @@ impl Value {
             (Value::Dep(a), Value::Dep(b)) => Rc::ptr_eq(a, b),
             (Value::Include(a), Value::Include(b)) => Rc::ptr_eq(a, b),
             (Value::Program(a), Value::Program(b)) => a.cmd == b.cmd,
+            (Value::Conf(a), Value::Conf(b)) => Rc::ptr_eq(a, b),
+            (Value::Env(a), Value::Env(b)) => Rc::ptr_eq(a, b),
+            (Value::Subproject(a), Value::Subproject(b)) => Rc::ptr_eq(a, b),
+            (Value::Module(a), Value::Module(b)) => a == b,
+            (Value::Meson, Value::Meson) | (Value::Kaon, Value::Kaon) => true,
             _ => false,
         }
     }

@@ -128,6 +128,9 @@ impl ProgressTracker {
         let Ok(mut buf) = self.buf.try_lock() else {
             return;
         };
+        if self.finished.load(Ordering::Acquire) {
+            return;
+        }
         buf.clear();
         self.format_line(&mut buf, label, elapsed_ms);
         let mut out = std::io::stdout().lock();
@@ -203,10 +206,13 @@ impl ProgressTracker {
 
     /// Clears the live progress line and resets OSC 9;4 native terminal progress.
     pub fn finish(&self) {
-        if !self.enabled || self.finished.swap(true, Ordering::AcqRel) {
+        if !self.enabled || self.finished.load(Ordering::Acquire) {
             return;
         }
         let _guard = self.buf.lock().ok();
+        if self.finished.swap(true, Ordering::Release) {
+            return;
+        }
         let dirty = self.line_dirty.swap(false, Ordering::AcqRel);
         if dirty || self.osc_enabled {
             let mut out = std::io::stdout().lock();

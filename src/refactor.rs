@@ -187,6 +187,19 @@ fn find_enclosing_block(lines: &[&str], target_line: usize) -> Option<(usize, us
             if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
                 break;
             }
+            if b[i].is_ascii_digit() && (i == 0 || !is_ident_byte(b[i - 1])) {
+                i += 1;
+                while i < b.len() {
+                    if b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'.' {
+                        i += 1;
+                    } else if b[i] == b'\'' && i + 1 < b.len() && b[i + 1].is_ascii_alphanumeric() {
+                        i += 2;
+                    } else {
+                        break;
+                    }
+                }
+                continue;
+            }
             if b[i] == b'"' || b[i] == b'\'' {
                 let q = b[i];
                 i += 1;
@@ -224,6 +237,19 @@ fn find_enclosing_function(lines: &[&str], target_line: usize) -> Option<(usize,
         while i < b.len() {
             if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
                 break;
+            }
+            if b[i].is_ascii_digit() && (i == 0 || !is_ident_byte(b[i - 1])) {
+                i += 1;
+                while i < b.len() {
+                    if b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'.' {
+                        i += 1;
+                    } else if b[i] == b'\'' && i + 1 < b.len() && b[i + 1].is_ascii_alphanumeric() {
+                        i += 2;
+                    } else {
+                        break;
+                    }
+                }
+                continue;
             }
             if b[i] == b'"' || b[i] == b'\'' {
                 let q = b[i];
@@ -275,6 +301,19 @@ fn scan_identifiers(src: &str) -> Vec<(String, usize, usize)> {
         if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
             while i < b.len() && b[i] != b'\n' {
                 i += 1;
+            }
+            continue;
+        }
+        if b[i].is_ascii_digit() && (i == 0 || !is_ident_byte(b[i - 1])) {
+            i += 1;
+            while i < b.len() {
+                if b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'.' {
+                    i += 1;
+                } else if b[i] == b'\'' && i + 1 < b.len() && b[i + 1].is_ascii_alphanumeric() {
+                    i += 2;
+                } else {
+                    break;
+                }
             }
             continue;
         }
@@ -388,6 +427,73 @@ fn collect_local_decls(
     decls
 }
 
+fn find_code_expr(line: &str, expr: &str, in_block: &mut bool) -> Option<usize> {
+    let b = line.as_bytes();
+    let eb = expr.as_bytes();
+    if eb.is_empty() {
+        return None;
+    }
+    let left_bound = is_ident_byte(eb[0]);
+    let right_bound = is_ident_byte(eb[eb.len() - 1]);
+    let mut i = 0;
+    while i < b.len() {
+        if *in_block {
+            if b[i] == b'*' && i + 1 < b.len() && b[i + 1] == b'/' {
+                *in_block = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
+            break;
+        }
+        if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+            *in_block = true;
+            i += 2;
+            continue;
+        }
+        if b[i].is_ascii_digit() && (i == 0 || !is_ident_byte(b[i - 1])) {
+            i += 1;
+            while i < b.len() {
+                if b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'.' {
+                    i += 1;
+                } else if b[i] == b'\'' && i + 1 < b.len() && b[i + 1].is_ascii_alphanumeric() {
+                    i += 2;
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
+        if b[i] == b'"' || b[i] == b'\'' {
+            let q = b[i];
+            i += 1;
+            while i < b.len() {
+                if b[i] == b'\\' && i + 1 < b.len() {
+                    i += 2;
+                } else if b[i] == q {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if i + eb.len() <= b.len() && &b[i..i + eb.len()] == eb {
+            let left_ok = !left_bound || i == 0 || !is_ident_byte(b[i - 1]);
+            let right_ok = !right_bound || i + eb.len() == b.len() || !is_ident_byte(b[i + eb.len()]);
+            if left_ok && right_ok {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 // ---------------------------------------------------------------------------
 // 1. Extract Variable (`refactor.extract.variable`)
 // ---------------------------------------------------------------------------
@@ -438,9 +544,10 @@ pub fn extract_variable(
     // Beyond SOTA: also deduplicate identical occurrences of `expr` later in the same block!
     let mut dup_count = 0usize;
     if let Some((_, block_end)) = find_enclosing_block(&lines, sl) {
+        let mut in_block = false;
         for ln in (sl + 1)..block_end {
             let l = lines[ln];
-            if let Some(pos) = l.find(expr) {
+            if let Some(pos) = find_code_expr(l, expr, &mut in_block) {
                 edits.push(TextEdit {
                     file: file.to_string(),
                     start_line: ln,
@@ -1095,6 +1202,9 @@ pub fn implement_pure_virtuals(
                     && !lt.ends_with(';')
                 {
                     if let Some((_, bend)) = find_enclosing_block(&slines, i) {
+                        if bend <= i + 1 {
+                            continue;
+                        }
                         for bl in &slines[(i + 1)..bend] {
                             let bt = bl.trim();
                             if bt.starts_with("virtual ") && bt.contains("= 0;") && bt.contains('(') {
@@ -1147,11 +1257,37 @@ pub fn modernize_deducing_this(file: &str, text: &str, line: usize) -> Option<Re
     let lines: Vec<&str> = text.lines().collect();
     let raw = *lines.get(line)?;
     let trimmed = raw.trim();
-    if trimmed.contains("this ") || trimmed.starts_with("static ") || !trimmed.contains('(') || !trimmed.contains(") const") {
+    if trimmed.contains("this ") || trimmed.starts_with("static ") {
         return None;
     }
-    let paren_open = raw.find('(')?;
-    let paren_close = raw.find(") const")?;
+    // Skip leading C++ `[[...]]` attributes before locating the parameter list `(`.
+    let mut scan = 0usize;
+    while let Some(rel) = raw[scan..].find("[[") {
+        let attr_start = scan + rel;
+        if raw[scan..attr_start].contains('(') {
+            break;
+        }
+        let end_rel = raw[attr_start + 2..].find("]]")?;
+        scan = attr_start + 2 + end_rel + 2;
+    }
+    let paren_open = scan + raw[scan..].find('(')?;
+    // Match `) const` only as a standalone qualifier (not `consteval`/`constexpr`, etc.).
+    let mut search = paren_open + 1;
+    let paren_close = loop {
+        let rel = raw[search..].find(") const")?;
+        let pos = search + rel;
+        let after = &raw[pos + 7..];
+        let valid_after = after.is_empty()
+            || after.starts_with(|c: char| c.is_ascii_whitespace() || matches!(c, '{' | ';' | ':'))
+            || after.starts_with("->")
+            || after.starts_with("noexcept")
+            || after.starts_with("override")
+            || after.starts_with("final");
+        if valid_after {
+            break pos;
+        }
+        search = pos + 7;
+    };
     if paren_close <= paren_open {
         return None;
     }
@@ -1218,6 +1354,9 @@ pub fn modernize_range_for(file: &str, text: &str, line: usize) -> Option<Refact
         return None;
     }
     let (_, block_end) = find_enclosing_block(&lines, line)?;
+    if block_end <= line + 1 {
+        return None;
+    }
     let body = lines[(line + 1)..block_end].join("\n");
     let indexed_pat = format!("{container}[{idx_var}]");
     if !body.contains(&indexed_pat) {
@@ -1604,24 +1743,26 @@ pub fn verify_refactor_cross_tu(
         baselines.push((inc.clone(), inc_text, errs));
     }
 
-    let orig_disk = std::fs::read_to_string(file).ok();
-    if std::fs::write(file, after).is_ok() {
-        for (inc, inc_text, base_errs) in &baselines {
-            let after_diags = crate::lsp::check_syntax(inc, inc_text, ws).ok().flatten().unwrap_or_default();
-            for d in &after_diags {
-                if d["severity"].as_u64() == Some(1) {
-                    if let Some(m) = d["message"].as_str() {
-                        if !base_errs.contains(m) {
-                            vr.passed = false;
-                            vr.after_errors += 1;
-                            vr.new_messages.push(format!("[includer {inc}] {m}"));
-                        }
+    let mut open = crate::cpp_index::Open::new();
+    open.insert(
+        crate::cpp_index::path_key(file),
+        crate::cpp_index::OpenFile::new(file, &std::sync::Arc::from(after)),
+    );
+    for (inc, inc_text, base_errs) in &baselines {
+        let after_diags = crate::lsp::check_syntax_with_overlay(inc, inc_text, ws, &open)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        for d in &after_diags {
+            if d["severity"].as_u64() == Some(1) {
+                if let Some(m) = d["message"].as_str() {
+                    if !base_errs.contains(m) {
+                        vr.passed = false;
+                        vr.after_errors += 1;
+                        vr.new_messages.push(format!("[includer {inc}] {m}"));
                     }
                 }
             }
-        }
-        if let Some(orig) = orig_disk {
-            let _ = std::fs::write(file, orig);
         }
     }
     vr

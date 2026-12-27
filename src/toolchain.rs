@@ -168,6 +168,8 @@ pub struct Compiler {
     pub defines: HashMap<String, String>,
     /// Whether the C++ library is GCC's, not LLVM's.
     pub libstdcxx: bool,
+    /// Whether it is LLVM's. With Microsoft's ABI, it may be neither.
+    pub libcxx: bool,
     pub host: Machine,
     /// Distinguishes this compiler from others, and from other versions of itself.
     stamp: String,
@@ -187,8 +189,9 @@ fn stamp_of(cmd: &[String], program: &str) -> String {
     let path = which(program).unwrap_or_default();
     // A shim or link stays the same when it leads to another compiler.
     let real = std::fs::canonicalize(&path).unwrap_or_default();
-    let time = std::fs::metadata(&real).ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
-    format!("{cmd:?} {real:?} {time:?}")
+    let time = |p: &std::path::Path| std::fs::metadata(p).ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
+    let behind = llvm_behind(&path).map(|p| time(p.as_ref()));
+    format!("{cmd:?} {real:?} {:?} {behind:?}", time(&real))
 }
 
 pub fn lang_name(l: &str) -> &'static str {
@@ -232,7 +235,7 @@ pub enum Purpose {
 }
 
 impl Compiler {
-    /// Finds the compiler for a language: `cmd` from a machine file, the environment, or the usual names.
+    /// Finds the compiler for a language: `given` from a machine file, the environment, xclang, or the usual names.
     pub fn detect(
         lang: &'static str,
         given: Option<Vec<String>>,
@@ -269,10 +272,11 @@ impl Compiler {
             let embedded_disabled = std::env::var("LITHIFY_DISABLE").ok().as_deref() == Some("1")
                 || std::env::var("KAON_NO_CACHE").ok().as_deref() == Some("1");
             let launcher = DEFAULT_LAUNCHERS.iter().find(|l| embedded_disabled && which(l).is_some());
-            names
-                .iter()
-                .filter(|n| which(n).is_some())
-                .map(|n| launcher.iter().map(|l| l.to_string()).chain([n.to_string()]).collect())
+            let xclang = crate::xclang::tool(if matches!(lang, "c" | "objc") { "clang" } else { "clang++" });
+            xclang
+                .into_iter()
+                .chain(names.iter().filter(|n| which(n).is_some()).map(|n| n.to_string()))
+                .map(|n| launcher.iter().map(|l| l.to_string()).chain([n]).collect())
                 .collect()
         };
         let mut errors = Vec::new();
@@ -283,7 +287,7 @@ impl Compiler {
             }
         }
         if errors.is_empty() {
-            errors.push("Clang or GCC isn't in PATH".into());
+            errors.push("There is no xclang, and Clang or GCC isn't in PATH".into());
         }
         Err(format!("no {} compiler found. {}", lang_name(lang), errors.join("; ")))
     }
@@ -310,8 +314,9 @@ impl Compiler {
             lib_dirs: vec![],
             defines: HashMap::new(),
             libstdcxx: false,
+            libcxx: false,
             host: host.clone(),
-            stamp: stamp_of(&link_cmd, link_cmd.last().unwrap()),
+            stamp: stamp_of(&link_cmd, &link_cmd[0]),
             cache: cache.clone(),
         };
         let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -358,6 +363,7 @@ impl Compiler {
         if is_cpp {
             // The headers of the C++ library say which one it is.
             c.libstdcxx = probed[3].out.contains("#define __GLIBCXX__ ");
+            c.libcxx = probed[3].out.contains("#define _LIBCPP_VERSION ");
         }
         if let Some(l) = probed[1].out.lines().find_map(|l| l.strip_prefix("libraries:")) {
             let l = l.trim_start_matches([' ', '=']);
@@ -516,6 +522,47 @@ impl Compiler {
         Ok(results.into_iter().map(|r| r.unwrap()).collect())
     }
 
+    /// Whether it makes code for Microsoft's ABI, which has another linker.
+    pub fn msvc(&self) -> bool {
+        self.defines.contains_key("_MSC_VER")
+    }
+
+    /// Whether it is xclang's, which has libraries and tools of its own.
+    pub fn xclang(&self) -> bool {
+        crate::xclang::tool_for(&self.link_cmd[0], "clang").is_some()
+    }
+
+    /// The file that says where the C++ library has the sources of its modules, as for `import std`.
+    pub fn module_manifest(&self) -> Option<String> {
+        if self.id != "clang" {
+            return None;
+        }
+        let o = self.cached(&["-print-library-module-manifest-path".to_string()], None).ok()?;
+        let said = normalize(&slashes(o.out.trim()));
+        if o.code == 0 && is_abs(&said) && is_file(&said) {
+            return Some(said);
+        }
+        // Clang doesn't find xclang's for Microsoft's ABI, where the library may also be Microsoft's.
+        if !self.libcxx {
+            return None;
+        }
+        let target = self.link_cmd.iter().find_map(|a| a.strip_prefix("--target="))?;
+        let tree = dirname(dirname(&which(&self.link_cmd[0])?)).to_string();
+        Some(format!("{tree}/{target}/lib/libc++.modules.json")).filter(|p| self.xclang() && is_file(p))
+    }
+
+    /// xclang's C++ library that AddressSanitizer knows: its headers, and what to link with instead of the usual one.
+    /// With Microsoft's ABI, the headers name the library.
+    pub fn asan_library(&self) -> Option<(String, Option<String>)> {
+        if !self.libcxx || !self.xclang() {
+            return None;
+        }
+        let dir = format!("{}/asan", dirname(&self.module_manifest()?));
+        let (include, lib) = (format!("{dir}/include"), format!("{dir}/libc++.a"));
+        let lib = Some(lib).filter(|l| is_file(l));
+        (is_dir(&include) && (lib.is_some() || self.msvc())).then_some((include, lib))
+    }
+
     pub fn check(&self, code: &str, mode: Mode, args: &[String], tmp: &str) -> Result<bool, String> {
         Ok(self.check_all(code, mode, &[args.to_vec()], tmp)?[0])
     }
@@ -536,7 +583,14 @@ impl Compiler {
                     all.push("-Werror=unused-command-line-argument".into());
                 }
                 if linking {
-                    all.push("-Wl,--fatal-warnings".into());
+                    let fatal = if self.host.darwin() {
+                        "-Wl,-fatal_warnings"
+                    } else if self.msvc() {
+                        "-Wl,-WX"
+                    } else {
+                        "-Wl,--fatal-warnings"
+                    };
+                    all.push(fatal.into());
                 }
                 for a in args {
                     // An unknown `-Wno-` is only reported along with another problem: check its opposite.

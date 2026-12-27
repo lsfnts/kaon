@@ -49,7 +49,8 @@ impl Backend<'_> {
         let mut add = |s: &[&str]| a.extend(s.iter().map(|s| s.to_string()));
         let proc_macro = crate_type == "proc-macro";
         if !proc_macro {
-            add(&r.cmd[r.host_cmd.len()..].iter().map(String::as_str).collect::<Vec<_>>());
+            let targs: Vec<&str> = r.target_args.iter().map(String::as_str).collect();
+            add(&targs);
         }
         add(&["--crate-name", &crate_name(&t.name), "--crate-type", crate_type]);
         let edition = self.opt(t, "rust_std");
@@ -124,12 +125,15 @@ impl Backend<'_> {
         if !is_static && !proc_macro {
             // The linker is called through the compiler of the other languages, so that it finds their libraries.
             let c = if has_cpp { i.compilers.get("cpp") } else { None };
-            if let Some(c) = c.or_else(|| i.compilers.get("c")).or_else(|| i.compilers.values().next())
-                && !r.msvc()
-            {
-                args.extend(["-C".to_string(), format!("linker={}", c.link_cmd[0])]);
-                for a in c.link_cmd[1..].iter().chain(&i.opts.list(&format!("{}_link_args", c.lang))) {
-                    link(&mut args, a);
+            if let Some(c) = c.or_else(|| i.compilers.get("c")).or_else(|| i.compilers.values().next()) {
+                if r.msvc() {
+                    args.extend(crate::xclang::rust_msvc_link_args(c));
+                } else {
+                    args.extend(["-C".to_string(), format!("linker={}", c.link_cmd[0])]);
+                    for a in c.link_cmd[1..].iter().chain(&i.opts.list(&format!("{}_link_args", c.lang))) {
+                        link(&mut args, a);
+                    }
+                    args.extend(crate::xclang::rust_link_args(c, &r.target));
                 }
             }
             args.push("-Cdefault-linker-libraries".into());
@@ -173,6 +177,8 @@ impl Backend<'_> {
                     _ => "dylib:+verbatim",
                 };
                 args.push(format!("-l{kind}={}", basename(&file)));
+            } else if whole(l) && r.msvc() {
+                link(&mut args, &format!("/WHOLEARCHIVE:{file}"));
             } else if whole(l) && i.machine.darwin() {
                 link(&mut args, &format!("-Wl,-force_load,{file}"));
             } else if whole(l) {
@@ -181,6 +187,12 @@ impl Backend<'_> {
                 }
             } else {
                 link(&mut args, &file);
+            }
+        }
+        if !is_static {
+            for o in self.std_objects_of(t) {
+                link(&mut args, &o);
+                deps.push(o);
             }
         }
         args.extend(dirs);

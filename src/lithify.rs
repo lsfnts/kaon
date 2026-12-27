@@ -309,7 +309,13 @@ fn has_checksum(object: &[u8], source: &[u8]) -> bool {
         // ELF for 64 bits, little endian: no section has the flag for compression.
         [0x7f, b'E', b'L', b'F', 2, 1, ..] => (|| {
             let (at, size, count) = (u64_at(0x28)? as usize, u16_at(0x3a)?, u16_at(0x3c)?);
-            (0..count).map(|n| u64_at(at + n * size + 8)).all(|f| f.is_some_and(|f| f & 0x800 == 0)).then_some(())
+            (0..count)
+                .map(|n| {
+                    let off = n.checked_mul(size)?.checked_add(at)?.checked_add(8)?;
+                    u64_at(off)
+                })
+                .all(|f| f.is_some_and(|f| f & 0x800 == 0))
+                .then_some(())
         })()
         .is_some_and(|()| u16_at(0x3c) != Some(0)),
         // COFF for x86-64 and ARM64, and Mach-O.
@@ -640,26 +646,35 @@ fn archive_members(b: &[u8]) -> Option<Vec<String>> {
     let mut rest = b.strip_prefix(b"!<arch>\n")?;
     let mut long_names: &[u8] = b"";
     let mut names = Vec::new();
+    fn trim_ascii_end(s: &[u8]) -> &[u8] {
+        let end = s.iter().rposition(|c| !c.is_ascii_whitespace()).map_or(0, |i| i + 1);
+        &s[..end]
+    }
     while !rest.is_empty() {
-        let header = std::str::from_utf8(rest.get(..60)?).ok()?;
-        let (name, size) = (header[..16].trim_end(), header[48..58].trim_end().parse::<usize>().ok()?);
-        let data = rest.get(60..60 + size)?;
-        rest = rest.get(60 + size + size % 2..).unwrap_or_default();
+        let hdr = rest.get(..60)?;
+        let name = trim_ascii_end(&hdr[..16]);
+        let size = std::str::from_utf8(&hdr[48..58]).ok()?.trim_end().parse::<usize>().ok()?;
+        let data_end = 60usize.checked_add(size)?;
+        let data = rest.get(60..data_end)?;
+        let next = data_end.checked_add(size % 2)?;
+        rest = rest.get(next..).unwrap_or_default();
         let text = |b: &[u8]| String::from_utf8_lossy(b).trim_end_matches(['\0', '/', '\n']).to_string();
         names.push(match name {
-            "//" => {
+            b"//" => {
                 long_names = data;
                 continue;
             }
-            "/" | "/SYM64/" => continue,
+            b"/" | b"/SYM64/" => continue,
             _ => {
-                if let Some(len) = name.strip_prefix("#1/") {
-                    text(data.get(..len.parse().ok()?)?)
-                } else if let Some(at) = name.strip_prefix('/') {
-                    let start = long_names.get(at.parse::<usize>().ok()?..)?;
+                if let Some(len) = name.strip_prefix(b"#1/") {
+                    let len: usize = std::str::from_utf8(len).ok()?.parse().ok()?;
+                    text(data.get(..len)?)
+                } else if let Some(at) = name.strip_prefix(b"/") {
+                    let at: usize = std::str::from_utf8(at).ok()?.parse().ok()?;
+                    let start = long_names.get(at..)?;
                     text(start.split(|c| matches!(c, b'\n' | b'\0')).next()?)
                 } else {
-                    text(name.as_bytes())
+                    text(name)
                 }
             }
         });
@@ -909,9 +924,9 @@ struct Stored {
     shadows: Vec<String>,
 }
 
-fn shadows_of(folders: &mut Folders, p: &ParsedCompile, argv: &[String], build_dir: &str, headers: &[String]) -> Vec<String> {
+fn shadows_of(p: &ParsedCompile, argv: &[String], build_dir: &str, headers: &[String]) -> Vec<String> {
     let source = [normalize(&slashes(&p.source))];
-    shadow::candidates(folders, build_dir, &shadow::include_dirs(argv), &source, headers)
+    shadow::candidates(&mut Folders::default(), build_dir, &shadow::include_dirs(argv), &source, headers)
 }
 
 const L0_SHARDS: usize = 64;
@@ -977,6 +992,9 @@ struct KmfReader<'a> {
     pos: usize,
 }
 impl<'a> KmfReader<'a> {
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
     fn varu32(&mut self) -> Option<u32> {
         let mut out = 0u32;
         let mut shift = 0u32;
@@ -994,8 +1012,9 @@ impl<'a> KmfReader<'a> {
         }
     }
     fn u64(&mut self) -> Option<u64> {
-        let bytes: [u8; 8] = self.data.get(self.pos..self.pos + 8)?.try_into().ok()?;
-        self.pos += 8;
+        let end = self.pos.checked_add(8)?;
+        let bytes: [u8; 8] = self.data.get(self.pos..end)?.try_into().ok()?;
+        self.pos = end;
         Some(u64::from_le_bytes(bytes))
     }
     fn u8(&mut self) -> Option<u8> {
@@ -1008,8 +1027,9 @@ impl<'a> KmfReader<'a> {
         if len == 0 {
             return Some(String::new());
         }
-        let slice = self.data.get(self.pos..self.pos + len)?;
-        self.pos += len;
+        let end = self.pos.checked_add(len)?;
+        let slice = self.data.get(self.pos..end)?;
+        self.pos = end;
         std::str::from_utf8(slice).ok().map(String::from)
     }
 }
@@ -1058,16 +1078,25 @@ fn decode_kmf_manifest(data: &[u8]) -> Option<Vec<ManifestEntry>> {
     }
     let mut r = KmfReader { data, pos: 8 };
     let count = r.varu32()? as usize;
+    if count > r.remaining() / 15 {
+        return None;
+    }
     let mut entries = Vec::with_capacity(count.min(32));
     for _ in 0..count {
         let blob_key = r.str()?;
         let hlen = r.varu32()? as usize;
-        let mut headers = Vec::with_capacity(hlen);
+        if hlen > r.remaining() / 2 {
+            return None;
+        }
+        let mut headers = Vec::with_capacity(hlen.min(1024));
         for _ in 0..hlen {
             headers.push((r.str()?, r.str()?));
         }
         let elen = r.varu32()? as usize;
-        let mut env = Vec::with_capacity(elen);
+        if elen > r.remaining() / 2 {
+            return None;
+        }
+        let mut env = Vec::with_capacity(elen.min(256));
         for _ in 0..elen {
             let k = r.str()?;
             let has_v = r.u8()? != 0;
@@ -1075,7 +1104,10 @@ fn decode_kmf_manifest(data: &[u8]) -> Option<Vec<ManifestEntry>> {
             env.push((k, v));
         }
         let slen = r.varu32()? as usize;
-        let mut shadows = Vec::with_capacity(slen);
+        if slen > r.remaining() {
+            return None;
+        }
+        let mut shadows = Vec::with_capacity(slen.min(1024));
         for _ in 0..slen {
             shadows.push(r.str()?);
         }
@@ -1140,8 +1172,8 @@ pub struct CacheSession {
     crates: Mutex<HashMap<String, Option<Arc<CrateInfo>>>>,
     /// Compiler binary stamp cache: `compiler_path -> stamp_string`
     compiler_stamps: Mutex<HashMap<String, String>>,
-    /// Session-wide mtime-validated directory listing cache for include-shadow checks.
-    folders: Mutex<Folders>,
+    /// Serializes manifest/stats read-modify-write updates within a session.
+    manifest_lock: Mutex<()>,
     pub hits: AtomicU64,
     pub misses: AtomicU64,
     pub l0_hash_hits: AtomicU64,
@@ -1161,7 +1193,7 @@ impl CacheSession {
             rust_tools: Mutex::new(HashMap::new()),
             crates: Mutex::new(HashMap::new()),
             compiler_stamps: Mutex::new(HashMap::new()),
-            folders: Mutex::new(Folders::default()),
+            manifest_lock: Mutex::new(()),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             l0_hash_hits: AtomicU64::new(0),
@@ -1234,10 +1266,14 @@ impl CacheSession {
             return s.clone();
         }
         let resolved = program_path(prog);
-        let stamp = match stamp(&resolved) {
+        let behind = crate::util::llvm_behind(&slashes(&resolved)).and_then(|p| stamp(&p));
+        let mut stamp = match stamp(&resolved) {
             Some((modified, len)) => format!("{resolved}:{len}:{}", modified.as_nanos()),
             None => resolved,
         };
+        if let Some((modified, len)) = behind {
+            stamp += &format!(":{len}:{}", modified.as_nanos());
+        }
         self.compiler_stamps.lock().unwrap().insert(prog.to_string(), stamp.clone());
         stamp
     }
@@ -1324,12 +1360,8 @@ impl CacheSession {
                 continue;
             }
             let header_names: Vec<String> = entry.headers.iter().map(|(h, _)| h.clone()).collect();
-            let shadows_ok = {
-                let mut folders = self.folders.lock().unwrap();
-                shadows_of(&mut folders, p, argv, build_dir, &header_names)
-            }
-            .iter()
-            .all(|s| entry.shadows.iter().any(|k| k == s));
+            let shadows = shadows_of(p, argv, build_dir, &header_names);
+            let shadows_ok = shadows.iter().all(|s| entry.shadows.iter().any(|k| k == s));
             if shadows_ok && self.cas.restore_bundle(&entry.blob_key, build_dir).is_some() {
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 self.time_saved_ms.fetch_add(entry.compile_ms, Ordering::Relaxed);
@@ -1387,10 +1419,7 @@ impl CacheSession {
             && let Some(mut result) = self.result_of(&parsed, build_dir, &source, started, (&stdout, &stderr))
         {
             let headers: Vec<String> = result.headers.iter().map(|(h, _)| h.clone()).collect();
-            let there = {
-                let mut folders = self.folders.lock().unwrap();
-                shadows_of(&mut folders, &parsed, argv, build_dir, &headers)
-            };
+            let there = shadows_of(&parsed, argv, build_dir, &headers);
             result.shadows = shadow::seen_by(build_dir, started.as_nanos() as u64, there);
             // An input that is read before the compiler could still have been changed until now.
             if self.manifest_key(&parsed, argv, build_dir, &source).as_ref() == Some(&mkey) {
@@ -1492,6 +1521,7 @@ impl CacheSession {
         stdout: &str,
         stderr: &str,
     ) -> Result<(), String> {
+        let _guard = self.manifest_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut entries = self.load_manifest_entries(mpath).unwrap_or_default();
         entries.retain(|e| e.blob_key != blob_key);
         entries.push(ManifestEntry {
@@ -1511,7 +1541,7 @@ impl CacheSession {
         if !parent.is_empty() {
             mkdir(parent)?;
         }
-        let tmp = format!("{mpath}.tmp.{}", std::process::id());
+        let tmp = temp_path(mpath);
         let body = encode_kmf_manifest(&entries);
         fs::write(&tmp, &body).map_err(|e| format!("manifest write: {e}"))?;
         let _ = fs::rename(&tmp, mpath);
@@ -1528,6 +1558,7 @@ impl CacheSession {
         if h == 0 && m == 0 {
             return;
         }
+        let _guard = self.manifest_lock.lock().unwrap_or_else(|e| e.into_inner());
         let spath = format!("{}/stats.json", self.dir);
         let prev = fs::read_to_string(&spath).ok().and_then(|t| json::from_str::<Json>(&t).ok());
         let get = |k: &str| prev.as_ref().and_then(|j| j[k].as_i64()).unwrap_or(0).max(0) as u64;
@@ -1538,12 +1569,18 @@ impl CacheSession {
             "time_saved_ms": (get("time_saved_ms") + saved) as i64,
         });
         let _ = mkdir(&self.dir);
-        let tmp = format!("{spath}.tmp.{}", std::process::id());
+        let tmp = temp_path(&spath);
         if fs::write(&tmp, format!("{next:#}\n")).is_ok() {
             let _ = fs::rename(&tmp, &spath);
             let _ = fs::remove_file(&tmp);
         }
     }
+}
+
+fn temp_path(dst: &str) -> String {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{dst}.tmp.{}.{seq}", std::process::id())
 }
 
 fn resolve_path(build_dir: &str, p: &str) -> String {
@@ -1657,7 +1694,7 @@ pub fn cache_cmd(args: &[String]) -> Result<u8, String> {
                 }
                 i += 1;
             }
-            let max_bytes = max_mb * 1024 * 1024;
+            let max_bytes = max_mb.saturating_mul(1024 * 1024);
             let mut all: Vec<(SystemTime, u64, String)> = Vec::new();
             let mut total = 0u64;
             let mut stack = vec![format!("{dir}/blobs")];

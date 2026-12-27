@@ -17,7 +17,6 @@ use crate::cpp_index::{
     SYM_STRUCT, file_hash, path_key,
 };
 use crate::cpp_modules;
-use crate::json;
 use crate::json::Value as Json;
 use crate::live::{self, CheckCmd, Overlay, Stop};
 use crate::paint;
@@ -776,11 +775,20 @@ pub fn lint_cmd(args: &[String]) -> Result<u8, String> {
                     total_diags += 1;
                 }
                 if fix && !report.fixes.is_empty() {
-                    if let Ok(src) = fs::read_to_string(f) {
-                        let updated = crate::clang_sema::apply_tidy_fixes(&src, &report.fixes);
-                        if updated != src {
-                            let _ = fs::write(f, updated);
-                            total_fixes += report.fixes.len();
+                    let cur_key = path_key(f);
+                    let file_fixes: Vec<_> = report
+                        .fixes
+                        .iter()
+                        .filter(|fx| fx.file.is_empty() || path_key(&fx.file) == cur_key)
+                        .cloned()
+                        .collect();
+                    if !file_fixes.is_empty() {
+                        if let Ok(src) = fs::read_to_string(f) {
+                            let updated = crate::clang_sema::apply_tidy_fixes(&src, &file_fixes);
+                            if updated != src {
+                                let _ = fs::write(f, updated);
+                                total_fixes += file_fixes.len();
+                            }
                         }
                     }
                 }
@@ -1267,6 +1275,9 @@ fn extract_word(line: &str, col: usize) -> String {
         return String::new();
     }
     let c = col.min(b.len().saturating_sub(1));
+    if !line.is_char_boundary(c) {
+        return String::new();
+    }
     let mut s = c;
     while s > 0 && (b[s - 1].is_ascii_alphanumeric() || b[s - 1] == b'_') {
         s -= 1;
@@ -1274,6 +1285,9 @@ fn extract_word(line: &str, col: usize) -> String {
     let mut e = c;
     while e < b.len() && (b[e].is_ascii_alphanumeric() || b[e] == b'_') {
         e += 1;
+    }
+    if !line.is_char_boundary(s) || !line.is_char_boundary(e) {
+        return String::new();
     }
     line[s..e].to_string()
 }
@@ -1321,7 +1335,7 @@ pub fn command_cmd(args: &[String]) -> Result<u8, String> {
                 "file": file,
                 "active_config": ws.active_config,
                 "header_contexts": contexts,
-                "compiler": which("clang++").or_else(|| which("g++")).unwrap_or_else(|| "clang++".into()),
+                "compiler": crate::xclang::tool("clang++").or_else(|| which("clang++")).or_else(|| which("g++")).unwrap_or_else(|| "clang++".into()),
                 "std": "-std=c++23",
                 "args": ["-std=c++23"]
             }),

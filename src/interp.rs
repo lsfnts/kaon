@@ -412,11 +412,13 @@ impl Interp {
             }
             ExprKind::Method(obj, name, args) => {
                 let obj = self.eval(obj)?;
-                let (pos, kw) = self.eval_args(name, args)?;
                 if let Value::Disabler = obj {
                     return Ok(if name == "found" { Value::Bool(false) } else { Value::Disabler });
                 }
-                if pos.iter().any(Value::has_disabler) && !matches!(obj, Value::Meson | Value::Kaon) {
+                let (pos, kw) = self.eval_args(name, args)?;
+                if !matches!(obj, Value::Meson | Value::Kaon)
+                    && (pos.iter().any(Value::has_disabler) || kw.map.iter().any(|(_, v)| v.has_disabler()))
+                {
                     return Ok(Value::Disabler);
                 }
                 self.method(&obj, name, pos, kw)?
@@ -777,7 +779,9 @@ impl Interp {
                         arity(name, &args, 2, 2)?;
                         let k = str_arg(0)?;
                         let v = match (name, &args[1]) {
-                            ("set_quoted", Value::Str(s)) => format!("\"{}\"", s.replace('"', "\\\"")).into(),
+                            ("set_quoted", Value::Str(s)) => {
+                                format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")).into()
+                            }
                             ("set10", Value::Bool(b)) => Value::Int(i64::from(*b)),
                             ("set", v @ (Value::Str(_) | Value::Int(_) | Value::Bool(_))) => v.clone(),
                             (_, v) => bail!("{name}() can't store {}", v.type_name()),
@@ -860,7 +864,11 @@ impl Interp {
             "backend" => "ninja".into(),
             "is_subproject" => Value::Bool(!self.subproject.is_empty()),
             "is_cross_build" => Value::Bool(self.cross),
-            "is_unity" => Value::Bool(false),
+            "is_unity" => Value::Bool(match self.opts.text("unity").as_str() {
+                "on" | "smart" => true,
+                "subprojects" => !self.subproject.is_empty(),
+                _ => false,
+            }),
             "can_run_host_binaries" | "has_exe_wrapper" => Value::Bool(
                 !self.cross
                     || (self.machine.system == self.build_machine.system
@@ -869,12 +877,22 @@ impl Interp {
             ),
             "build_options" => "".into(),
             "get_compiler" => {
-                kw.ignore(&["native"]);
+                let native = kw.bool("native", false)?;
                 let l = str_arg(0)?;
-                match (self.compilers.get(l.as_str()), &self.rust) {
-                    (Some(c), _) => Value::Compiler(c.clone()),
-                    (_, Some(r)) if l == "rust" => Value::Rustc(r.clone()),
-                    _ => bail!("the project doesn't use the language `{l}`"),
+                if native && self.cross && l != "rust" {
+                    if !self.native_compilers.contains_key(l.as_str()) {
+                        self.find_native_compilers()?;
+                    }
+                    match self.native_compilers.get(l.as_str()) {
+                        Some(c) => Value::Compiler(c.clone()),
+                        None => bail!("the project doesn't use the language `{l}`"),
+                    }
+                } else {
+                    match (self.compilers.get(l.as_str()), &self.rust) {
+                        (Some(c), _) => Value::Compiler(c.clone()),
+                        (_, Some(r)) if l == "rust" => Value::Rustc(r.clone()),
+                        _ => bail!("the project doesn't use the language `{l}`"),
+                    }
                 }
             }
             "get_external_property" | "has_external_property" | "get_cross_property" => {
@@ -971,6 +989,16 @@ impl Interp {
 
     /// Looks for a program: overrides, the machine file, the current source folder, `PATH`.
     pub fn find_program(&mut self, name: &str, dirs: &[String]) -> R<Rc<Program>> {
+        if let Some(ov) = self.program_overrides.get(name) {
+            match ov {
+                Value::Program(p) => return Ok(p.clone()),
+                Value::File(f) => return Ok(Rc::new(Program { name: name.into(), cmd: vec![self.full_path(f)] })),
+                Value::Target(t) => {
+                    return Ok(Rc::new(Program { name: name.into(), cmd: vec![join(&self.build, &t.output())] }));
+                }
+                _ => {}
+            }
+        }
         if let Some(cmd) = self.binaries.get(name) {
             return Ok(Rc::new(Program { name: name.into(), cmd: cmd.clone() }));
         }
@@ -1073,6 +1101,9 @@ fn binary(op: BinOp, l: Value, r: Value) -> R<Value> {
         (Sub | Mul | Div | Mod, Value::Int(a), Value::Int(b)) => {
             if *b == 0 && matches!(op, Div | Mod) {
                 bail!("division by zero");
+            }
+            if *a == i64::MIN && *b == -1 && matches!(op, Div | Mod) {
+                bail!("integer overflow");
             }
             Value::Int(match op {
                 Sub => a - b,

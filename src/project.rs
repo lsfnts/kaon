@@ -132,12 +132,23 @@ pub fn resolve(args: &[String]) -> Result<Meaning, String> {
 
     let mut want = State { src: src.clone(), ..State::default() };
     let mut kept = Vec::new();
+    let mut after_dash = false;
     for a in rest {
-        match option(&a) {
-            Some(("profile", v)) => want.profile = Some(v.to_string()),
-            Some((k, v)) => drop(want.options.insert(k.into(), v.into())),
-            None => kept.push(a),
+        if !after_dash && a == "--" {
+            after_dash = true;
+            kept.push(a);
+            continue;
         }
+        if !after_dash
+            && let Some((k, v)) = option(&a)
+        {
+            match k {
+                "profile" => want.profile = Some(v.to_string()),
+                _ => drop(want.options.insert(k.into(), v.into())),
+            }
+            continue;
+        }
+        kept.push(a);
     }
     let personal = join(&src, PERSONAL);
     if is_file(&personal) {

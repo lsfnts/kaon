@@ -186,6 +186,7 @@ fn rsp(args: &[String]) -> String {
 struct Archiver {
     cmd: Vec<String>,
     flags: String,
+    msvc_lib: bool,
 }
 
 pub struct Backend<'a> {
@@ -210,6 +211,8 @@ pub struct Backend<'a> {
     outputs: HashSet<String>,
     /// Sources of targets with C++ modules. What they import decides the arguments, so a change configures again.
     module_sources: Vec<String>,
+    /// For targets that import modules of the C++ library, the names and objects of these.
+    std_objects: HashMap<*const Target, Vec<(String, String)>>,
 }
 
 /// Longer commands go through a response file.
@@ -231,6 +234,7 @@ pub fn write(i: &Interp, kaon: &str) -> R<()> {
         objects: HashMap::new(),
         outputs: HashSet::new(),
         module_sources: vec![],
+        std_objects: HashMap::new(),
     };
     b.compile_db.push('[');
     b.rules(kaon)?;
@@ -314,14 +318,24 @@ impl Backend<'_> {
             // libraries that this concerns when it writes this file, as each use of a shell takes time.
             let rm = if WINDOWS { "" } else { "rm -f $out && " };
             let o = &mut self.out;
-            write!(
-                o,
-                "rule STATIC_LINKER\n  command = {rm}{cmd} {f} $out $in\n  description = Linking static target $out\n{pool}\n\
-                 rule STATIC_LINKER_RSP\n  command = {rm}{cmd} {f} $out @$out.rsp\n  rspfile = $out.rsp\n  \
-                 rspfile_content = $in\n  description = Linking static target $out\n{pool}\n",
-                f = ar.flags
-            )
-            .unwrap();
+            if ar.msvc_lib {
+                write!(
+                    o,
+                    "rule STATIC_LINKER\n  command = {rm}{cmd} /NOLOGO /OUT:$out $in\n  description = Linking static target $out\n{pool}\n\
+                     rule STATIC_LINKER_RSP\n  command = {rm}{cmd} /NOLOGO /OUT:$out @$out.rsp\n  rspfile = $out.rsp\n  \
+                     rspfile_content = $in\n  description = Linking static target $out\n{pool}\n"
+                )
+                .unwrap();
+            } else {
+                write!(
+                    o,
+                    "rule STATIC_LINKER\n  command = {rm}{cmd} {f} $out $in\n  description = Linking static target $out\n{pool}\n\
+                     rule STATIC_LINKER_RSP\n  command = {rm}{cmd} {f} $out @$out.rsp\n  rspfile = $out.rsp\n  \
+                     rspfile_content = $in\n  description = Linking static target $out\n{pool}\n",
+                    f = ar.flags
+                )
+                .unwrap();
+            }
             self.ar = Some(ar);
         }
         let regen = escape(&command(&[kaon.to_string(), "regenerate".into(), self.i.build.clone()]));
@@ -344,8 +358,18 @@ impl Backend<'_> {
         let names: &[&str] = if clang { &["llvm-ar", "ar"] } else { &["gcc-ar", "ar"] };
         let cmd = given
             .or_else(|| env.map(|e| e.split_whitespace().map(str::to_string).collect()))
+            .or_else(|| {
+                let mut compilers = self.i.compilers.values();
+                compilers.find_map(|c| crate::xclang::tool_for(&c.link_cmd[0], "llvm-ar")).map(|p| vec![p])
+            })
             .or_else(|| names.iter().find(|n| which(n).is_some()).map(|n| vec![n.to_string()]));
         let Some(cmd) = cmd else { bail!("no archiver found: {} isn't in PATH", names.join(" or ")) };
+        let ar_path = slashes(&cmd[0]);
+        let ar_stem = stem(&ar_path);
+        let msvc_lib = matches!(ar_stem.to_ascii_lowercase().as_str(), "lib" | "llvm-lib");
+        if msvc_lib {
+            return Ok(Archiver { cmd, flags: "/NOLOGO /OUT:".into(), msvc_lib: true });
+        }
         let help = self.i.cache.ask(&cmd.iter().cloned().chain(["-h".to_string()]).collect::<Vec<_>>())?;
         let help = help.out + &help.err;
         let mut flags = "csr".to_string();
@@ -356,7 +380,7 @@ impl Backend<'_> {
         if help.contains("[T]") && !self.i.machine.darwin() && self.i.rust.is_none() {
             flags.push('T');
         }
-        Ok(Archiver { cmd, flags })
+        Ok(Archiver { cmd, flags, msvc_lib: false })
     }
 
     /// Generated files that a target's sources may include. As in Meson, those of the libraries it uses don't count.
@@ -394,18 +418,148 @@ impl Backend<'_> {
         }
     }
 
+    /// The argument for link-time optimization, if the options ask for it.
+    fn lto(&self, t: &Target, c: &Compiler) -> Option<&'static str> {
+        if self.opt(t, "b_lto") != "true" {
+            return None;
+        }
+        // Thin is as good for most programs and much faster. With xclang, it's sure that the linker knows it.
+        let thin = match self.opt(t, "b_lto_mode").as_str() {
+            "thin" => true,
+            "full" => false,
+            _ => c.xclang(),
+        };
+        Some(if thin { "-flto=thin" } else { "-flto" })
+    }
+
+    /// xclang's C++ library for AddressSanitizer, if the target is C++ and uses that. It finds more than the usual one,
+    /// such as reading past the end of a string but not of its memory.
+    fn asan_library(&self, t: &Target, c: &Compiler) -> Option<(String, Option<String>)> {
+        let on = c.lang.ends_with("pp") && self.opt(t, "b_sanitize").split(',').any(|s| s.trim() == "address");
+        if on { c.asan_library() } else { None }
+    }
+
+    /// Compiles a module of the C++ library, `std` or `std.compat`, once for all targets with the same settings: Clang
+    /// refuses modules that were made with others. Returns the module and its object.
+    fn std_module(&mut self, t: &Target, c: &Compiler, name: &str) -> R<(String, String)> {
+        let Some(manifest) = c.module_manifest() else {
+            bail!("`{}` imports `{name}`, but the C++ library of {} has no modules that Kaon knows", t.name, c.link_cmd[0]);
+        };
+        let about: Json = json::from_str(&read(&manifest)?).map_err(|e| format!("{manifest}: {e}"))?;
+        let dir = dirname(&manifest);
+        let mut modules = about["modules"].as_array().into_iter().flatten();
+        let Some(module) = modules.find(|m| m["logical-name"].as_str() == Some(name)) else {
+            bail!("`{}` imports `{name}`, which {manifest} doesn't have", t.name);
+        };
+        let src = normalize(&join(dir, module["source-path"].as_str().unwrap_or_default()));
+        let mut a = library_args(self.compile_args(t, c, false));
+        for d in module["local-arguments"]["system-include-directories"].as_array().into_iter().flatten() {
+            a.extend(["-isystem".to_string(), normalize(&join(dir, d.as_str().unwrap_or_default()))]);
+        }
+        a.push("-Wno-reserved-module-identifier".into());
+        let mut needs = String::new();
+        if name == "std.compat" {
+            let (std, _) = self.std_module(t, c, "std")?;
+            a.push(format!("-fmodule-file=std={std}"));
+            needs = format!(" | {}", path(&std));
+        }
+        let folder = format!("kaon-std/{}", &sha1(&format!("{:?} {a:?} {src}", c.cmd))[..12]);
+        // Clang also writes a module next to the object, with the same stem. It must not be the one that is used, which
+        // another command writes.
+        let (pcm, obj) = (format!("{folder}/{name}.pcm"), format!("{folder}/{name}.cppm.{}", c.object_suffix()));
+        if self.outputs.insert(obj.clone()) {
+            mkdir(&join(&self.i.build, &folder))?;
+            let (rule, src) = (self.rule(t, c.lang), path(&src));
+            a.extend(["-x".into(), "c++-module".into()]);
+            let args = escape(&command(&a));
+            write!(
+                self.out,
+                "build {}: {rule}_BMI {src}{needs}\n  ARGS = {args} --precompile\n\n\
+                 build {}: {rule}_COMPILER {src}{needs}\n  ARGS = {args}\n\n",
+                path(&pcm),
+                path(&obj)
+            )
+            .unwrap();
+        }
+        Ok((pcm, obj))
+    }
+
+    /// The objects of the C++ library's modules that a program or shared library needs, for itself and for the static
+    /// libraries in it. These don't have them, as each may only be there once.
+    fn std_objects_of(&self, t: &Target) -> Vec<String> {
+        fn add(b: &Backend, t: &Target, out: &mut Vec<(String, String)>) {
+            for o in b.std_objects.get(&(t as *const Target)).into_iter().flatten() {
+                if !out.iter().any(|(name, _)| *name == o.0) {
+                    out.push(o.clone());
+                }
+            }
+            for l in t.link_with.iter().chain(&t.link_whole).filter(|l| l.kind == Kind::Static) {
+                add(b, l, out);
+            }
+        }
+        let mut out = Vec::new();
+        add(self, t, &mut out);
+        out.into_iter().map(|(_, o)| o).collect()
+    }
+
+    /// Writes the debug symbols of a program or shared library to files next to it (`b_symbols`).
+    fn symbols(&mut self, t: &Target, out: &str) -> R<()> {
+        let machine = self.i.machine_of(t);
+        let mac = machine.darwin();
+        let all = if self.for_build(t) { &self.i.native_compilers } else { &self.i.compilers };
+        // With Microsoft's ABI, the linker has already written a .pdb.
+        if self.opt(t, "b_symbols") != "true" || self.opt(t, "debug") != "true" || all.values().any(|c| c.msvc()) {
+            return Ok(());
+        }
+        let find = |name: &str| {
+            let own = all.values().find_map(|c| crate::xclang::tool_for(&c.link_cmd[0], name));
+            own.or_else(|| which(name)).ok_or(format!("b_symbols needs {name}, which comes with xclang"))
+        };
+        let gsymutil = find("llvm-gsymutil")?;
+        let mut from = out.to_string();
+        let mut edges = Vec::new();
+        if mac {
+            let bundle = format!("{out}.dSYM");
+            // Apple's tools can't read what the other linker of dsymutil writes.
+            let cmd = vec![find("dsymutil")?, "--linker".into(), "classic".into(), out.into(), "-o".into(), bundle.clone()];
+            let file = format!("{bundle}/Contents/Resources/DWARF/{}", basename(out));
+            edges.push((file.clone(), out.to_string(), cmd));
+            from = file;
+        }
+        let gsym = format!("{out}.gsym");
+        let cmd = [&gsymutil, "--convert", &from, "--out-file", &gsym, "--num-threads=1", "--quiet"];
+        let cmd = cmd.iter().map(|a| a.to_string()).collect();
+        edges.push((gsym, from, cmd));
+        for (to, from, cmd) in edges {
+            write!(
+                self.out,
+                "build {}: CUSTOM_COMMAND {}\n  COMMAND = {}\n  DESC = Writing debug symbols {}\n\n",
+                path(&to),
+                path(&from),
+                escape(&command(&cmd)),
+                escape(&to)
+            )
+            .unwrap();
+            if t.build_by_default {
+                self.all.push(to);
+            }
+        }
+        Ok(())
+    }
+
     fn compile_args(&self, t: &Target, c: &Compiler, with_pch: bool) -> Vec<String> {
         let i = self.i;
         let mut a = ArgList::default();
         let (win, mac) = (i.machine_of(t).windows(), i.machine_of(t).darwin());
         // What the options ask for.
-        if self.opt(t, "b_lto") == "true" {
-            a.add([if self.opt(t, "b_lto_mode") == "thin" { "-flto=thin" } else { "-flto" }]);
-        }
+        a.add(self.lto(t, c));
         a.add([format!("-fdiagnostics-color={}", self.opt(t, "b_colorout"))]);
         let sanitize = self.opt(t, "b_sanitize");
         if !sanitize.is_empty() && sanitize != "none" {
             a.add([format!("-fsanitize={sanitize}"), "-fno-omit-frame-pointer".into()]);
+        }
+        if let Some((include, _)) = self.asan_library(t, c) {
+            a.add(["-isystem".to_string(), include]);
         }
         let ndebug = match self.opt(t, "b_ndebug").as_str() {
             "true" => true,
@@ -813,6 +967,7 @@ impl Backend<'_> {
             }
         }
         objects.extend(t.objects.iter().map(|o| self.i.from_build(o)));
+        let mut extracted_std = Vec::new();
         for (o, all) in &t.extracted {
             if o.rust.is_some() {
                 bail!("`{}` can't use the objects of `{}`, as that is a Rust target", t.name, o.name);
@@ -820,6 +975,7 @@ impl Backend<'_> {
             // What a target compiles itself is in its own folder.
             let own = o.private_dir() + "/";
             objects.extend(self.all_objects(o)?.into_iter().filter(|f| *all || f.starts_with(&own)));
+            extracted_std.extend(self.std_objects.get(&Rc::as_ptr(o)).into_iter().flatten().cloned());
         }
         if t.kind == Kind::Static && t.rust.is_none() {
             // An archive can't have archives in it, so it gets their objects.
@@ -834,16 +990,49 @@ impl Backend<'_> {
             .filter(|f| lang_of(&f.path) == Some("cpp") && !f.built)
             .map(|f| (f.path.clone(), self.i.full_path(f)))
             .collect();
-        let mod_graph = if cpp_pairs.iter().any(|(k, _)| crate::cpp_modules::is_module_interface_ext(k)) {
-            self.module_sources.extend(cpp_pairs.iter().map(|(_, full)| full.clone()));
-            crate::cpp_modules::analyze_target_modules(&cpp_pairs).map_err(|e| crate::interp::Error { msg: e, at: None })?
-        } else {
-            crate::cpp_modules::ModuleGraph::default()
-        };
+        let own_modules = cpp_pairs.iter().any(|(k, _)| crate::cpp_modules::is_module_interface_ext(k));
+        let mut mod_graph = crate::cpp_modules::ModuleGraph::default();
+        let mut bmi_by_mod: HashMap<String, String> = HashMap::new();
+        if own_modules || !cpp_pairs.is_empty() && has_modules(&self.opt(t, "cpp_std")) {
+            let found = crate::cpp_modules::analyze_target_modules(&cpp_pairs)
+                .map_err(|e| crate::interp::Error { msg: e, at: None })?;
+            let imports = |name: &str| {
+                !found.providers.contains_key(name) && found.scans.values().any(|s| s.requires.iter().any(|r| r == name))
+            };
+            let library: Vec<&str> = if imports("std.compat") {
+                vec!["std", "std.compat"]
+            } else if imports("std") {
+                vec!["std"]
+            } else {
+                vec![]
+            };
+            if own_modules || !library.is_empty() {
+                self.module_sources.extend(cpp_pairs.iter().map(|(_, full)| full.clone()));
+                mod_graph = found;
+            }
+            let c = self.compiler(t, "cpp", &t.name)?;
+            if c.id == "clang" {
+                let mut objects = Vec::new();
+                for name in &library {
+                    let (pcm, obj) = self.std_module(t, &c, name)?;
+                    bmi_by_mod.insert(name.to_string(), pcm);
+                    objects.push((name.to_string(), obj));
+                }
+                if library.len() > 1 {
+                    // Clang wants to be told about both.
+                    let scan = crate::cpp_modules::ModuleScan { requires: vec!["std".into()], ..Default::default() };
+                    mod_graph.providers.insert("std.compat".into(), "std.compat".into());
+                    mod_graph.scans.insert("std.compat".into(), scan);
+                }
+                self.std_objects.insert(Rc::as_ptr(t), objects);
+            }
+        }
+        if !extracted_std.is_empty() {
+            self.std_objects.entry(Rc::as_ptr(t)).or_default().extend(extracted_std);
+        }
         let module_files: HashSet<String> = mod_graph.scans.keys().cloned().collect();
         files = self.apply_unity(t, files, &module_files)?;
         let mut pch_done = HashSet::new();
-        let mut bmi_by_mod: HashMap<String, String> = HashMap::new();
         // Precompile C++20/23 module interfaces into BMIs (`.pcm`) in topological order.
         if !mod_graph.topo_interfaces.is_empty() {
             for iface_key in &mod_graph.topo_interfaces {
@@ -892,8 +1081,9 @@ impl Backend<'_> {
                     let mut a = self.compile_args(t, &c, false);
                     let header = if c.lang == "cpp" { "c++-header" } else { "c-header" };
                     a.extend(["-x".to_string(), header.into()]);
-                    if c.id == "clang" && c.cmd.len() > c.link_cmd.len() {
-                        // A compiler cache would never have the same file again.
+                    if c.id == "clang" {
+                        // Clang would refuse it once a header has another time, also an older one, and only newer ones make it
+                        // again. And a compiler cache would never have the same file again.
                         a.extend(["-Xclang".to_string(), "-fno-pch-timestamp".into()]);
                     }
                     let src = path(&join(&self.i.to_src, h));
@@ -946,7 +1136,8 @@ impl Backend<'_> {
             sources.sort_by_key(|f| f.built && t.sources.iter().any(|s| lang_of(&s.path) == Some("rust") && s != *f));
             let sources: Vec<String> = sources.into_iter().map(|f| self.i.from_build(f)).collect();
             objects.extend(libraries);
-            return self.rust_target(t, &sources, &objects, &order);
+            self.rust_target(t, &sources, &objects, &order)?;
+            return if t.kind == Kind::Static { Ok(()) } else { self.symbols(t, &out) };
         }
         if t.kind == Kind::Static {
             let long = paths(&objects).len() > MAX_COMMAND;
@@ -955,7 +1146,13 @@ impl Backend<'_> {
             self.archives.push((out, objects));
             return Ok(());
         }
-        self.link(t, &out, &objects, &libraries, &langs)
+        for o in self.std_objects_of(t) {
+            if !objects.contains(&o) {
+                objects.push(o);
+            }
+        }
+        self.link(t, &out, &objects, &libraries, &langs)?;
+        self.symbols(t, &out)
     }
 
     /// The file to link with for using a library. On Windows, shared ones have another for this.
@@ -997,8 +1194,26 @@ impl Backend<'_> {
         let (win, mac) = (machine.windows(), machine.darwin());
 
         let mut a = ArgList::default();
-        if self.opt(t, "b_lto") == "true" {
-            a.add([if self.opt(t, "b_lto_mode") == "thin" { "-flto=thin" } else { "-flto" }]);
+        let msvc = c.msvc();
+        let lto = self.lto(t, &c);
+        a.add(lto);
+        if lto == Some("-flto=thin") && c.xclang() {
+            // What didn't change isn't optimized again.
+            let flag = if mac {
+                "-Wl,-cache_path_lto,"
+            } else if msvc {
+                "-Wl,-lldltocache:"
+            } else {
+                "-Wl,--thinlto-cache-dir="
+            };
+            a.add([format!("{flag}kaon-private/thinlto")]);
+        }
+        if mac && lto.is_some() && self.opt(t, "b_symbols") == "true" {
+            // The debug information stays in the objects, which would be gone after linking.
+            a.add([format!("-Wl,-object_path_lto,{}/lto", t.private_dir()), "-Wl,--keep-icf-stabs".into()]);
+        }
+        if msvc && self.opt(t, "debug") == "true" {
+            a.add(["-g"]);
         }
         let sanitize = self.opt(t, "b_sanitize");
         if !sanitize.is_empty() && sanitize != "none" {
@@ -1010,7 +1225,7 @@ impl Backend<'_> {
         if !mac && !win && self.opt(t, "b_lundef") == "true" && t.kind != Kind::Module && machine.system != "freebsd" {
             a.add(["-Wl,--no-undefined"]);
         }
-        if !mac && self.opt(t, "optimization") == "3" {
+        if !mac && !msvc && self.opt(t, "optimization") == "3" {
             a.add(["-Wl,-O1"]);
         }
         let mut implicit = Vec::new();
@@ -1023,7 +1238,7 @@ impl Backend<'_> {
                     a.add([format!("-Wl,-install_name,@rpath/{}", t.filename)]);
                 } else {
                     let import = self.link_file(t);
-                    a.add([format!("-Wl,--out-implib={import}")]);
+                    a.add([format!("-Wl,{}{import}", if msvc { "-implib:" } else { "--out-implib=" })]);
                     implicit.push(import);
                 }
             }
@@ -1034,6 +1249,8 @@ impl Backend<'_> {
             let whole: Vec<String> = t.link_whole.iter().map(|l| l.output()).collect();
             if mac {
                 a.main.extend(whole.iter().map(|w| format!("-Wl,-force_load,{w}")));
+            } else if msvc {
+                a.main.extend(whole.iter().map(|w| format!("-Wl,-wholearchive:{w}")));
             } else {
                 a.main.push("-Wl,--whole-archive".into());
                 a.main.extend(whole);
@@ -1070,21 +1287,41 @@ impl Backend<'_> {
         }
         if win {
             if t.kind == Kind::Executable {
-                a.add([format!("-Wl,--subsystem,{}", t.win_subsystem.replacen(',', ":", 1))]);
+                a.add([if msvc {
+                    format!("-Wl,-subsystem:{}", t.win_subsystem)
+                } else {
+                    format!("-Wl,--subsystem,{}", t.win_subsystem.replacen(',', ":", 1))
+                }]);
             }
             const WINLIBS: &str = "kernel32 user32 gdi32 winspool shell32 ole32 oleaut32 uuid comdlg32 advapi32";
             a.add(WINLIBS.split(' ').map(|l| format!("-l{l}")));
         }
+        if let Some((_, Some(lib))) = self.asan_library(t, &c) {
+            a.add(["-nostdlib++".to_string(), lib]);
+        }
         let mut args = a.finish();
-        if !mac {
+        if !mac && !msvc {
             // Static libraries may need each other.
-            let is_lib = |a: &String| a.starts_with("-l") || a.starts_with("-Wl,-l") || matches!(ext(a), "a" | "so" | "dll");
-            let is_lib = |a: &String| is_lib(a) && (!a.starts_with('-') || a.starts_with("-l") || a.starts_with("-Wl,-l"));
-            if let (Some(first), Some(last)) = (args.iter().position(is_lib), args.iter().rposition(is_lib))
-                && last > first
-            {
-                args.insert(last + 1, "-Wl,--end-group".into());
-                args.insert(first, "-Wl,--start-group".into());
+            let already_grouped = args
+                .iter()
+                .any(|a| a == "-Wl,--start-group" || a == "--start-group" || a == "-Wl,-(" || a == "-(");
+            if !already_grouped {
+                let is_lib = |a: &String| {
+                    (a.starts_with("-l") || a.starts_with("-Wl,-l") || matches!(ext(a), "a" | "so" | "dll"))
+                        && (!a.starts_with('-') || a.starts_with("-l") || a.starts_with("-Wl,-l"))
+                };
+                if let (Some(mut first), Some(mut last)) = (args.iter().position(is_lib), args.iter().rposition(is_lib))
+                    && last > first
+                {
+                    if first > 0 && args[first - 1] == "-Wl,--whole-archive" {
+                        first -= 1;
+                    }
+                    if last + 1 < args.len() && args[last + 1] == "-Wl,--no-whole-archive" {
+                        last += 1;
+                    }
+                    args.insert(last + 1, "-Wl,--end-group".into());
+                    args.insert(first, "-Wl,--start-group".into());
+                }
             }
         }
 
@@ -1344,6 +1581,12 @@ impl Backend<'_> {
                 if let Some(r) = i.rust.as_ref().filter(|_| self.dynamic_std(exe)) {
                     dirs.push(r.lib_dir.replace('/', "\\"));
                 }
+                // AddressSanitizer is in a shared library, which xclang has next to its compiler.
+                if self.opt(exe, "b_sanitize").split(',').any(|s| s.trim() == "address") {
+                    let all = if self.for_build(exe) { &i.native_compilers } else { &i.compilers };
+                    let c = all.values().find(|c| c.xclang()).and_then(|c| which(&c.link_cmd[0]));
+                    dirs.extend(c.map(|c| dirname(&c).replace('/', "\\")));
+                }
                 if !dirs.is_empty() {
                     let own = env.iter().position(|(k, _)| k.eq_ignore_ascii_case("PATH")).map(|n| env.remove(n).1);
                     dirs.push(own.or(std::env::var("PATH").ok()).unwrap_or_default());
@@ -1453,6 +1696,33 @@ impl Backend<'_> {
         write_if_changed(&file, &Json::Object(new).to_string())?;
         Ok(())
     }
+}
+
+/// Of a target's arguments, those that a module of the C++ library has to have too: what changes the language or the
+/// code, but not the target's own defines, folders and warnings.
+fn library_args(args: Vec<String>) -> Vec<String> {
+    const WITH_VALUE: &[&str] = &["-target", "--sysroot", "-isysroot", "-arch", "-Xclang", "-mllvm"];
+    const KEPT: &[&str] = &["-std=", "-f", "-m", "-O", "-g", "--target=", "--sysroot=", "-stdlib=", "-pthread", "-D_LIBCPP_"];
+    let mut out = Vec::new();
+    let mut args = args.into_iter().peekable();
+    while let Some(a) = args.next() {
+        if WITH_VALUE.contains(&a.as_str()) {
+            out.push(a);
+            out.extend(args.next());
+        } else if a == "-isystem" {
+            // Only that of the C++ library for AddressSanitizer.
+            out.extend(args.next_if(|d| d.ends_with("/asan/include")).into_iter().flat_map(|d| [a.clone(), d]));
+        } else if KEPT.iter().any(|k| a.starts_with(k)) && !a.starts_with("-fmodule") && !a.starts_with("-fprebuilt-module") {
+            out.push(a);
+        }
+    }
+    out
+}
+
+/// Whether a language standard has modules: C++20 and later.
+fn has_modules(std: &str) -> bool {
+    let year = std.split(',').next().unwrap_or_default().rsplit('+').next().unwrap_or_default();
+    matches!(year, "20" | "2a" | "23" | "2b" | "26" | "2c" | "29" | "2d")
 }
 
 /// Libraries of this build to link a target with, each followed by those that it needs.

@@ -473,11 +473,12 @@ fn decompress_lz_block(src: &[u8], expected_len: usize) -> Result<Vec<u8>, Strin
 
 /// Zero-spawn-overhead persistent work-stealing thread pool (reentrant-safe, lock-free slot writes).
 struct WorkJob {
-    run_one: fn(*const (), usize),
+    run_one: fn(*const (), usize) -> bool,
     ctx: usize,
     len: usize,
     next: *const std::sync::atomic::AtomicUsize,
     done: *const std::sync::atomic::AtomicUsize,
+    aborted: *const std::sync::atomic::AtomicBool,
 }
 
 struct PoolState {
@@ -517,29 +518,45 @@ impl PersistentPool {
                 let act = std::sync::Arc::clone(&active_workers);
                 let _ = std::thread::Builder::new().name("kaon-worker".into()).spawn(move || {
                     IN_POOL_WORKER.with(|f| f.set(true));
+                    struct ActiveGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+                    impl Drop for ActiveGuard<'_> {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, std::sync::atomic::Ordering::Release);
+                        }
+                    }
                     let mut seen_epoch = 0u64;
                     loop {
-                        let (run_one, ctx, len, next_ptr, done_ptr) = {
-                            let mut guard = st.0.lock().unwrap();
+                        let (run_one, ctx, len, next_ptr, done_ptr, aborted_ptr) = {
+                            let mut guard = st.0.lock().unwrap_or_else(|e| e.into_inner());
                             while guard.epoch == seen_epoch || guard.job.is_none() {
-                                guard = st.1.wait(guard).unwrap();
+                                guard = st.1.wait(guard).unwrap_or_else(|e| e.into_inner());
                             }
                             seen_epoch = guard.epoch;
                             act.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                             let j = guard.job.as_ref().unwrap();
-                            (j.run_one, j.ctx, j.len, j.next, j.done)
+                            (j.run_one, j.ctx, j.len, j.next, j.done, j.aborted)
                         };
+                        let _active_guard = ActiveGuard(&act);
                         let next = unsafe { &*next_ptr };
                         let done = unsafe { &*done_ptr };
+                        let aborted = unsafe { &*aborted_ptr };
                         loop {
+                            if aborted.load(std::sync::atomic::Ordering::Acquire) {
+                                break;
+                            }
                             let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             if idx >= len {
                                 break;
                             }
-                            run_one(ctx as *const (), idx);
+                            let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                run_one(ctx as *const (), idx)
+                            }));
                             done.fetch_add(1, std::sync::atomic::Ordering::Release);
+                            if !matches!(ok, Ok(true)) {
+                                aborted.store(true, std::sync::atomic::Ordering::Release);
+                                break;
+                            }
                         }
-                        act.fetch_sub(1, std::sync::atomic::Ordering::Release);
                     }
                 });
             }
@@ -556,41 +573,83 @@ std::thread_local! {
 }
 
 /// Bounded adaptive work-stealing parallel map backed by a persistent thread pool
-/// (zero OS thread spawn latency, lock-free per-slot writes, reentrant-safe).
+/// (zero OS thread spawn latency, lock-free per-slot writes, reentrant-safe, panic-safe).
 pub fn parallel_map_bounded<T: Sync, R: Send, F: Fn(&T) -> R + Sync>(items: &[T], f: F) -> Vec<R> {
     let len = items.len();
     if len <= 1 || IN_POOL_WORKER.with(|c| c.get()) {
         return items.iter().map(f).collect();
     }
     let pool = PersistentPool::global();
-    let _serial = pool.dispatch_lock.lock().unwrap();
+    let _serial = pool.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
 
+    use std::any::Any;
     use std::cell::UnsafeCell;
-    use std::mem::MaybeUninit;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     struct Ctx<'a, T, R, F> {
         items: &'a [T],
-        slots: &'a [UnsafeCell<MaybeUninit<R>>],
+        slots: &'a [UnsafeCell<Option<R>>],
         f: &'a F,
+        aborted: &'a AtomicBool,
+        panic: &'a Mutex<Option<Box<dyn Any + Send>>>,
     }
-    fn trampoline<T: Sync, R: Send, F: Fn(&T) -> R + Sync>(raw: *const (), idx: usize) {
+    fn trampoline<T: Sync, R: Send, F: Fn(&T) -> R + Sync>(raw: *const (), idx: usize) -> bool {
         let ctx = unsafe { &*(raw as *const Ctx<'_, T, R, F>) };
-        let val = (ctx.f)(&ctx.items[idx]);
-        unsafe { (*ctx.slots[idx].get()).write(val) };
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (ctx.f)(&ctx.items[idx]))) {
+            Ok(val) => {
+                unsafe { (*ctx.slots[idx].get()) = Some(val) };
+                true
+            }
+            Err(payload) => {
+                ctx.aborted.store(true, Ordering::Release);
+                let mut slot = ctx.panic.lock().unwrap_or_else(|e| e.into_inner());
+                if slot.is_none() {
+                    *slot = Some(payload);
+                }
+                false
+            }
+        }
     }
 
-    let slots: Vec<UnsafeCell<MaybeUninit<R>>> = (0..len).map(|_| UnsafeCell::new(MaybeUninit::uninit())).collect();
+    struct JobGuard<'a> {
+        pool: &'a PersistentPool,
+        active: std::sync::Arc<AtomicUsize>,
+    }
+    impl Drop for JobGuard<'_> {
+        fn drop(&mut self) {
+            {
+                let mut guard = self.pool.state.0.lock().unwrap_or_else(|e| e.into_inner());
+                guard.job = None;
+            }
+            let mut spins = 0u32;
+            while self.active.load(Ordering::Acquire) > 0 {
+                if spins < 256 {
+                    std::hint::spin_loop();
+                    spins += 1;
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+        }
+    }
+
+    let next = AtomicUsize::new(0);
+    let done = AtomicUsize::new(0);
+    let aborted = AtomicBool::new(false);
+    let panic_slot: Mutex<Option<Box<dyn Any + Send>>> = Mutex::new(None);
+    let slots: Vec<UnsafeCell<Option<R>>> = (0..len).map(|_| UnsafeCell::new(None)).collect();
     let ctx = Ctx {
         items,
         slots: &slots,
         f: &f,
+        aborted: &aborted,
+        panic: &panic_slot,
     };
-    let next = AtomicUsize::new(0);
-    let done = AtomicUsize::new(0);
 
-    let active_ref = {
-        let mut guard = pool.state.0.lock().unwrap();
+    // Declared after all job locals so Drop clears `guard.job` and drains workers before locals drop.
+    let job_guard = {
+        let mut guard = pool.state.0.lock().unwrap_or_else(|e| e.into_inner());
         guard.epoch = guard.epoch.wrapping_add(1);
         guard.job = Some(WorkJob {
             run_one: trampoline::<T, R, F>,
@@ -598,25 +657,32 @@ pub fn parallel_map_bounded<T: Sync, R: Send, F: Fn(&T) -> R + Sync>(items: &[T]
             len,
             next: &next as *const AtomicUsize,
             done: &done as *const AtomicUsize,
+            aborted: &aborted as *const AtomicBool,
         });
-        let a = std::sync::Arc::clone(&guard.active_workers);
+        let active = std::sync::Arc::clone(&guard.active_workers);
         pool.state.1.notify_all();
-        a
+        JobGuard { pool, active }
     };
 
     // Calling thread participates as worker #0
     loop {
+        if aborted.load(Ordering::Acquire) {
+            break;
+        }
         let idx = next.fetch_add(1, Ordering::Relaxed);
         if idx >= len {
             break;
         }
-        trampoline::<T, R, F>((&ctx as *const Ctx<'_, T, R, F>) as *const (), idx);
+        let ok = trampoline::<T, R, F>((&ctx as *const Ctx<'_, T, R, F>) as *const (), idx);
         done.fetch_add(1, Ordering::Release);
+        if !ok {
+            break;
+        }
     }
 
-    // Wait for all items to complete, clear job under lock so no new worker enters, then drain active workers
+    // Wait for all items to complete (or an abort), clear job under lock, then drain active workers
     let mut spins = 0u32;
-    while done.load(Ordering::Acquire) < len {
+    while !aborted.load(Ordering::Acquire) && done.load(Ordering::Acquire) < len {
         if spins < 256 {
             std::hint::spin_loop();
             spins += 1;
@@ -624,15 +690,13 @@ pub fn parallel_map_bounded<T: Sync, R: Send, F: Fn(&T) -> R + Sync>(items: &[T]
             std::thread::yield_now();
         }
     }
-    {
-        let mut guard = pool.state.0.lock().unwrap();
-        guard.job = None;
-    }
-    while active_ref.load(Ordering::Acquire) > 0 {
-        std::hint::spin_loop();
+    drop(job_guard);
+
+    if let Some(payload) = panic_slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        std::panic::resume_unwind(payload);
     }
 
-    slots.into_iter().map(|c| unsafe { c.into_inner().assume_init() }).collect()
+    slots.into_iter().map(|c| c.into_inner().expect("parallel_map_bounded slot missing")).collect()
 }
 
 /// Compresses `src` using `KAON-LZ` (single-block for <= 256 KiB, bounded parallel 256 KiB blocks above).
@@ -1203,6 +1267,9 @@ pub fn rans8_decode(src: &[u8], expected_len: usize) -> Result<Vec<u8>, String> 
                 let f = freqs[s] as usize;
                 if f == 0 {
                     continue;
+                }
+                if f >= RANS_M as usize {
+                    return Err("corrupt rANS symbol frequency".into());
                 }
                 if acc + f > RANS_M as usize {
                     return Err("corrupt rANS frequency sum".into());
@@ -1841,7 +1908,13 @@ pub fn decode_kcas(data: &[u8]) -> Result<Vec<u8>, String> {
     if codec == CODEC_RAW && orig_len != body.len() {
         return Err(format!("KCAS raw length mismatch: {} vs {orig_len}", body.len()));
     }
-    if codec != CODEC_RAW && orig_len > body.len().saturating_mul(2048).max(256 * 1024) {
+    // KAON-DEEP can compress zero-filled 512 KiB blocks to ~100 bytes (>5000x ratio),
+    // so keep a generous ratio floor + hard 1 GiB cap to guard against corrupt headers.
+    const MAX_KCAS_DECOMPRESSED: usize = 1024 * 1024 * 1024;
+    if codec != CODEC_RAW
+        && (orig_len > MAX_KCAS_DECOMPRESSED
+            || orig_len > body.len().saturating_mul(16 * 1024).max(16 * 1024 * 1024))
+    {
         return Err("KCAS decompressed length exceeds safety bound".into());
     }
 
@@ -1870,6 +1943,12 @@ const EXECUTABLE: u32 = 1 << 31;
 /// Where a file of a bundle is.
 fn place(build_dir: &str, rel: &str) -> String {
     if Path::new(rel).is_absolute() { rel.to_string() } else { format!("{build_dir}/{rel}") }
+}
+
+fn temp_path(dst: &str) -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{dst}.tmp.{}.{seq}", std::process::id())
 }
 
 pub struct CasStore {
@@ -1911,7 +1990,12 @@ impl CasStore {
     }
 
     fn blob_path(&self, key: &str) -> String {
-        format!("{}/{}/{key}.kcas", self.dir, &key[..2])
+        let shard = if key.len() >= 2 && key.is_char_boundary(2) {
+            &key[..2]
+        } else {
+            "00"
+        };
+        format!("{}/{shard}/{key}.kcas", self.dir)
     }
 
     /// `files` have what was read from those in `build_dir`.
@@ -1936,7 +2020,7 @@ impl CasStore {
         if !parent.is_empty() {
             let _ = mkdir(parent);
         }
-        let tmp = format!("{dst}.tmp.{}", std::process::id());
+        let tmp = temp_path(&dst);
         fs::write(&tmp, &encoded).map_err(|e| format!("CAS write {tmp}: {e}"))?;
         let _ = fs::rename(&tmp, &dst);
         let _ = fs::remove_file(&tmp);
@@ -1957,26 +2041,34 @@ impl CasStore {
         }
         let count = u32::from_le_bytes(raw[0..4].try_into().ok()?) as usize;
         let mut pos = 4usize;
-        let mut restored = HashMap::with_capacity(count);
+        if count > (raw.len() - pos) / 12 {
+            return None;
+        }
+        let mut restored = HashMap::with_capacity(count.min(4096));
         for _ in 0..count {
-            if pos + 4 > raw.len() {
+            let head_end = pos.checked_add(4)?;
+            if head_end > raw.len() {
                 return None;
             }
-            let head = u32::from_le_bytes(raw[pos..pos + 4].try_into().ok()?);
+            let head = u32::from_le_bytes(raw[pos..head_end].try_into().ok()?);
             let (rlen, executable) = ((head & !EXECUTABLE) as usize, head & EXECUTABLE != 0);
-            pos += 4;
-            if pos + rlen + 8 > raw.len() {
+            pos = head_end;
+            let rel_end = pos.checked_add(rlen)?;
+            let blen_end = rel_end.checked_add(8)?;
+            if blen_end > raw.len() {
                 return None;
             }
-            let rel = std::str::from_utf8(&raw[pos..pos + rlen]).ok()?;
-            pos += rlen;
-            let blen = u64::from_le_bytes(raw[pos..pos + 8].try_into().ok()?) as usize;
-            pos += 8;
-            if pos + blen > raw.len() {
+            let rel = std::str::from_utf8(&raw[pos..rel_end]).ok()?;
+            pos = rel_end;
+            let blen_u64 = u64::from_le_bytes(raw[pos..blen_end].try_into().ok()?);
+            let blen = usize::try_from(blen_u64).ok()?;
+            pos = blen_end;
+            let data_end = pos.checked_add(blen)?;
+            if data_end > raw.len() {
                 return None;
             }
-            let bytes = &raw[pos..pos + blen];
-            pos += blen;
+            let bytes = &raw[pos..data_end];
+            pos = data_end;
 
             let full = place(build_dir, rel);
             let parent = dirname(&full);
@@ -2015,7 +2107,7 @@ impl CasStore {
                 if !parent.is_empty() {
                     mkdir(parent)?;
                 }
-                let tmp = format!("{chunk_path}.tmp.{}", std::process::id());
+                let tmp = temp_path(&chunk_path);
                 fs::write(&tmp, &encoded).map_err(|e| format!("write {tmp}: {e}"))?;
                 let _ = fs::rename(&tmp, &chunk_path);
                 let _ = fs::remove_file(&tmp);
@@ -2032,7 +2124,7 @@ impl CasStore {
         }
         let m_enc = encode_kcas_profile(&manifest, CompressionProfile::Fast);
         stored_bytes += m_enc.len();
-        let mtmp = format!("{mpath}.tmp.{}", std::process::id());
+        let mtmp = temp_path(&mpath);
         fs::write(&mtmp, &m_enc).map_err(|e| format!("write {mtmp}: {e}"))?;
         let _ = fs::rename(&mtmp, &mpath);
         let _ = fs::remove_file(&mtmp);
@@ -2054,16 +2146,21 @@ impl CasStore {
         if manifest.len() < 20 || &manifest[0..8] != b"KCDC1\0\0\0" {
             return None;
         }
-        let orig_len = u64::from_le_bytes(manifest[8..16].try_into().ok()?) as usize;
+        let orig_len = usize::try_from(u64::from_le_bytes(manifest[8..16].try_into().ok()?)).ok()?;
         let count = u32::from_le_bytes(manifest[16..20].try_into().ok()?) as usize;
-        if manifest.len() != 20 + count.checked_mul(12)? {
+        if manifest.len() != 20usize.checked_add(count.checked_mul(12)?)? {
             return None;
         }
-        let mut out = Vec::with_capacity(orig_len);
+        let mut expected_total = 0usize;
+        let mut out = Vec::with_capacity(orig_len.min(64 * 1024 * 1024));
         for i in 0..count {
-            let base = 20 + i * 12;
+            let base = 20usize.checked_add(i.checked_mul(12)?)?;
             let h = u64::from_le_bytes(manifest[base..base + 8].try_into().ok()?);
             let len = u32::from_le_bytes(manifest[base + 8..base + 12].try_into().ok()?) as usize;
+            expected_total = expected_total.checked_add(len)?;
+            if expected_total > orig_len {
+                return None;
+            }
             let chunk_key = format!("cdc_{h:016x}_{len:08x}");
             let cdata = fs::read(self.blob_path(&chunk_key)).ok()?;
             let raw = decode_kcas(&cdata).ok()?;
@@ -2351,5 +2448,49 @@ mod tests {
         assert!(is_executable(&format!("{build}/app")));
         assert!(WINDOWS || !is_executable(&format!("{build}/a.o")));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kcas_deep_zero_filled_512k_roundtrip() {
+        let zeros = vec![0u8; 512 * 1024];
+        let enc = encode_kcas_profile(&zeros, CompressionProfile::Deep);
+        assert!(enc.len() < 1024, "expected extreme compression of zeros, got {}", enc.len());
+        let dec = decode_kcas(&enc).unwrap();
+        assert_eq!(dec, zeros);
+    }
+
+    #[test]
+    fn rans8_rejects_tag1_freq_4096() {
+        // tag=1, unique=1, sym=0, freq=4096 (would overflow 12-bit field into rem) + 32 bytes states
+        let mut bad = vec![1u8, 1, 0, 0, 0x00, 0x10];
+        bad.extend_from_slice(&[0u8; 32]);
+        assert!(rans8_decode(&bad, 16).is_err());
+    }
+
+    #[test]
+    fn blob_path_handles_short_and_non_ascii_keys() {
+        let store = CasStore::new("store".into(), false);
+        assert_eq!(store.blob_path(""), "store/00/.kcas");
+        assert_eq!(store.blob_path("a"), "store/00/a.kcas");
+        assert_eq!(store.blob_path("é"), "store/é/é.kcas");
+        assert_eq!(store.blob_path("😀x"), "store/00/😀x.kcas");
+        assert_eq!(store.blob_path("abcd"), "store/ab/abcd.kcas");
+    }
+
+    #[test]
+    fn parallel_map_bounded_panic_safety() {
+        let items: Vec<usize> = (0..16).collect();
+        let res = std::panic::catch_unwind(|| {
+            parallel_map_bounded(&items, |&x| {
+                if x == 7 {
+                    panic!("boom");
+                }
+                x * 2
+            })
+        });
+        assert!(res.is_err());
+        // Pool must remain usable and deadlock-free after a panic.
+        let out = parallel_map_bounded(&items, |&x| x + 1);
+        assert_eq!(out, (1..=16).collect::<Vec<_>>());
     }
 }

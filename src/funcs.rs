@@ -559,7 +559,7 @@ impl Interp {
 
     /// In a cross build, finds compilers for programs that run while building. Only when there is one, as many cross
     /// builds do without.
-    fn find_native_compilers(&mut self) -> R<()> {
+    pub(crate) fn find_native_compilers(&mut self) -> R<()> {
         let langs: Vec<&'static str> = self.compilers.keys().copied().collect();
         for l in langs {
             if !self.native_compilers.contains_key(l) {
@@ -582,6 +582,9 @@ impl Interp {
             let c = self.compilers.values().next().cloned();
             let given = self.binaries.get("rust").cloned();
             let r = Rustc::detect(given, c.as_deref(), self.cross, &self.cache)?;
+            if !self.opts.text("b_target").is_empty() && !is_dir(&r.lib_dir) {
+                bail!("Rust doesn't have its libraries for {0}. Get them with: rustup target add {0}", r.target);
+            }
             self.log(format!("Rust compiler: {} ({}, target {})", crate::paint(&r.cmd[0], 1), r.version, r.target));
             self.rust = Some(Rc::new(r));
             return Ok(());
@@ -1317,7 +1320,7 @@ impl Interp {
                 bail!("the Rust library `{}` can't be put into another library. Use link_with", l.name);
             }
         } else if t.rust.as_ref().is_some_and(|r| r.crate_type == "proc-macro")
-            && let Some(r) = self.rust.as_ref().filter(|r| r.cmd.len() > r.host_cmd.len())
+            && let Some(r) = self.rust.as_ref().filter(|r| !r.target_args.is_empty())
             && let Some(l) = t.link_with.iter().chain(&t.link_whole).find(|l| {
                 l.rust.as_ref().is_none_or(|r| r.crate_type != "proc-macro")
             })
@@ -1402,22 +1405,47 @@ impl Interp {
         Ok(Value::Void)
     }
 
-    fn both_libraries(&mut self, args: Vec<Value>, kw: Kw) -> R<Value> {
+    fn both_libraries(&mut self, args: Vec<Value>, mut kw: Kw) -> R<Value> {
+        let prefix = kw.take("name_prefix");
+        let suffix = kw.take("name_suffix");
+        if let Some(ref p) = prefix {
+            kw.set("name_prefix", p.clone());
+        }
+        if let Some(ref s) = suffix {
+            kw.set("name_suffix", s.clone());
+        }
+        let text = |v: Option<Value>| match v {
+            Some(Value::Str(s)) => Some(s.to_string()),
+            _ => None,
+        };
+        let (prefix, suffix) = (text(prefix), text(suffix));
         let Value::Target(shared) = self.build_target(Kind::Shared, args, kw)? else {
             unreachable!()
         };
-        // Reuse the shared library's compiled objects for the static archive when possible (zero double-compilation!).
+        let (sources, generated, generated_lists, objects, extracted, rust) = if let Some(rc) = &shared.rust {
+            (
+                shared.sources.clone(),
+                shared.generated.clone(),
+                shared.generated_lists.clone(),
+                shared.objects.clone(),
+                shared.extracted.clone(),
+                Some(RustCrate { crate_type: "staticlib".into(), names: rc.names.clone() }),
+            )
+        } else {
+            // Reuse the shared library's compiled objects for the static archive when possible (zero double-compilation!).
+            (vec![], vec![], vec![], shared.objects.clone(), vec![(shared.clone(), true)], None)
+        };
         let mut st = Target {
             name: shared.name.clone(),
             kind: Kind::Static,
             subdir: shared.subdir.clone(),
             filename: String::new(),
             subproject: shared.subproject.clone(),
-            sources: vec![],
-            generated: vec![],
-            generated_lists: vec![],
-            objects: vec![],
-            extracted: vec![(shared.clone(), false)],
+            sources,
+            generated,
+            generated_lists,
+            objects,
+            extracted,
             include_dirs: shared.include_dirs.clone(),
             embed_dirs: shared.embed_dirs.clone(),
             implicit_include: shared.implicit_include,
@@ -1434,9 +1462,9 @@ impl Interp {
             pic: Some(true),
             pie: shared.pie,
             native: shared.native,
-            rust: None,
+            rust,
         };
-        self.target_file(&mut st, None, None);
+        self.target_file(&mut st, prefix, suffix);
         let static_lib = self.add_target(st)?;
         Ok(Value::BothLibs(Rc::new(BothLibs { shared, static_lib })))
     }
@@ -1507,8 +1535,9 @@ impl Interp {
             Some(c) if !r.msvc() => {
                 let rest = c.link_cmd[1..].iter().map(|a| format!("-Clink-arg={a}"));
                 let linker = ["-Cdefault-linker-libraries".to_string(), format!("-Clinker={}", c.link_cmd[0])];
-                linker.into_iter().chain(rest).collect()
+                linker.into_iter().chain(rest).chain(crate::xclang::rust_link_args(c, &r.target)).collect()
             }
+            Some(c) => crate::xclang::rust_msvc_link_args(c),
             _ => vec![],
         };
         let v: Value = match name {
@@ -2027,6 +2056,9 @@ impl Interp {
             },
             ("fs", "expanduser") => full(self)?.into(),
             ("fs", "replace_suffix") => {
+                if args.len() < 2 {
+                    bail!("{what} takes 2 arguments");
+                }
                 let p = path(self, 0)?;
                 let e = ext(&p);
                 let base = if e.is_empty() { p.as_str() } else { &p[..p.len() - e.len() - 1] };
@@ -2290,6 +2322,14 @@ impl Interp {
     fn compile_resources(&mut self, args: &[Value], kw: &mut Kw) -> R<Value> {
         let what = "windows.compile_resources()";
         let mut names = vec!["windres".to_string()];
+        // xclang's goes with its compiler, unless a machine file or the project names another one.
+        if !self.binaries.contains_key("windres")
+            && !self.program_overrides.contains_key("windres")
+            && let Some(p) =
+                self.compilers.values().find_map(|c| crate::xclang::tool_for(&c.link_cmd[0], "llvm-windres"))
+        {
+            names.insert(0, p);
+        }
         if let Ok(v) = std::env::var("WINDRES") {
             names.insert(0, v);
         }
@@ -2372,7 +2412,10 @@ fn yes_no(b: bool) -> String {
 /// A value as text for an option.
 fn option_text(v: &Value) -> String {
     match v {
-        Value::Array(a) => a.iter().map(|v| v.display(false)).collect::<Vec<_>>().join(","),
+        Value::Array(a) => {
+            let items: Vec<String> = a.iter().map(|v| v.display(false)).collect();
+            crate::options::encode_array_opt(&items)
+        }
         v => v.display(false),
     }
 }

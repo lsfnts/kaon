@@ -27,7 +27,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const GRAPH_MAGIC: &[u8; 4] = b"KGRF";
-const GRAPH_VERSION: u32 = 3;
+const GRAPH_VERSION: u32 = 4;
 const DEPS_MAGIC: &[u8; 4] = b"KDEP";
 const DEPS_VERSION: u32 = 3;
 
@@ -120,6 +120,7 @@ pub struct BuildGraph {
     pub source_hash: u64,
     pub source_len: u64,
     pub source_mtime_ns: u64,
+    pub includes: Vec<(String, u64, u64)>,
     pub pools: HashMap<String, usize>,
     pub edges: Vec<Edge>,
     pub defaults: Vec<String>,
@@ -423,6 +424,7 @@ pub fn parse_build_file(build_dir: &str, filename: &str) -> Result<BuildGraph, S
         source_hash,
         source_len,
         source_mtime_ns,
+        includes: Vec::new(),
         pools: HashMap::new(),
         edges: Vec::new(),
         defaults: Vec::new(),
@@ -514,7 +516,9 @@ fn parse_into(
         if let Some(rest) = trimmed.strip_prefix("include ") {
             let inc_path = expand_vars(rest.trim(), &empty, vars, &empty_sp);
             let full = join(build_dir, &inc_path);
+            let meta = fs::metadata(&full).map_err(|e| format!("include {full}: {e}"))?;
             let sub = fs::read_to_string(&full).map_err(|e| format!("include {full}: {e}"))?;
+            graph.includes.push((normalize(&slashes(&inc_path)), meta.len(), mtime_ns_of(&meta)));
             parse_into(build_dir, &sub, graph, rules, vars)?;
             i += 1;
             continue;
@@ -523,7 +527,9 @@ fn parse_into(
         if let Some(rest) = trimmed.strip_prefix("subninja ") {
             let inc_path = expand_vars(rest.trim(), &empty, vars, &empty_sp);
             let full = join(build_dir, &inc_path);
+            let meta = fs::metadata(&full).map_err(|e| format!("subninja {full}: {e}"))?;
             let sub = fs::read_to_string(&full).map_err(|e| format!("subninja {full}: {e}"))?;
+            graph.includes.push((normalize(&slashes(&inc_path)), meta.len(), mtime_ns_of(&meta)));
             let mut child_vars = vars.clone();
             let mut child_rules = rules.clone();
             parse_into(build_dir, &sub, graph, &mut child_rules, &mut child_vars)?;
@@ -676,8 +682,12 @@ struct BinReader<'a> {
 }
 impl<'a> BinReader<'a> {
     #[inline]
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
+    #[inline]
     fn u32(&mut self) -> Option<u32> {
-        if self.pos + 4 > self.data.len() {
+        if self.remaining() < 4 {
             return None;
         }
         let v = u32::from_le_bytes(self.data[self.pos..self.pos + 4].try_into().ok()?);
@@ -703,7 +713,7 @@ impl<'a> BinReader<'a> {
     }
     #[inline]
     fn u64(&mut self) -> Option<u64> {
-        if self.pos + 8 > self.data.len() {
+        if self.remaining() < 8 {
             return None;
         }
         let v = u64::from_le_bytes(self.data[self.pos..self.pos + 8].try_into().ok()?);
@@ -722,7 +732,7 @@ impl<'a> BinReader<'a> {
     #[inline]
     fn str(&mut self) -> Option<String> {
         let len = self.u32()? as usize;
-        if self.pos + len > self.data.len() {
+        if len > self.remaining() {
             return None;
         }
         let s = std::str::from_utf8(&self.data[self.pos..self.pos + len]).ok()?.to_string();
@@ -735,7 +745,7 @@ impl<'a> BinReader<'a> {
         if len == 0 {
             return Some(String::new());
         }
-        if self.pos + len > self.data.len() {
+        if len > self.remaining() {
             return None;
         }
         let s = std::str::from_utf8(&self.data[self.pos..self.pos + len]).ok()?.to_string();
@@ -744,6 +754,9 @@ impl<'a> BinReader<'a> {
     }
     fn vec_str(&mut self) -> Option<Vec<String>> {
         let n = self.u32()? as usize;
+        if n > self.remaining() / 4 {
+            return None;
+        }
         let mut out = Vec::with_capacity(n);
         for _ in 0..n {
             out.push(self.str()?);
@@ -760,6 +773,9 @@ impl<'a> BinReader<'a> {
         let n = self.varu32()? as usize;
         if n == 0 {
             return Some(Vec::new());
+        }
+        if n > self.remaining() {
+            return None;
         }
         let mut out = Vec::with_capacity(n);
         for _ in 0..n {
@@ -839,12 +855,19 @@ pub fn save_graph_snapshot(build_dir: &str, graph: &BuildGraph) -> Result<(), St
     }
 
     let table_bytes: usize = intern.list.iter().map(|s| s.len() + 2).sum();
-    let mut buf = Vec::with_capacity(40 + table_bytes + body.len());
+    let inc_bytes: usize = graph.includes.iter().map(|(p, _, _)| p.len() + 18).sum();
+    let mut buf = Vec::with_capacity(48 + inc_bytes + table_bytes + body.len());
     buf.extend_from_slice(GRAPH_MAGIC);
     put_u32(&mut buf, GRAPH_VERSION);
     put_u64(&mut buf, graph.source_hash);
     put_u64(&mut buf, graph.source_len);
     put_u64(&mut buf, graph.source_mtime_ns);
+    put_varu32(&mut buf, graph.includes.len() as u32);
+    for (inc_path, inc_len, inc_mtime_ns) in &graph.includes {
+        put_vstr(&mut buf, inc_path);
+        put_u64(&mut buf, *inc_len);
+        put_u64(&mut buf, *inc_mtime_ns);
+    }
     put_varu32(&mut buf, intern.list.len() as u32);
     for s in &intern.list {
         put_vstr(&mut buf, s);
@@ -881,22 +904,48 @@ pub fn load_graph_snapshot(build_dir: &str, filename: &str) -> Option<BuildGraph
         return None;
     }
 
+    let inc_count = r.varu32()? as usize;
+    if inc_count > r.remaining() / 17 {
+        return None;
+    }
+    let mut includes = Vec::with_capacity(inc_count);
+    for _ in 0..inc_count {
+        let inc_path = r.vstr()?;
+        let inc_len = r.u64()?;
+        let inc_mtime_ns = r.u64()?;
+        let inc_full = join(build_dir, &inc_path);
+        let inc_meta = fs::metadata(&inc_full).ok()?;
+        if inc_meta.len() != inc_len || mtime_ns_of(&inc_meta) != inc_mtime_ns {
+            return None;
+        }
+        includes.push((inc_path, inc_len, inc_mtime_ns));
+    }
+
     // Decode string table once (single UTF-8 check per unique string).
     let table_len = r.varu32()? as usize;
+    if table_len > r.remaining() {
+        return None;
+    }
     let mut table = Vec::with_capacity(table_len);
     for _ in 0..table_len {
         table.push(r.vstr()?);
     }
 
     let pool_count = r.varu32()? as usize;
+    if pool_count > r.remaining() / 2 {
+        return None;
+    }
     let mut pools = HashMap::with_capacity(pool_count);
     for _ in 0..pool_count {
         pools.insert(r.intern_str(&table)?, r.varu32()? as usize);
     }
     let defaults = r.intern_vec(&table)?;
     let edge_count = r.varu32()? as usize;
+    if edge_count > r.remaining() / 24 {
+        return None;
+    }
     let mut edges = Vec::with_capacity(edge_count);
-    let mut out_to_edge = HashMap::with_capacity(edge_count * 2);
+    let mut out_to_edge = HashMap::with_capacity(edge_count.saturating_mul(2));
     for id in 0..edge_count {
         let rule = r.intern_str(&table)?;
         let outputs = r.intern_vec(&table)?;
@@ -941,7 +990,7 @@ pub fn load_graph_snapshot(build_dir: &str, filename: &str) -> Option<BuildGraph
         }
         edges.push(e);
     }
-    Some(BuildGraph { source_hash, source_len, source_mtime_ns, pools, edges, defaults, out_to_edge })
+    Some(BuildGraph { source_hash, source_len, source_mtime_ns, includes, pools, edges, defaults, out_to_edge })
 }
 
 /// Loads `build.shuriken` via `.kaon_graph` binary cache if fresh, otherwise parses & caches it.
@@ -1280,8 +1329,23 @@ pub fn parallel_prestat(build_dir: &str, paths: &[String]) -> HashMap<String, Op
         } else {
             join(build_dir, p)
         };
-        let parent = dirname(&full).to_string();
-        by_dir.entry(parent).or_default().push(idx);
+        let parent = dirname(&full);
+        let parent_dir = if parent.is_empty() {
+            if full.starts_with('/') {
+                "/".to_string()
+            } else {
+                String::new()
+            }
+        } else if WINDOWS
+            && parent.len() == 2
+            && parent.as_bytes()[0].is_ascii_alphabetic()
+            && parent.as_bytes()[1] == b':'
+        {
+            format!("{parent}/")
+        } else {
+            parent.to_string()
+        };
+        by_dir.entry(parent_dir).or_default().push(idx);
     }
     let groups: Vec<(String, Vec<usize>)> = by_dir.into_iter().collect();
     let batches = crate::cas::parallel_map_bounded(&groups, |(dir, indices)| {
@@ -1735,7 +1799,7 @@ pub fn run_build(build_dir: &str, args: &[String]) -> Result<u8, String> {
         let deps = load_deps_db(build_dir);
         let e = &graph.edges[regen_id];
         let mut paths = Vec::new();
-        for p in e.all_outputs().chain(e.non_order_inputs()) {
+        for p in e.all_outputs().chain(e.non_order_inputs()).chain(found_deps(e, &deps)) {
             paths.push(p.clone());
         }
         let stats = stat_batch(build_dir, &paths);
@@ -2024,12 +2088,13 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
         if !dirty.contains(&eid) {
             continue;
         }
-        let self_ms = edge_est_ms(&graph.edges[eid], &log).max(hist_cp.get(eid).copied().unwrap_or(0));
         let max_child = dependents
             .get(&eid)
             .map(|cs| cs.iter().filter_map(|c| crit_weight.get(c).copied()).max().unwrap_or(0))
             .unwrap_or(0);
-        crit_weight.insert(eid, self_ms + max_child);
+        let est_cp = edge_est_ms(&graph.edges[eid], &log).saturating_add(max_child);
+        let cp = est_cp.max(hist_cp.get(eid).copied().unwrap_or(0));
+        crit_weight.insert(eid, cp);
     }
 
     // Build ready heap & pending counts for dirty edges only.
@@ -2234,6 +2299,11 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
                     if edge.is_phony() {
                         let mut st = lock.lock().unwrap();
                         st.running -= 1;
+                        if !edge.pool.is_empty() {
+                            if let Some(c) = st.active_pools.get_mut(&edge.pool) {
+                                *c = c.saturating_sub(1);
+                            }
+                        }
                         let unchanged = st.skipped_by_cutoff.contains(&eid);
                         st.unlock(eid, dependents, crit_weight, locally_dirty, unchanged);
                         cvar.notify_all();
@@ -2749,7 +2819,7 @@ fn elf64_abi_hash(b: &[u8]) -> Option<u64> {
         let s_size = u64::from_le_bytes(sh[32..40].try_into().ok()?) as usize;
         let s_link = u32::from_le_bytes(sh[40..44].try_into().ok()?) as usize;
         let s_entsize = u64::from_le_bytes(sh[56..64].try_into().ok()?) as usize;
-        if s_entsize < 24 || s_off + s_size > b.len() {
+        if s_entsize < 24 || s_off.checked_add(s_size).is_none_or(|end| end > b.len()) {
             continue;
         }
         let str_sh = sec_hdr(s_link)?;
