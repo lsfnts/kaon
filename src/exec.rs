@@ -1470,7 +1470,111 @@ pub fn decode_deps_db_view<'a>(data: &'a [u8]) -> Option<KdepView<'a>> {
         let shadow_ids = r.intern_ids(table_len)?;
         records.insert(out, KdepRecordView { mtime_ns, dep_ids, env_ids, shadow_ids });
     }
+    // If trailing crash-journal bytes exist, fall back to full decode + journal replay.
+    if r.remaining() != 0 {
+        return None;
+    }
     Some(KdepView { table, records })
+}
+
+/// Zero-allocation iterator over borrowed dependency `&str` paths from either `KdepView` or owned `HashMap`.
+enum DepsIter<'a> {
+    Empty,
+    View { table: &'a [&'a str], ids: std::slice::Iter<'a, u32> },
+    Owned(std::slice::Iter<'a, String>),
+}
+
+impl<'a> Iterator for DepsIter<'a> {
+    type Item = &'a str;
+    #[inline]
+    fn next(&mut self) -> Option<&'a str> {
+        match self {
+            DepsIter::Empty => None,
+            DepsIter::View { table, ids } => ids.next().map(|&id| table[id as usize]),
+            DepsIter::Owned(it) => it.next().map(String::as_str),
+        }
+    }
+}
+
+/// Unified read-only dependency lookup backed by zero-copy `KdepView` (fast path) or owned `HashMap` (fallback).
+enum DepsSource<'a> {
+    View(KdepView<'a>),
+    Owned(HashMap<String, DepsEntry>),
+}
+
+impl<'a> DepsSource<'a> {
+    fn from_bytes(data: &'a [u8]) -> Self {
+        if let Some(view) = decode_deps_db_view(data) {
+            DepsSource::View(view)
+        } else {
+            DepsSource::Owned(decode_deps_db_bytes(data))
+        }
+    }
+    fn empty() -> Self {
+        DepsSource::Owned(HashMap::new())
+    }
+    #[inline]
+    fn contains(&self, out: &str) -> bool {
+        match self {
+            DepsSource::View(v) => v.records.contains_key(out),
+            DepsSource::Owned(m) => m.contains_key(out),
+        }
+    }
+    #[inline]
+    fn deps_of<'b>(&'b self, out: &str) -> DepsIter<'b>
+    where
+        'a: 'b,
+    {
+        match self {
+            DepsSource::View(v) => match v.records.get(out) {
+                Some(rec) => DepsIter::View { table: &v.table, ids: rec.dep_ids.iter() },
+                None => DepsIter::Empty,
+            },
+            DepsSource::Owned(m) => match m.get(out) {
+                Some(e) => DepsIter::Owned(e.deps.iter()),
+                None => DepsIter::Empty,
+            },
+        }
+    }
+    #[inline]
+    fn env_changed(&self, out: &str) -> bool {
+        match self {
+            DepsSource::View(v) => v.records.get(out).is_some_and(|rec| {
+                rec.env_ids.iter().any(|&(nid, vid)| {
+                    let name = v.table[nid as usize];
+                    let expected = vid.map(|id| v.table[id as usize]);
+                    env_value(name).as_deref() != expected
+                })
+            }),
+            DepsSource::Owned(m) => m
+                .get(out)
+                .is_some_and(|e| e.env.iter().any(|(n, val)| env_value(n) != *val)),
+        }
+    }
+    fn has_new_shadow(&self, build_dir: &str, e: &Edge, out: &str, folders: &mut Folders) -> bool {
+        match self {
+            DepsSource::Owned(m) => m.get(out).is_some_and(|f| has_new_shadow(build_dir, e, f, folders)),
+            DepsSource::View(v) => {
+                let Some(rec) = v.records.get(out) else { return false };
+                let dirs = shadow::include_dirs(&split_argv(&e.command));
+                if dirs.is_empty() {
+                    return false;
+                }
+                let read: Vec<String> = rec.dep_ids.iter().map(|&id| v.table[id as usize].to_owned()).collect();
+                shadow::candidates(folders, build_dir, &dirs, &e.inputs, &read).iter().any(|s| {
+                    rec.shadow_ids
+                        .binary_search_by(|&id| v.table[id as usize].cmp(s.as_str()))
+                        .is_err()
+                })
+            }
+        }
+    }
+    fn into_owned(self, raw: &[u8]) -> HashMap<String, DepsEntry> {
+        match self {
+            DepsSource::Owned(m) => m,
+            DepsSource::View(_) => decode_deps_db_bytes(raw),
+        }
+    }
 }
 
 /// Decodes KDEP v4 (zero-copy `&str` table + parallel chunked decode + crash-safe journal tail) or legacy KDEP v3.
@@ -1830,25 +1934,27 @@ fn parse_msvc_includes(stdout: &str) -> (Vec<String>, String) {
 /// Groups paths by parent directory so directories with >= 4 queried files use a single
 /// `fs::read_dir()` sweep (Win32 `FindFirstFileExW` returns mtimes inline without per-file
 /// `GetFileAttributesExW` syscalls), falling back to `stat_mtime()` for symlinks or sparse dirs.
+#[allow(dead_code)]
 pub fn parallel_prestat(build_dir: &str, paths: &[String]) -> HashMap<String, Option<u64>> {
+    let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+    parallel_prestat_refs(build_dir, &refs).into_iter().map(|(k, v)| (k.to_owned(), v)).collect()
+}
+
+/// Zero-copy directory-batched parallel pre-stat over borrowed `&str` paths (FxHashMap, zero key `String` clones).
+fn parallel_prestat_refs<'a>(build_dir: &str, paths: &[&'a str]) -> FxHashMap<&'a str, Option<u64>> {
     if paths.len() < 32 {
-        return paths.iter().map(|p| (p.clone(), stat_mtime(build_dir, p))).collect();
+        let mut out = FxHashMap::with_capacity_and_hasher(paths.len(), FxBuildHasher);
+        for &p in paths {
+            out.insert(p, stat_mtime(build_dir, p));
+        }
+        return out;
     }
-    // Group indices by resolved parent directory.
-    let mut by_dir: HashMap<String, Vec<usize>> = HashMap::with_capacity(paths.len() / 8 + 4);
-    for (idx, p) in paths.iter().enumerate() {
-        let full = if Path::new(p).is_absolute() {
-            p.clone()
-        } else {
-            join(build_dir, p)
-        };
+    let mut by_dir: FxHashMap<String, Vec<usize>> = FxHashMap::with_capacity_and_hasher(paths.len() / 8 + 4, FxBuildHasher);
+    for (idx, &p) in paths.iter().enumerate() {
+        let full = if Path::new(p).is_absolute() { p.to_owned() } else { join(build_dir, p) };
         let parent = dirname(&full);
         let parent_dir = if parent.is_empty() {
-            if full.starts_with('/') {
-                "/".to_string()
-            } else {
-                String::new()
-            }
+            if full.starts_with('/') { "/".to_string() } else { String::new() }
         } else if WINDOWS
             && parent.len() == 2
             && parent.as_bytes()[0].is_ascii_alphabetic()
@@ -1866,21 +1972,17 @@ pub fn parallel_prestat(build_dir: &str, paths: &[String]) -> HashMap<String, Op
         if indices.len() >= 4 {
             let read_path = if dir.is_empty() { "." } else { dir.as_str() };
             if let Ok(rd) = fs::read_dir(read_path) {
-                let mut dir_mtimes: HashMap<String, Option<u64>> = HashMap::with_capacity(indices.len() * 2);
+                let mut dir_mtimes: FxHashMap<String, Option<u64>> =
+                    FxHashMap::with_capacity_and_hasher(indices.len() * 2, FxBuildHasher);
                 for entry in rd.flatten() {
                     let name = entry.file_name().to_string_lossy().into_owned();
                     let key = if WINDOWS { name.to_ascii_lowercase() } else { name };
-                    // Symlinks need stat_mtime() to follow target mtime accurately.
                     let is_link = entry.file_type().map(|ft| ft.is_symlink()).unwrap_or(true);
-                    let mt = if is_link {
-                        None
-                    } else {
-                        entry.metadata().ok().map(|m| mtime_ns_of(&m))
-                    };
+                    let mt = if is_link { None } else { entry.metadata().ok().map(|m| mtime_ns_of(&m)) };
                     dir_mtimes.insert(key, mt);
                 }
                 for &idx in indices {
-                    let p = &paths[idx];
+                    let p = paths[idx];
                     let base = crate::util::basename(p);
                     let key = if WINDOWS { base.to_ascii_lowercase() } else { base.to_string() };
                     let mt = match dir_mtimes.get(&key) {
@@ -1888,28 +1990,24 @@ pub fn parallel_prestat(build_dir: &str, paths: &[String]) -> HashMap<String, Op
                         Some(None) => stat_mtime(build_dir, p),
                         None => None,
                     };
-                    out.push((p.clone(), mt));
+                    out.push((p, mt));
                 }
                 return out;
             }
         }
         for &idx in indices {
-            let p = &paths[idx];
-            out.push((p.clone(), stat_mtime(build_dir, p)));
+            let p = paths[idx];
+            out.push((p, stat_mtime(build_dir, p)));
         }
         out
     });
-    let mut result = HashMap::with_capacity(paths.len());
+    let mut result = FxHashMap::with_capacity_and_hasher(paths.len(), FxBuildHasher);
     for batch in batches {
         for (k, v) in batch {
             result.insert(k, v);
         }
     }
     result
-}
-
-fn stat_batch(build_dir: &str, paths: &[String]) -> HashMap<String, Option<u64>> {
-    parallel_prestat(build_dir, paths)
 }
 
 #[cfg(windows)]
@@ -2309,14 +2407,17 @@ pub fn run_build(build_dir: &str, args: &[String]) -> Result<u8, String> {
     // Step 1: Auto-regenerate if `build.shuriken` itself is dirty.
     if let Some(&regen_id) = graph.out_to_edge.get("build.shuriken") {
         let log = load_build_log(build_dir);
-        let deps = load_deps_db(build_dir);
+        let deps_raw = fs::read(join(build_dir, ".kaon_deps")).unwrap_or_default();
+        let deps = DepsSource::from_bytes(&deps_raw);
         let e = &graph.edges[regen_id];
-        let mut paths = Vec::new();
-        for p in e.all_outputs().chain(e.non_order_inputs()).chain(found_deps(e, &deps)) {
-            paths.push(p.clone());
-        }
-        let stats = stat_batch(build_dir, &paths);
-        if is_edge_dirty(e, &stats, &log, &deps) {
+        let paths: Vec<&str> = e
+            .all_outputs()
+            .chain(e.non_order_inputs())
+            .map(String::as_str)
+            .chain(found_deps_ref(e, &deps))
+            .collect();
+        let stats = parallel_prestat_refs(build_dir, &paths);
+        if is_edge_dirty_ref(e, &stats, &log, &deps) {
             if !opt.dry_run {
                 let desc = if e.description.is_empty() { "Regenerating build files" } else { &e.description };
                 println!("[0/1] {desc}");
@@ -2382,10 +2483,10 @@ fn needs_std_module_regen(build_dir: &str, graph: &BuildGraph, regen_id: usize) 
     if cands.is_empty() {
         return false;
     }
-    let paths: Vec<String> = cands.iter().map(|(p, _)| p.clone()).collect();
-    let stats = stat_batch(build_dir, &paths);
-    for (src, prev_mt) in cands {
-        if stats.get(&src).copied().flatten().is_some_and(|mt| mt > prev_mt)
+    let paths: Vec<&str> = cands.iter().map(|(p, _)| p.as_str()).collect();
+    let stats = parallel_prestat_refs(build_dir, &paths);
+    for (src, prev_mt) in &cands {
+        if stats.get(src.as_str()).copied().flatten().is_some_and(|mt| mt > *prev_mt)
             && let Ok(text) = fs::read_to_string(full_path(build_dir, &src))
             && text.contains("import")
         {
@@ -2398,21 +2499,21 @@ fn needs_std_module_regen(build_dir: &str, graph: &BuildGraph, regen_id: usize) 
     false
 }
 
-fn is_edge_dirty(
+fn is_edge_dirty_ref(
     e: &Edge,
-    stats: &HashMap<String, Option<u64>>,
+    stats: &FxHashMap<&str, Option<u64>>,
     log: &HashMap<String, LogEntry>,
-    deps: &HashMap<String, DepsEntry>,
+    deps: &DepsSource<'_>,
 ) -> bool {
-    let mtime = |p: &String| stats.get(p).copied().flatten();
+    let mtime = |p: &str| stats.get(p).copied().flatten();
     if e.is_phony() {
         // One without inputs is for steps that always run. The others are as dirty as their inputs.
-        return e.all_inputs().next().is_none() && e.outputs.iter().any(|o| mtime(o).is_none());
+        return e.all_inputs().next().is_none() && e.outputs.iter().any(|o| mtime(o.as_str()).is_none());
     }
     let hash = e.action_hash();
     let mut since = u64::MAX;
     for o in e.all_outputs() {
-        let Some(mt) = mtime(o) else { return true };
+        let Some(mt) = mtime(o.as_str()) else { return true };
         since = since.min(match log.get(o) {
             // Configuring by hand isn't in the log.
             le if e.generator => le.map_or(mt, |le| le.mtime_ns.max(mt)),
@@ -2421,15 +2522,18 @@ fn is_edge_dirty(
         });
     }
     // An input that is missing may be made by another step, or the command will tell.
-    let changed = |p: &String| mtime(p).is_none_or(|mt| mt > since);
-    if e.non_order_inputs().any(changed) {
+    let changed = |p: &str| mtime(p).is_none_or(|mt| mt > since);
+    if e.non_order_inputs().any(|p| changed(p.as_str())) {
         return true;
     }
     if !e.finds_deps() {
         return false;
     }
-    let Some(found) = e.outputs.first().and_then(|o| deps.get(o)) else { return !e.generator };
-    found.env.iter().any(|(n, v)| env_value(n) != *v) || found.deps.iter().any(changed)
+    let Some(out) = e.outputs.first() else { return !e.generator };
+    if !deps.contains(out.as_str()) {
+        return !e.generator;
+    }
+    deps.env_changed(out.as_str()) || deps.deps_of(out.as_str()).any(changed)
 }
 
 /// The files that could be meant instead of those that a step read.
@@ -2453,7 +2557,7 @@ struct Plan {
 
 impl Plan {
     /// `found` has the files that steps turned out to read, which others may make. `None` if there is a cycle.
-    fn new(graph: &BuildGraph, roots: &[usize], found: &HashMap<String, DepsEntry>) -> Option<Plan> {
+    fn new(graph: &BuildGraph, roots: &[usize], found: &DepsSource<'_>) -> Option<Plan> {
         let mut prereqs: HashMap<usize, Vec<usize>> = HashMap::new();
         let mut dependents: HashMap<usize, Vec<usize>> = HashMap::new();
         let mut stack = roots.to_vec();
@@ -2462,7 +2566,10 @@ impl Plan {
                 continue;
             }
             let e = &graph.edges[eid];
-            let mut ps: Vec<usize> = (e.all_inputs().chain(found_deps(e, found)))
+            let mut ps: Vec<usize> = e
+                .all_inputs()
+                .map(String::as_str)
+                .chain(found_deps_ref(e, found))
                 .filter_map(|p| graph.out_to_edge.get(p).copied())
                 .collect();
             ps.sort_unstable();
@@ -2487,6 +2594,15 @@ impl Plan {
             }
         }
         (order.len() == prereqs.len()).then_some(Plan { prereqs, dependents, order })
+    }
+}
+
+/// The files that a step turned out to read, when it last ran (zero-copy `&str` iterator).
+#[inline]
+fn found_deps_ref<'a>(e: &Edge, found: &'a DepsSource<'_>) -> DepsIter<'a> {
+    match e.outputs.first() {
+        Some(o) => found.deps_of(o.as_str()),
+        None => DepsIter::Empty,
     }
 }
 
@@ -2593,38 +2709,45 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
         }
     }
 
-    // Load .kaon_log and .kaon_deps concurrently to overlap disk I/O and binary decoding.
-    let (log, deps_db) = std::thread::scope(|s| {
+    // Load .kaon_log and raw .kaon_deps bytes concurrently; parse KDEP v4 zero-copy for planning & stat_batch.
+    let (log, deps_raw) = std::thread::scope(|s| {
         let log_h = s.spawn(|| load_build_log(build_dir));
-        let deps_db = load_deps_db(build_dir);
-        (log_h.join().unwrap_or_default(), deps_db)
+        let deps_raw = fs::read(join(build_dir, ".kaon_deps")).unwrap_or_default();
+        (log_h.join().unwrap_or_default(), deps_raw)
     });
+    let deps_src = DepsSource::from_bytes(&deps_raw);
+    let empty_deps = DepsSource::empty();
 
     // What was found out in an earlier build may contradict the project as it is now.
-    let Plan { prereqs, dependents, order: topo_order } = Plan::new(graph, &root_ids, &deps_db)
-        .or_else(|| Plan::new(graph, &root_ids, &HashMap::new()))
+    let Plan { prereqs, dependents, order: topo_order } = Plan::new(graph, &root_ids, &deps_src)
+        .or_else(|| Plan::new(graph, &root_ids, &empty_deps))
         .ok_or("dependency cycle detected in build graph")?;
 
-    // Collect all unique paths for parallel batch pre-stat.
-    let mut all_paths: HashSet<String> = HashSet::with_capacity(topo_order.len() * 4);
+    // Collect all unique borrowed `&str` paths (zero String clones) for parallel batch pre-stat.
+    let mut all_paths: FxHashMap<&str, ()> =
+        FxHashMap::with_capacity_and_hasher(topo_order.len() * 4, FxBuildHasher);
     for &eid in &topo_order {
         let e = &graph.edges[eid];
         for p in e.all_outputs().chain(e.all_inputs()) {
-            all_paths.insert(p.clone());
+            all_paths.insert(p.as_str(), ());
         }
-        all_paths.extend(found_deps(e, &deps_db).cloned());
+        for d in found_deps_ref(e, &deps_src) {
+            all_paths.insert(d, ());
+        }
     }
-    let path_vec: Vec<String> = all_paths.into_iter().collect();
-    let mut stats = stat_batch(build_dir, &path_vec);
+    let path_vec: Vec<&str> = all_paths.keys().copied().collect();
+    let mut stats = parallel_prestat_refs(build_dir, &path_vec);
     // A phony output that isn't a file is as new as the newest input.
     for &eid in &topo_order {
         let e = &graph.edges[eid];
         if !e.is_phony() || e.all_inputs().next().is_none() {
             continue;
         }
-        let newest = e.non_order_inputs().try_fold(0, |t, p| Some(stats.get(p).copied().flatten()?.max(t)));
+        let newest = e
+            .non_order_inputs()
+            .try_fold(0, |t, p| Some(stats.get(p.as_str()).copied().flatten()?.max(t)));
         for o in &e.outputs {
-            let mt = stats.entry(o.clone()).or_default();
+            let mt = stats.entry(o.as_str()).or_default();
             *mt = mt.or(newest);
         }
     }
@@ -2635,15 +2758,17 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
     let mut folders = Folders::default();
     for &eid in &topo_order {
         let e = &graph.edges[eid];
-        let found = e.outputs.first().filter(|_| e.finds_deps()).and_then(|o| deps_db.get(o));
-        let local = is_edge_dirty(e, &stats, &log, &deps_db)
-            || found.is_some_and(|f| has_new_shadow(build_dir, e, f, &mut folders));
+        let local = is_edge_dirty_ref(e, &stats, &log, &deps_src)
+            || (e.finds_deps()
+                && e.outputs
+                    .first()
+                    .is_some_and(|o| deps_src.has_new_shadow(build_dir, e, o.as_str(), &mut folders)));
         if local {
             locally_dirty.insert(eid);
             dirty.insert(eid);
             continue;
         }
-        let mut read = e.non_order_inputs().chain(found_deps(e, &deps_db));
+        let mut read = e.non_order_inputs().map(String::as_str).chain(found_deps_ref(e, &deps_src));
         if read.any(|p| graph.out_to_edge.get(p).is_some_and(|d| dirty.contains(d))) {
             dirty.insert(eid);
         }
@@ -2774,6 +2899,8 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
         }
     }
 
+    // Materialize owned deps_db only when actual build work will execute and update .kaon_deps.
+    let deps_db = deps_src.into_owned(&deps_raw);
     let journal = Some(Journal::open(build_dir, &log, &deps_db)?);
     let shared = Arc::new((
         Mutex::new(Shared {
@@ -4180,5 +4307,56 @@ default obj/a.o
         assert_eq!(g2.edges[199].cmd_hash, g.edges[199].cmd_hash);
         assert_eq!(g2.out_to_edge.get("obj/e_123.o"), Some(&123));
         assert!(decode_graph_snapshot_bytes(&bytes[..bytes.len() / 2]).is_none());
+    }
+
+    #[test]
+    fn zero_copy_kdep_view_planning_and_prestat_refs() {
+        let dir = slashes(&std::env::temp_dir().join(format!("kaon-zcopy-plan-{}", std::process::id())).to_string_lossy());
+        let _ = fs::remove_dir_all(&dir);
+        mkdir(&dir).unwrap();
+        fs::write(join(&dir, "gen.h"), "#define X 1\n").unwrap();
+        fs::write(join(&dir, "a.c"), "#include \"gen.h\"\n").unwrap();
+        fs::write(join(&dir, "a.o"), "obj").unwrap();
+
+        // Build a 2-edge graph where edge 1 depends on generated header `gen.h` ONLY via `.kaon_deps`.
+        let ninja = "rule gen\n  command = echo gen\nrule cc\n  command = clang -c $in -o $out\n  deps = gcc\n  depfile = $out.d\nbuild gen.h: gen\nbuild a.o: cc a.c\ndefault a.o\n";
+        fs::write(join(&dir, "build.shuriken"), ninja).unwrap();
+        let g = parse_build_file(&dir, "build.shuriken").unwrap();
+
+        let mut db = HashMap::new();
+        db.insert(
+            "a.o".into(),
+            DepsEntry { mtime_ns: 100, deps: vec!["gen.h".into()], env: Vec::new(), shadows: Vec::new() },
+        );
+        let clean_bytes = encode_deps_db_v4(&db);
+
+        // 1. Clean KDEP v4 must take the zero-copy View path and wire edge 0 -> edge 1 in Plan::new.
+        let src = DepsSource::from_bytes(&clean_bytes);
+        assert!(matches!(src, DepsSource::View(_)));
+        let root_id = g.out_to_edge["a.o"];
+        let plan = Plan::new(&g, &[root_id], &src).expect("plan with zero-copy KdepView");
+        assert_eq!(plan.order, vec![g.out_to_edge["gen.h"], root_id]);
+
+        // 2. Zero-copy parallel_prestat_refs must stat all borrowed paths cleanly.
+        let stats = parallel_prestat_refs(&dir, &["gen.h", "a.c", "a.o", "missing.h"]);
+        assert!(stats["gen.h"].is_some());
+        assert!(stats["a.c"].is_some());
+        assert!(stats["a.o"].is_some());
+        assert!(stats["missing.h"].is_none());
+
+        // 3. Trailing crash journal must force fallback to Owned + journal replay.
+        let mut journaled = clean_bytes.clone();
+        journaled.push(DEPS_JOURNAL_TAG);
+        put_deps(
+            &mut journaled,
+            "a.o",
+            &DepsEntry { mtime_ns: 200, deps: vec!["other.h".into()], env: Vec::new(), shadows: Vec::new() },
+        );
+        let src_j = DepsSource::from_bytes(&journaled);
+        assert!(matches!(src_j, DepsSource::Owned(_)));
+        let deps_j: Vec<&str> = src_j.deps_of("a.o").collect();
+        assert_eq!(deps_j, vec!["other.h"]);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
