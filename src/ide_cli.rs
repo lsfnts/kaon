@@ -1645,6 +1645,45 @@ pub fn bench_cmd(args: &[String]) -> Result<u8, String> {
     }
     let lithify_strip_mibs = ((cpp_buf.len() * 16) as f64 / (1024.0 * 1024.0)) / t0.elapsed().as_secs_f64();
 
+    // 10. Binary KLOG v6 zero-copy decode (1,000 log entries).
+    let mut bench_log = std::collections::HashMap::with_capacity(1000);
+    for i in 0..1000usize {
+        bench_log.insert(
+            format!("obj/mod_{}/unit_{i:04}.o", i / 50),
+            crate::exec::LogEntry {
+                start_ms: (i as u64) * 10,
+                end_ms: (i as u64) * 10 + 120,
+                mtime_ns: 1_700_000_000_000 + i as u64,
+                cmd_hash: 0x517c_c1b7_2722_0a95u64.wrapping_mul(i as u64 + 1),
+                content_hash: 0x9e37_79b9_7f4a_7c15u64.wrapping_mul(i as u64 + 7),
+            },
+        );
+    }
+    let klog_bytes = crate::exec::encode_build_log_v6(&bench_log);
+    let t0 = Instant::now();
+    for _ in 0..32 {
+        let view = crate::exec::decode_build_log_view(&klog_bytes).expect("klog view");
+        acc = acc.wrapping_add(view.len());
+    }
+    let klog_view_us = (t0.elapsed().as_secs_f64() * 1_000_000.0) / 32.0;
+
+    // 11. Cascading-SIMD Shuriken/Ninja parser (500-edge build.shuriken).
+    let mut shuriken_src = String::with_capacity(96 * 1024);
+    shuriken_src.push_str("cxx = clang++\ncxxflags = -O3 -std=c++23 -Wall\nrule cxx\n  command = $cxx $cxxflags -c $in -o $out\n  description = CXX $out\n  deps = gcc\n  depfile = $out.d\n");
+    for i in 0..500usize {
+        shuriken_src.push_str(&format!(
+            "build obj/m{}/u_{i:03}.o: cxx src/m{}/u_{i:03}.cpp | inc/common.hpp\n",
+            i / 25,
+            i / 25
+        ));
+    }
+    let t0 = Instant::now();
+    for _ in 0..8 {
+        let n = crate::exec::parse_build_str_bench(&shuriken_src).unwrap_or(0);
+        acc = acc.wrapping_add(n);
+    }
+    let shuriken_parse_us = (t0.elapsed().as_secs_f64() * 1_000_000.0) / 8.0;
+
     if as_json {
         println!(
             "{:#}",
@@ -1670,6 +1709,8 @@ pub fn bench_cmd(args: &[String]) -> Result<u8, String> {
                 "kdep_v4_view_20k_us": (kdep_view_us * 10.0).round() / 10.0,
                 "kgrf_v3_dec_500_us": (kgrf_dec_us * 10.0).round() / 10.0,
                 "lithify_strip_mibs": (lithify_strip_mibs * 10.0).round() / 10.0,
+                "klog_v6_view_1k_us": (klog_view_us * 10.0).round() / 10.0,
+                "shuriken_parse_500_us": (shuriken_parse_us * 10.0).round() / 10.0,
                 "checksum": acc
             })
         );
@@ -1684,7 +1725,9 @@ pub fn bench_cmd(args: &[String]) -> Result<u8, String> {
         println!("  Tarjan SCC (200f)   : {tarjan_us:6.1} us ({} cycle(s))", arch.cycles.len());
         println!("  KDEP v4 (20k edges) : ratio {kdep_ratio:5.2}x | par-dec {kdep_dec_us:6.1} us | zero-copy {kdep_view_us:5.1} us");
         println!("  KGRF v3 (500 edges) : par-dec {kgrf_dec_us:6.1} us");
-        println!("  Lithify SIMD strip  : {lithify_strip_mibs:6.1} MiB/s [chk={acc}]");
+        println!("  Lithify SIMD strip  : {lithify_strip_mibs:6.1} MiB/s");
+        println!("  KLOG v6 (1k entries): zero-copy {klog_view_us:5.1} us");
+        println!("  Shuriken SIMD parse : 500 edges in {shuriken_parse_us:6.1} us [chk={acc}]");
     }
     Ok(0)
 }

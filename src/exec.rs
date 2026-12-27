@@ -248,21 +248,32 @@ pub fn default_jobs() -> usize {
 // Ninja / build.shuriken Parser
 // ---------------------------------------------------------------------------
 
+static NINJA_IDENT_SET: crate::simd::ByteSet =
+    crate::simd::ByteSet::new(b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-");
+static NINJA_HWS_SET: crate::simd::ByteSet = crate::simd::ByteSet::new(b" \t");
+static NINJA_WS_SET: crate::simd::ByteSet = crate::simd::ByteSet::new(b" \t\r\n");
+static NINJA_PATH_STOP: crate::simd::ByteSet = crate::simd::ByteSet::new(b" \t\r\n$");
+static NINJA_COLON_DOLLAR: crate::simd::ByteSet = crate::simd::ByteSet::new(b":$");
+static NINJA_PIPE_DOLLAR: crate::simd::ByteSet = crate::simd::ByteSet::new(b"|$");
+
 fn expand_vars(
     s: &str,
     local: &HashMap<String, String>,
     global: &HashMap<String, String>,
     special: &HashMap<&str, String>,
 ) -> String {
-    if !s.contains('$') {
-        return s.to_string();
+    let b = s.as_bytes();
+    let first = crate::simd::find_byte(b, b'$');
+    if first >= b.len() {
+        return s.to_owned();
     }
     let mut out = String::with_capacity(s.len() + 16);
-    let b = s.as_bytes();
-    let mut i = 0;
+    out.push_str(&s[..first]);
+    let mut i = first;
     while i < b.len() {
         if b[i] != b'$' {
-            let end = s[i..].find('$').map_or(b.len(), |n| i + n);
+            let rel = crate::simd::find_byte(&b[i..], b'$');
+            let end = i + rel;
             out.push_str(&s[i..end]);
             i = end;
             continue;
@@ -290,34 +301,24 @@ fn expand_vars(
             }
             b'\n' => {
                 i += 2;
-                while i < b.len() && (b[i] == b' ' || b[i] == b'\t') {
-                    i += 1;
-                }
+                i += NINJA_HWS_SET.skip(&b[i..]);
             }
             b'\r' if i + 2 < b.len() && b[i + 2] == b'\n' => {
                 i += 3;
-                while i < b.len() && (b[i] == b' ' || b[i] == b'\t') {
-                    i += 1;
-                }
+                i += NINJA_HWS_SET.skip(&b[i..]);
             }
             b'{' => {
                 let start = i + 2;
-                let mut end = start;
-                while end < b.len() && b[end] != b'}' {
-                    end += 1;
-                }
+                let end = start + crate::simd::find_byte(&b[start..], b'}');
                 let name = &s[start..end];
                 if let Some(v) = special.get(name).or_else(|| local.get(name)).or_else(|| global.get(name)) {
                     out.push_str(v);
                 }
                 i = if end < b.len() { end + 1 } else { end };
             }
-            c if c.is_ascii_alphanumeric() || c == b'_' || c == b'-' => {
+            c if NINJA_IDENT_SET.has(c) => {
                 let start = i + 1;
-                let mut end = start;
-                while end < b.len() && (b[end].is_ascii_alphanumeric() || b[end] == b'_' || b[end] == b'-') {
-                    end += 1;
-                }
+                let end = start + NINJA_IDENT_SET.skip(&b[start..]);
                 let name = &s[start..end];
                 if let Some(v) = special.get(name).or_else(|| local.get(name)).or_else(|| global.get(name)) {
                     out.push_str(v);
@@ -333,27 +334,39 @@ fn expand_vars(
     out
 }
 
-/// Splits a Ninja path list respecting `$ ` escapes.
+/// Cascading-SIMD Ninja path list splitter respecting `$ ` escapes (skips `expand_vars` when no `$` present).
 fn split_ninja_paths(s: &str, vars: &HashMap<String, String>) -> Vec<String> {
     let mut out = Vec::new();
     let b = s.as_bytes();
     let mut i = 0;
+    let empty_local = HashMap::new();
+    let empty_sp = HashMap::new();
     while i < b.len() {
-        while i < b.len() && b[i].is_ascii_whitespace() {
-            i += 1;
-        }
+        i += NINJA_WS_SET.skip(&b[i..]);
         if i >= b.len() {
             break;
         }
         let start = i;
-        while i < b.len() && !b[i].is_ascii_whitespace() {
-            if b[i] == b'$' && i + 1 < b.len() {
-                i += 2;
+        let mut has_dollar = false;
+        while i < b.len() {
+            let rel = NINJA_PATH_STOP.find(&b[i..]);
+            i += rel;
+            if i >= b.len() {
+                break;
+            }
+            if b[i] == b'$' {
+                has_dollar = true;
+                i = (i + 2).min(b.len());
             } else {
-                i += 1;
+                break;
             }
         }
-        let expanded = normalize(&slashes(&expand_vars(&s[start..i], &HashMap::new(), vars, &HashMap::new())));
+        let tok = &s[start..i];
+        let expanded = if has_dollar {
+            normalize(&slashes(&expand_vars(tok, &empty_local, vars, &empty_sp)))
+        } else {
+            normalize(&slashes(tok))
+        };
         if !expanded.is_empty() {
             out.push(expanded);
         }
@@ -361,85 +374,109 @@ fn split_ninja_paths(s: &str, vars: &HashMap<String, String>) -> Vec<String> {
     out
 }
 
-/// Joins logical lines (resolving `$\n` continuations).
-fn logical_lines(text: &str) -> Vec<(bool, String)> {
-    let mut result = Vec::new();
+/// Cascading-SIMD logical line splitter: zero-copy `Cow::Borrowed` for all non-continued lines.
+fn logical_lines<'a>(text: &'a str) -> Vec<(bool, std::borrow::Cow<'a, str>)> {
+    let bytes = text.as_bytes();
+    let mut result = Vec::with_capacity(bytes.len() / 48 + 16);
     let mut current = String::new();
     let mut indented = false;
     let mut continuing = false;
+    let mut pos = 0;
 
-    for raw_line in text.lines() {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+    while pos < bytes.len() {
+        let rel = crate::simd::find_byte(&bytes[pos..], b'\n');
+        let end = pos + rel;
+        let line_end = if end > pos && bytes[end - 1] == b'\r' { end - 1 } else { end };
+        let line = &text[pos..line_end];
+        let lb = line.as_bytes();
+        pos = if end < bytes.len() { end + 1 } else { bytes.len() };
+
         if !continuing {
-            if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            let lead = NINJA_HWS_SET.skip(lb);
+            if lead >= lb.len() || lb[lead] == b'#' {
                 continue;
             }
-            indented = line.starts_with(' ') || line.starts_with('\t');
-            current.clear();
+            indented = lead > 0;
         }
-        let part = if continuing { line.trim_start_matches([' ', '\t']) } else { line };
-        // Count trailing `$` characters; odd count means line continuation.
+        let part = if continuing {
+            let lead = NINJA_HWS_SET.skip(lb);
+            &line[lead..]
+        } else {
+            line
+        };
+        let pb = part.as_bytes();
         let mut dollars = 0usize;
-        for &ch in part.as_bytes().iter().rev() {
+        for &ch in pb.iter().rev() {
             if ch == b'$' {
                 dollars += 1;
             } else {
                 break;
             }
         }
-        if dollars % 2 == 1 {
+        if dollars & 1 == 1 {
+            if !continuing {
+                current.clear();
+            }
             current.push_str(&part[..part.len() - 1]);
             continuing = true;
-        } else {
+        } else if continuing {
             current.push_str(part);
             continuing = false;
-            result.push((indented, std::mem::take(&mut current)));
+            result.push((indented, std::borrow::Cow::Owned(std::mem::take(&mut current))));
+        } else {
+            result.push((indented, std::borrow::Cow::Borrowed(part)));
         }
     }
     if continuing && !current.is_empty() {
-        result.push((indented, current));
+        result.push((indented, std::borrow::Cow::Owned(current)));
     }
     result
 }
 
-/// Splits `outputs [| imp_outputs]: rule inputs [| imp_inputs] [|| order_only]` respecting `$:` and `$ `.
+/// Cascading-SIMD scan for unescaped `:` in a Ninja `build` statement.
+#[inline]
 fn find_unescaped_colon(s: &str) -> Option<usize> {
     let b = s.as_bytes();
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'$' && i + 1 < b.len() {
-            i += 2;
-            continue;
+        let rel = NINJA_COLON_DOLLAR.find(&b[i..]);
+        i += rel;
+        if i >= b.len() {
+            return None;
         }
-        if b[i] == b':' {
+        if b[i] == b'$' {
+            i += 2;
+        } else {
             return Some(i);
         }
-        i += 1;
     }
     None
 }
 
+/// Cascading-SIMD split on `|` and `||` outside `$` escapes.
+#[inline]
 fn split_sections(s: &str) -> (&str, &str, &str) {
-    // Splits on `||` and `|` outside escapes.
     let b = s.as_bytes();
     let mut imp_pos = None;
     let mut ord_pos = None;
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'$' && i + 1 < b.len() {
+        let rel = NINJA_PIPE_DOLLAR.find(&b[i..]);
+        i += rel;
+        if i >= b.len() {
+            break;
+        }
+        if b[i] == b'$' {
             i += 2;
             continue;
         }
-        if b[i] == b'|' {
-            if i + 1 < b.len() && b[i + 1] == b'|' {
-                if ord_pos.is_none() {
-                    ord_pos = Some(i);
-                }
-                i += 2;
-                continue;
-            } else if imp_pos.is_none() && ord_pos.is_none() {
-                imp_pos = Some(i);
+        if i + 1 < b.len() && b[i + 1] == b'|' {
+            if ord_pos.is_none() {
+                ord_pos = Some(i);
             }
+            break;
+        } else if imp_pos.is_none() && ord_pos.is_none() {
+            imp_pos = Some(i);
         }
         i += 1;
     }
@@ -481,6 +518,25 @@ pub fn parse_build_file(build_dir: &str, filename: &str) -> Result<BuildGraph, S
         }
     }
     Ok(graph)
+}
+
+/// Public benchmark entry point exercising Kaon's cascading-SIMD Shuriken/Ninja parser in memory.
+pub fn parse_build_str_bench(text: &str) -> Result<usize, String> {
+    let mut graph = BuildGraph {
+        source_hash: 0,
+        source_len: text.len() as u64,
+        source_mtime_ns: 0,
+        includes: Vec::new(),
+        pools: HashMap::new(),
+        edges: Vec::new(),
+        defaults: Vec::new(),
+        out_to_edge: HashMap::new(),
+    };
+    graph.pools.insert("console".into(), 1);
+    let mut rules: HashMap<String, Rule> = HashMap::new();
+    let mut vars: HashMap<String, String> = HashMap::new();
+    parse_into(".", text, &mut graph, &mut rules, &mut vars)?;
+    Ok(graph.edges.len())
 }
 
 fn parse_into(
@@ -1193,12 +1249,17 @@ pub fn load_graph_snapshot(build_dir: &str, filename: &str) -> Option<BuildGraph
     decode_graph_body_after_includes(&mut r, source_hash, source_len, source_mtime_ns, includes)
 }
 
-/// Loads `build.shuriken` via `.kaon_graph` binary cache if fresh, otherwise parses & caches it.
+/// Loads `build.shuriken` (or `build.ninja`) via `.kaon_graph` binary cache if fresh, otherwise parses & caches it.
 pub fn load_graph(build_dir: &str) -> Result<BuildGraph, String> {
-    if let Some(g) = load_graph_snapshot(build_dir, "build.shuriken") {
+    let manifest = if Path::new(&join(build_dir, "build.shuriken")).is_file() {
+        "build.shuriken"
+    } else {
+        "build.ninja"
+    };
+    if let Some(g) = load_graph_snapshot(build_dir, manifest) {
         return Ok(g);
     }
-    let g = parse_build_file(build_dir, "build.shuriken")?;
+    let g = parse_build_file(build_dir, manifest)?;
     let _ = save_graph_snapshot(build_dir, &g);
     Ok(g)
 }
@@ -1219,14 +1280,150 @@ fn stat_mtime(build_dir: &str, path: &str) -> Option<u64> {
     fs::metadata(&full).ok().map(|m| mtime_ns_of(&m))
 }
 
-/// In place of the command's hash: the output is being made.
+/// In place of the command's hash in legacy text logs: the output is being made.
 const STARTED: &str = "-";
+const LOG_MAGIC: &[u8; 4] = b"KLOG";
+const LOG_VERSION: u32 = 6;
+const LOG_JOURNAL_STARTED: u8 = 0x01;
+const LOG_JOURNAL_FINISHED: u8 = 0x02;
 
-fn log_line(output: &str, e: &LogEntry) -> String {
-    format!(
-        "{}\t{}\t{}\t{output}\t{:016x}\t{:016x}\n",
-        e.start_ms, e.end_ms, e.mtime_ns, e.cmd_hash, e.content_hash
-    )
+#[inline]
+fn put_log_entry(buf: &mut Vec<u8>, output: &str, e: &LogEntry) {
+    put_vstr(buf, output);
+    put_u64(buf, e.start_ms);
+    put_u64(buf, e.end_ms);
+    put_u64(buf, e.mtime_ns);
+    put_u64(buf, e.cmd_hash);
+    put_u64(buf, e.content_hash);
+}
+
+#[inline]
+fn read_log_entry_slice<'a>(r: &mut BinReader<'a>) -> Option<(&'a str, LogEntry)> {
+    let out = r.vstr_slice()?;
+    let start_ms = r.u64()?;
+    let end_ms = r.u64()?;
+    let mtime_ns = r.u64()?;
+    let cmd_hash = r.u64()?;
+    let content_hash = r.u64()?;
+    Some((out, LogEntry { start_ms, end_ms, mtime_ns, cmd_hash, content_hash }))
+}
+
+/// Encodes `.kaon_log` in binary KLOG v6 format (zero decimal/hex formatting, fixed 40-byte payload per entry).
+pub fn encode_build_log_v6(log: &HashMap<String, LogEntry>) -> Vec<u8> {
+    let mut keys: Vec<&String> = log.keys().collect();
+    keys.sort();
+    let mut buf = Vec::with_capacity(16 + keys.len() * 64);
+    buf.extend_from_slice(LOG_MAGIC);
+    put_u32(&mut buf, LOG_VERSION);
+    put_varu32(&mut buf, keys.len() as u32);
+    for k in keys {
+        put_log_entry(&mut buf, k, &log[k]);
+    }
+    buf
+}
+
+/// Zero-copy borrowed KLOG v6 decoder (including zero-copy crash-safe journal replay, zero `String` allocations).
+pub fn decode_build_log_view<'a>(data: &'a [u8]) -> Option<FxHashMap<&'a str, LogEntry>> {
+    if data.len() < 8 || &data[0..4] != LOG_MAGIC {
+        return None;
+    }
+    let mut r = BinReader { data, pos: 4 };
+    if r.u32()? != LOG_VERSION {
+        return None;
+    }
+    let count = r.varu32()? as usize;
+    if count > r.remaining() / 41 {
+        return None;
+    }
+    let mut map = FxHashMap::with_capacity_and_hasher(count + 8, FxBuildHasher);
+    for _ in 0..count {
+        let Some((out, entry)) = read_log_entry_slice(&mut r) else { break };
+        map.insert(out, entry);
+    }
+    while let Some(tag) = r.u8() {
+        match tag {
+            LOG_JOURNAL_STARTED => {
+                let Some(out) = r.vstr_slice() else { break };
+                map.remove(out);
+            }
+            LOG_JOURNAL_FINISHED => {
+                let Some((out, entry)) = read_log_entry_slice(&mut r) else { break };
+                map.insert(out, entry);
+            }
+            _ => break,
+        }
+    }
+    Some(map)
+}
+
+/// Decodes binary KLOG v6 (with journal replay) or legacy `# kaon log v5` / `.ninja_log` text.
+pub fn decode_build_log_bytes(data: &[u8]) -> HashMap<String, LogEntry> {
+    if let Some(view) = decode_build_log_view(data) {
+        return view.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
+    }
+    let mut map = HashMap::new();
+    let text = String::from_utf8_lossy(data);
+    for line in text.lines() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() < 5 {
+            continue;
+        }
+        let Ok(start_ms) = parts[0].parse::<u64>() else { continue };
+        let Ok(end_ms) = parts[1].parse::<u64>() else { continue };
+        let Ok(mtime_ns) = parts[2].parse::<u64>() else { continue };
+        let output = normalize(&slashes(parts[3]));
+        if parts[4] == STARTED {
+            map.remove(&output);
+            continue;
+        }
+        let cmd_hash = u64::from_str_radix(parts[4], 16).unwrap_or(0);
+        let content_hash = parts.get(5).and_then(|s| u64::from_str_radix(s, 16).ok()).unwrap_or(0);
+        map.insert(output, LogEntry { start_ms, end_ms, mtime_ns, cmd_hash, content_hash });
+    }
+    map
+}
+
+/// Unified read-only build-log lookup backed by zero-copy `KLOG` v6 view (fast path) or owned `HashMap` (legacy text).
+enum LogSource<'a> {
+    View(FxHashMap<&'a str, LogEntry>),
+    Owned(HashMap<String, LogEntry>),
+}
+
+impl<'a> LogSource<'a> {
+    fn load_raw(build_dir: &str) -> Vec<u8> {
+        for fname in [".kaon_log", ".shuriken_log", ".ninja_log"] {
+            let p = join(build_dir, fname);
+            if let Ok(bytes) = fs::read(&p) {
+                if !bytes.is_empty() {
+                    return bytes;
+                }
+            }
+        }
+        Vec::new()
+    }
+    fn from_bytes(data: &'a [u8]) -> Self {
+        if let Some(view) = decode_build_log_view(data) {
+            LogSource::View(view)
+        } else {
+            LogSource::Owned(decode_build_log_bytes(data))
+        }
+    }
+    #[inline]
+    fn get(&self, key: &str) -> Option<&LogEntry> {
+        match self {
+            LogSource::View(m) => m.get(key),
+            LogSource::Owned(m) => m.get(key),
+        }
+    }
+    fn into_owned(self) -> HashMap<String, LogEntry> {
+        match self {
+            LogSource::Owned(m) => m,
+            LogSource::View(m) => m.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
+        }
+    }
 }
 
 /// Adds to `.kaon_log` and `.kaon_deps` while building, so that an interrupted build keeps what it finished.
@@ -1252,8 +1449,12 @@ impl Journal {
     }
 
     fn started(&mut self, outputs: &[&String]) -> std::io::Result<()> {
-        let text: String = outputs.iter().map(|o| format!("0\t0\t0\t{o}\t{STARTED}\n")).collect();
-        self.log.write_all(text.as_bytes())
+        let mut buf = Vec::with_capacity(outputs.len() * 32);
+        for o in outputs {
+            buf.push(LOG_JOURNAL_STARTED);
+            put_vstr(&mut buf, o);
+        }
+        self.log.write_all(&buf)
     }
 
     fn finished(&mut self, entries: &[(String, LogEntry)], deps: Option<(&str, &DepsEntry)>) -> std::io::Result<()> {
@@ -1264,55 +1465,32 @@ impl Journal {
             put_deps(&mut buf, out, d);
             self.deps.write_all(&buf)?;
         }
-        let text: String = entries.iter().map(|(o, e)| log_line(o, e)).collect();
-        self.log.write_all(text.as_bytes())
+        let mut buf = Vec::with_capacity(entries.len() * 64);
+        for (o, e) in entries {
+            buf.push(LOG_JOURNAL_FINISHED);
+            put_log_entry(&mut buf, o, e);
+        }
+        self.log.write_all(&buf)
     }
 }
 
 pub fn load_build_log(build_dir: &str) -> HashMap<String, LogEntry> {
-    let mut map = HashMap::new();
     for fname in [".kaon_log", ".shuriken_log", ".ninja_log"] {
         let p = join(build_dir, fname);
-        let Ok(text) = fs::read_to_string(&p) else { continue };
-        for line in text.lines() {
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let parts: Vec<&str> = line.split('\t').collect();
-            if parts.len() < 5 {
-                continue;
-            }
-            let Ok(start_ms) = parts[0].parse::<u64>() else { continue };
-            let Ok(end_ms) = parts[1].parse::<u64>() else { continue };
-            let Ok(mtime_ns) = parts[2].parse::<u64>() else { continue };
-            let output = normalize(&slashes(parts[3]));
-            // The step was started again. What it finished with follows, if it did.
-            if parts[4] == STARTED {
-                map.remove(&output);
-                continue;
-            }
-            let cmd_hash = u64::from_str_radix(parts[4], 16).unwrap_or(0);
-            let content_hash = parts.get(5).and_then(|s| u64::from_str_radix(s, 16).ok()).unwrap_or(0);
-            map.insert(output, LogEntry { start_ms, end_ms, mtime_ns, cmd_hash, content_hash });
-        }
+        let Ok(bytes) = fs::read(&p) else { continue };
+        let map = decode_build_log_bytes(&bytes);
         if !map.is_empty() {
-            break;
+            return map;
         }
     }
-    map
+    HashMap::new()
 }
 
 pub fn save_build_log(build_dir: &str, log: &HashMap<String, LogEntry>) -> Result<(), String> {
-    let mut out = String::with_capacity(log.len() * 64 + 32);
-    out.push_str("# kaon log v5\n");
-    let mut keys: Vec<&String> = log.keys().collect();
-    keys.sort();
-    for k in keys {
-        out.push_str(&log_line(k, &log[k]));
-    }
+    let buf = encode_build_log_v6(log);
     let path = join(build_dir, ".kaon_log");
     let tmp = format!("{path}.tmp.{}", std::process::id());
-    fs::write(&tmp, out).map_err(|e| format!("can't write {tmp}: {e}"))?;
+    fs::write(&tmp, &buf).map_err(|e| format!("can't write {tmp}: {e}"))?;
     let _ = fs::rename(&tmp, &path);
     let _ = fs::remove_file(&tmp);
     Ok(())
@@ -2297,10 +2475,10 @@ fn static_weight_ms(edge: &Edge) -> u64 {
     }
 }
 
-fn edge_est_ms(edge: &Edge, log: &HashMap<String, LogEntry>) -> u64 {
+fn edge_est_ms(edge: &Edge, log: &LogSource<'_>) -> u64 {
     edge.outputs
         .first()
-        .and_then(|o| log.get(o))
+        .and_then(|o| log.get(o.as_str()))
         .map(|l| l.duration_ms().max(1))
         .unwrap_or_else(|| static_weight_ms(edge))
 }
@@ -2406,7 +2584,8 @@ pub fn run_build(build_dir: &str, args: &[String]) -> Result<u8, String> {
 
     // Step 1: Auto-regenerate if `build.shuriken` itself is dirty.
     if let Some(&regen_id) = graph.out_to_edge.get("build.shuriken") {
-        let log = load_build_log(build_dir);
+        let log_raw = LogSource::load_raw(build_dir);
+        let log = LogSource::from_bytes(&log_raw);
         let deps_raw = fs::read(join(build_dir, ".kaon_deps")).unwrap_or_default();
         let deps = DepsSource::from_bytes(&deps_raw);
         let e = &graph.edges[regen_id];
@@ -2502,7 +2681,7 @@ fn needs_std_module_regen(build_dir: &str, graph: &BuildGraph, regen_id: usize) 
 fn is_edge_dirty_ref(
     e: &Edge,
     stats: &FxHashMap<&str, Option<u64>>,
-    log: &HashMap<String, LogEntry>,
+    log: &LogSource<'_>,
     deps: &DepsSource<'_>,
 ) -> bool {
     let mtime = |p: &str| stats.get(p).copied().flatten();
@@ -2514,7 +2693,7 @@ fn is_edge_dirty_ref(
     let mut since = u64::MAX;
     for o in e.all_outputs() {
         let Some(mt) = mtime(o.as_str()) else { return true };
-        since = since.min(match log.get(o) {
+        since = since.min(match log.get(o.as_str()) {
             // Configuring by hand isn't in the log.
             le if e.generator => le.map_or(mt, |le| le.mtime_ns.max(mt)),
             Some(le) if le.cmd_hash == hash => le.mtime_ns,
@@ -2709,12 +2888,13 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
         }
     }
 
-    // Load .kaon_log and raw .kaon_deps bytes concurrently; parse KDEP v4 zero-copy for planning & stat_batch.
-    let (log, deps_raw) = std::thread::scope(|s| {
-        let log_h = s.spawn(|| load_build_log(build_dir));
+    // Load raw .kaon_log and .kaon_deps bytes concurrently; parse both zero-copy for planning & stat_batch.
+    let (log_raw, deps_raw) = std::thread::scope(|s| {
+        let log_h = s.spawn(|| LogSource::load_raw(build_dir));
         let deps_raw = fs::read(join(build_dir, ".kaon_deps")).unwrap_or_default();
         (log_h.join().unwrap_or_default(), deps_raw)
     });
+    let log = LogSource::from_bytes(&log_raw);
     let deps_src = DepsSource::from_bytes(&deps_raw);
     let empty_deps = DepsSource::empty();
 
@@ -2899,7 +3079,8 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
         }
     }
 
-    // Materialize owned deps_db only when actual build work will execute and update .kaon_deps.
+    // Materialize owned log & deps_db only when actual build work will execute and update journals.
+    let log = log.into_owned();
     let deps_db = deps_src.into_owned(&deps_raw);
     let journal = Some(Journal::open(build_dir, &log, &deps_db)?);
     let shared = Arc::new((
@@ -4358,5 +4539,82 @@ default obj/a.o
         assert_eq!(deps_j, vec!["other.h"]);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn klog_v6_binary_zero_copy_journal_and_legacy_text_fallback() {
+        let mut log = HashMap::new();
+        log.insert(
+            "obj/a.o".to_string(),
+            LogEntry { start_ms: 10, end_ms: 55, mtime_ns: 1_700_000_000_001, cmd_hash: 0x1111_2222, content_hash: 0xabcd_ef01 },
+        );
+        log.insert(
+            "obj/b.o".to_string(),
+            LogEntry { start_ms: 60, end_ms: 120, mtime_ns: 1_700_000_000_002, cmd_hash: 0x3333_4444, content_hash: 0 },
+        );
+        let mut bytes = encode_build_log_v6(&log);
+        assert!(bytes.starts_with(LOG_MAGIC));
+
+        // 1. Clean KLOG v6 decodes zero-copy via LogSource::View.
+        let src = LogSource::from_bytes(&bytes);
+        assert!(matches!(src, LogSource::View(_)));
+        let a = src.get("obj/a.o").expect("obj/a.o");
+        assert_eq!(a.start_ms, 10);
+        assert_eq!(a.end_ms, 55);
+        assert_eq!(a.cmd_hash, 0x1111_2222);
+        assert_eq!(a.content_hash, 0xabcd_ef01);
+        assert_eq!(src.get("obj/b.o").unwrap().end_ms, 120);
+
+        // 2. Append binary crash-safe journal: STARTED removes obj/b.o, FINISHED adds obj/c.o.
+        bytes.push(LOG_JOURNAL_STARTED);
+        put_vstr(&mut bytes, "obj/b.o");
+        bytes.push(LOG_JOURNAL_FINISHED);
+        let c_entry = LogEntry { start_ms: 200, end_ms: 350, mtime_ns: 999_888, cmd_hash: 0xdead_beef, content_hash: 0x42 };
+        put_log_entry(&mut bytes, "obj/c.o", &c_entry);
+
+        let view = decode_build_log_view(&bytes).expect("zero-copy KLOG v6 with journal replay");
+        assert!(view.contains_key("obj/a.o"));
+        assert!(!view.contains_key("obj/b.o"), "STARTED marker must remove interrupted output");
+        let c = view.get("obj/c.o").expect("FINISHED marker must add output");
+        assert_eq!(c.cmd_hash, 0xdead_beef);
+        assert_eq!(c.content_hash, 0x42);
+
+        // 3. Legacy `# kaon log v5` text format falls back cleanly to Owned.
+        let legacy = "# kaon log v5\n10\t50\t123456\tobj/old.o\t00000000000000ff\t0000000000000009\n0\t0\t0\tobj/wip.o\t-\n";
+        let src_legacy = LogSource::from_bytes(legacy.as_bytes());
+        assert!(matches!(src_legacy, LogSource::Owned(_)));
+        let old = src_legacy.get("obj/old.o").expect("legacy entry");
+        assert_eq!(old.cmd_hash, 0xff);
+        assert_eq!(old.content_hash, 9);
+        assert!(src_legacy.get("obj/wip.o").is_none());
+    }
+
+    #[test]
+    fn cascading_simd_shuriken_parser_edges_and_escapes() {
+        let text = "# header comment\r\ncflags = -O2 $\n  -Wall\nrule cc\n  command = clang $cflags -c ${in} -o $out\nbuild out$:1.o | imp.o: cc in$ 1.c | hdr$|a.h || ord.h\n";
+        let lines = logical_lines(text);
+        assert_eq!(lines.len(), 4);
+        assert!(matches!(lines[0].1, std::borrow::Cow::Owned(_)), "line continuation should allocate");
+        assert!(matches!(lines[1].1, std::borrow::Cow::Borrowed(_)), "plain line should be zero-copy Cow::Borrowed");
+        assert_eq!(lines[0].1.as_ref(), "cflags = -O2 -Wall");
+
+        let mut vars = HashMap::new();
+        vars.insert("cflags".into(), "-O2 -Wall".into());
+        vars.insert("in".into(), "src/a.c".into());
+        vars.insert("out".into(), "obj/a.o".into());
+        let empty = HashMap::new();
+        let empty_sp = HashMap::new();
+        assert_eq!(expand_vars("clang $cflags -c ${in} -o $out $$100", &vars, &empty, &empty_sp), "clang -O2 -Wall -c src/a.c -o obj/a.o $100");
+        assert_eq!(expand_vars("plain_no_dollar_fast_path", &vars, &empty, &empty_sp), "plain_no_dollar_fast_path");
+
+        let rhs = "in$ 1.c | hdr$:a.h hdr$|b.h || ord.h";
+        let (a, b, c) = split_sections(rhs);
+        assert_eq!(split_ninja_paths(a, &vars), vec!["in 1.c"]);
+        assert_eq!(split_ninja_paths(b, &vars), vec!["hdr:a.h", "hdr$|b.h"]);
+        assert_eq!(split_ninja_paths(c, &vars), vec!["ord.h"]);
+        assert_eq!(find_unescaped_colon("out$:1.o: cc"), Some(8));
+
+        let count = parse_build_str_bench(text).expect("parse_build_str_bench");
+        assert_eq!(count, 1);
     }
 }
