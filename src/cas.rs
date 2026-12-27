@@ -182,6 +182,26 @@ fn hash4(src: &[u8], pos: usize, bits: usize) -> usize {
 fn match_len_from(src: &[u8], a: usize, b: usize, start_m: usize) -> usize {
     let max_len = src.len() - b;
     let mut m = start_m;
+    // Fast inline 8-byte SWAR check for short matches; escalate to AVX-512/AVX2 SIMD for long matches.
+    if m + 8 <= max_len {
+        let va = u64::from_ne_bytes(src[a + m..a + m + 8].try_into().unwrap());
+        let vb = u64::from_ne_bytes(src[b + m..b + m + 8].try_into().unwrap());
+        let diff = va ^ vb;
+        if diff != 0 {
+            #[cfg(target_endian = "little")]
+            {
+                return m + (diff.trailing_zeros() >> 3) as usize;
+            }
+            #[cfg(target_endian = "big")]
+            {
+                return m + (diff.leading_zeros() >> 3) as usize;
+            }
+        }
+        m += 8;
+    }
+    if max_len - m >= 32 {
+        return m + crate::simd::match_len_simd(&src[a + m..a + max_len], &src[b + m..b + max_len]);
+    }
     while m + 8 <= max_len {
         let va = u64::from_ne_bytes(src[a + m..a + m + 8].try_into().unwrap());
         let vb = u64::from_ne_bytes(src[b + m..b + m + 8].try_into().unwrap());
@@ -189,13 +209,12 @@ fn match_len_from(src: &[u8], a: usize, b: usize, start_m: usize) -> usize {
         if diff != 0 {
             #[cfg(target_endian = "little")]
             {
-                m += (diff.trailing_zeros() >> 3) as usize;
+                return m + (diff.trailing_zeros() >> 3) as usize;
             }
             #[cfg(target_endian = "big")]
             {
-                m += (diff.leading_zeros() >> 3) as usize;
+                return m + (diff.leading_zeros() >> 3) as usize;
             }
-            return m;
         }
         m += 8;
     }
@@ -216,7 +235,20 @@ fn write_ext_len(out: &mut Vec<u8>, mut extra: usize) {
 
 #[inline(always)]
 fn copy_match_fast(out: &mut [u8], op: usize, dist: usize, mlen: usize) {
-    if dist >= mlen {
+    if dist >= 8 && op + mlen + 8 <= out.len() {
+        // Fast 8-byte unaligned wild-copy loop (zero memmove call overhead)
+        unsafe {
+            let base = out.as_mut_ptr();
+            let mut s = base.add(op - dist);
+            let mut d = base.add(op);
+            let end = d.add(mlen);
+            while d < end {
+                std::ptr::copy_nonoverlapping(s, d, 8);
+                s = s.add(8);
+                d = d.add(8);
+            }
+        }
+    } else if dist >= mlen {
         out.copy_within(op - dist..op - dist + mlen, op);
     } else if dist == 1 {
         let b = out[op - 1];
@@ -241,60 +273,94 @@ fn compress_lz_block(src: &[u8]) -> Vec<u8> {
     if src.len() < 16 {
         return Vec::new();
     }
-    let mut out = Vec::with_capacity(src.len() / 2 + 64);
+    // Pre-allocate worst-case buffer once so hot loop performs zero capacity checks.
+    let max_out = src.len() + (src.len() / 255) + 64;
+    let mut out = Vec::<u8>::with_capacity(max_out);
+    let mut op = 0usize;
     let mut table = [0u32; LZ_HASH_SIZE]; // 16 KiB stack L1-resident; stores pos + 1
     let mut anchor = 0usize;
     let mut ip = 0usize;
     let limit = src.len().saturating_sub(LZ_MIN_MATCH);
     let mut misses: usize = 0;
+    let sp = src.as_ptr();
+    let dp: *mut u8 = out.as_mut_ptr();
 
-    while ip < limit {
-        let h = hash4(src, ip, LZ_HASH_BITS);
-        let prev1 = table[h];
-        table[h] = (ip + 1) as u32;
+    unsafe {
+        while ip < limit {
+            let h = hash4(src, ip, LZ_HASH_BITS);
+            let prev1 = *table.get_unchecked(h);
+            *table.get_unchecked_mut(h) = (ip + 1) as u32;
 
-        if prev1 == 0 {
-            misses += 1;
-            ip += 1 + (misses >> 5).min(32);
-            continue;
+            if prev1 == 0 {
+                misses += 1;
+                ip += 1 + (misses >> 5).min(32);
+                continue;
+            }
+            let prev = (prev1 - 1) as usize;
+            let dist = ip - prev;
+            if dist == 0 || dist > LZ_MAX_DISTANCE || read_u32_ne(src, prev) != read_u32_ne(src, ip) {
+                misses += 1;
+                ip += 1 + (misses >> 5).min(32);
+                continue;
+            }
+            misses = 0;
+
+            let mlen = match_len_from(src, prev, ip, LZ_MIN_MATCH);
+            let lit_len = ip - anchor;
+            let tok_lit = lit_len.min(15);
+            let tok_mat = (mlen - LZ_MIN_MATCH).min(15);
+            *dp.add(op) = ((tok_lit as u8) << 4) | (tok_mat as u8);
+            op += 1;
+            if lit_len >= 15 {
+                let mut extra = lit_len - 15;
+                while extra >= 255 {
+                    *dp.add(op) = 255;
+                    op += 1;
+                    extra -= 255;
+                }
+                *dp.add(op) = extra as u8;
+                op += 1;
+            }
+            std::ptr::copy_nonoverlapping(sp.add(anchor), dp.add(op), lit_len);
+            op += lit_len;
+            std::ptr::copy_nonoverlapping((dist as u16).to_le_bytes().as_ptr(), dp.add(op), 2);
+            op += 2;
+            if mlen - LZ_MIN_MATCH >= 15 {
+                let mut extra = mlen - LZ_MIN_MATCH - 15;
+                while extra >= 255 {
+                    *dp.add(op) = 255;
+                    op += 1;
+                    extra -= 255;
+                }
+                *dp.add(op) = extra as u8;
+                op += 1;
+            }
+
+            ip += mlen;
+            anchor = ip;
+            if ip < limit && ip >= 2 {
+                *table.get_unchecked_mut(hash4(src, ip - 2, LZ_HASH_BITS)) = (ip - 1) as u32;
+            }
         }
-        let prev = (prev1 - 1) as usize;
-        let dist = ip - prev;
-        if dist == 0 || dist > LZ_MAX_DISTANCE || read_u32_ne(src, prev) != read_u32_ne(src, ip) {
-            misses += 1;
-            ip += 1 + (misses >> 5).min(32);
-            continue;
-        }
-        misses = 0;
 
-        let mlen = match_len_from(src, prev, ip, LZ_MIN_MATCH);
-        let lit_len = ip - anchor;
+        let lit_len = src.len() - anchor;
         let tok_lit = lit_len.min(15);
-        let tok_mat = (mlen - LZ_MIN_MATCH).min(15);
-        out.push(((tok_lit as u8) << 4) | (tok_mat as u8));
+        *dp.add(op) = (tok_lit as u8) << 4;
+        op += 1;
         if lit_len >= 15 {
-            write_ext_len(&mut out, lit_len - 15);
+            let mut extra = lit_len - 15;
+            while extra >= 255 {
+                *dp.add(op) = 255;
+                op += 1;
+                extra -= 255;
+            }
+            *dp.add(op) = extra as u8;
+            op += 1;
         }
-        out.extend_from_slice(&src[anchor..ip]);
-        out.extend_from_slice(&(dist as u16).to_le_bytes());
-        if mlen - LZ_MIN_MATCH >= 15 {
-            write_ext_len(&mut out, mlen - LZ_MIN_MATCH - 15);
-        }
-
-        ip += mlen;
-        anchor = ip;
-        if ip < limit && ip >= 2 {
-            table[hash4(src, ip - 2, LZ_HASH_BITS)] = (ip - 1) as u32;
-        }
+        std::ptr::copy_nonoverlapping(sp.add(anchor), dp.add(op), lit_len);
+        op += lit_len;
+        out.set_len(op);
     }
-
-    let lit_len = src.len() - anchor;
-    let tok_lit = lit_len.min(15);
-    out.push((tok_lit as u8) << 4);
-    if lit_len >= 15 {
-        write_ext_len(&mut out, lit_len - 15);
-    }
-    out.extend_from_slice(&src[anchor..]);
     out
 }
 
@@ -303,8 +369,43 @@ fn decompress_lz_block(src: &[u8], expected_len: usize) -> Result<Vec<u8>, Strin
     let mut op = 0usize;
     let mut ip = 0usize;
     let slen = src.len();
+    let sp = src.as_ptr();
+    let dp = out.as_mut_ptr();
 
     while ip < slen {
+        // Zero-branch LZ4-style 16-byte wild-copy fast loop for short literals + matches
+        while ip + 24 <= slen && op + 40 <= expected_len {
+            let token = unsafe { *sp.add(ip) };
+            let lit_len = (token >> 4) as usize;
+            let mat_nib = (token & 0x0f) as usize;
+            if lit_len < 15 && mat_nib < 15 {
+                let lit_ip = ip + 1;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(sp.add(lit_ip), dp.add(op), 16);
+                }
+                let next_op = op + lit_len;
+                let off_ip = lit_ip + lit_len;
+                let dist = u16::from_le_bytes(unsafe { [*sp.add(off_ip), *sp.add(off_ip + 1)] }) as usize;
+                if dist >= 16 && dist <= next_op {
+                    let mlen = mat_nib + LZ_MIN_MATCH;
+                    unsafe {
+                        let msrc = dp.add(next_op - dist);
+                        let mdst = dp.add(next_op);
+                        std::ptr::copy_nonoverlapping(msrc, mdst, 16);
+                        if mlen > 16 {
+                            std::ptr::copy_nonoverlapping(msrc.add(16), mdst.add(16), 8);
+                        }
+                    }
+                    ip = off_ip + 2;
+                    op = next_op + mlen;
+                    continue;
+                }
+            }
+            break;
+        }
+        if ip >= slen {
+            break;
+        }
         let token = src[ip];
         ip += 1;
         let mut lit_len = (token >> 4) as usize;
@@ -315,13 +416,16 @@ fn decompress_lz_block(src: &[u8], expected_len: usize) -> Result<Vec<u8>, Strin
                 }
                 let b = src[ip] as usize;
                 ip += 1;
-                lit_len += b;
+                lit_len = lit_len.checked_add(b).ok_or_else(|| "literal length overflow".to_string())?;
+                if lit_len > expected_len.saturating_sub(op) {
+                    return Err("literal length exceeds output".into());
+                }
                 if b < 255 {
                     break;
                 }
             }
         }
-        if ip + lit_len > slen || op + lit_len > expected_len {
+        if ip.checked_add(lit_len).is_none_or(|e| e > slen) || op.checked_add(lit_len).is_none_or(|e| e > expected_len) {
             return Err("truncated literal payload".into());
         }
         out[op..op + lit_len].copy_from_slice(&src[ip..ip + lit_len]);
@@ -346,13 +450,16 @@ fn decompress_lz_block(src: &[u8], expected_len: usize) -> Result<Vec<u8>, Strin
                 }
                 let b = src[ip] as usize;
                 ip += 1;
-                mlen += b;
+                mlen = mlen.checked_add(b).ok_or_else(|| "match length overflow".to_string())?;
+                if mlen > expected_len.saturating_sub(op) {
+                    return Err("match length exceeds output".into());
+                }
                 if b < 255 {
                     break;
                 }
             }
         }
-        if op + mlen > expected_len {
+        if op.checked_add(mlen).is_none_or(|e| e > expected_len) {
             return Err("decompressed output exceeds expected length".into());
         }
         copy_match_fast(&mut out, op, dist, mlen);
@@ -364,7 +471,235 @@ fn decompress_lz_block(src: &[u8], expected_len: usize) -> Result<Vec<u8>, Strin
     Ok(out)
 }
 
-/// Compresses `src` using `KAON-LZ` (single-block for <= 256 KiB, parallel 256 KiB blocks above).
+/// Zero-spawn-overhead persistent work-stealing thread pool (reentrant-safe, lock-free slot writes).
+struct WorkJob {
+    run_one: fn(*const (), usize) -> bool,
+    ctx: usize,
+    len: usize,
+    next: *const std::sync::atomic::AtomicUsize,
+    done: *const std::sync::atomic::AtomicUsize,
+    aborted: *const std::sync::atomic::AtomicBool,
+}
+
+struct PoolState {
+    epoch: u64,
+    job: Option<WorkJob>,
+    active_workers: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+struct PersistentPool {
+    dispatch_lock: std::sync::Mutex<()>,
+    state: std::sync::Arc<(std::sync::Mutex<PoolState>, std::sync::Condvar)>,
+}
+
+unsafe impl Send for WorkJob {}
+unsafe impl Sync for WorkJob {}
+
+impl PersistentPool {
+    fn global() -> &'static Self {
+        static POOL: std::sync::OnceLock<PersistentPool> = std::sync::OnceLock::new();
+        POOL.get_or_init(|| {
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(2, 16)
+                .saturating_sub(1);
+            let active_workers = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let state = std::sync::Arc::new((
+                std::sync::Mutex::new(PoolState {
+                    epoch: 0,
+                    job: None,
+                    active_workers: std::sync::Arc::clone(&active_workers),
+                }),
+                std::sync::Condvar::new(),
+            ));
+            for _ in 0..workers {
+                let st = std::sync::Arc::clone(&state);
+                let act = std::sync::Arc::clone(&active_workers);
+                let _ = std::thread::Builder::new().name("kaon-worker".into()).spawn(move || {
+                    IN_POOL_WORKER.with(|f| f.set(true));
+                    struct ActiveGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+                    impl Drop for ActiveGuard<'_> {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, std::sync::atomic::Ordering::Release);
+                        }
+                    }
+                    let mut seen_epoch = 0u64;
+                    loop {
+                        let (run_one, ctx, len, next_ptr, done_ptr, aborted_ptr) = {
+                            let mut guard = st.0.lock().unwrap_or_else(|e| e.into_inner());
+                            while guard.epoch == seen_epoch || guard.job.is_none() {
+                                guard = st.1.wait(guard).unwrap_or_else(|e| e.into_inner());
+                            }
+                            seen_epoch = guard.epoch;
+                            act.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                            let j = guard.job.as_ref().unwrap();
+                            (j.run_one, j.ctx, j.len, j.next, j.done, j.aborted)
+                        };
+                        let _active_guard = ActiveGuard(&act);
+                        let next = unsafe { &*next_ptr };
+                        let done = unsafe { &*done_ptr };
+                        let aborted = unsafe { &*aborted_ptr };
+                        loop {
+                            if aborted.load(std::sync::atomic::Ordering::Acquire) {
+                                break;
+                            }
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx >= len {
+                                break;
+                            }
+                            let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                run_one(ctx as *const (), idx)
+                            }));
+                            done.fetch_add(1, std::sync::atomic::Ordering::Release);
+                            if !matches!(ok, Ok(true)) {
+                                aborted.store(true, std::sync::atomic::Ordering::Release);
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+            PersistentPool {
+                dispatch_lock: std::sync::Mutex::new(()),
+                state,
+            }
+        })
+    }
+}
+
+std::thread_local! {
+    static IN_POOL_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Bounded adaptive work-stealing parallel map backed by a persistent thread pool
+/// (zero OS thread spawn latency, lock-free per-slot writes, reentrant-safe, panic-safe).
+pub fn parallel_map_bounded<T: Sync, R: Send, F: Fn(&T) -> R + Sync>(items: &[T], f: F) -> Vec<R> {
+    let len = items.len();
+    if len <= 1 || IN_POOL_WORKER.with(|c| c.get()) {
+        return items.iter().map(f).collect();
+    }
+    let pool = PersistentPool::global();
+    let _serial = pool.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    use std::any::Any;
+    use std::cell::UnsafeCell;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct Ctx<'a, T, R, F> {
+        items: &'a [T],
+        slots: &'a [UnsafeCell<Option<R>>],
+        f: &'a F,
+        aborted: &'a AtomicBool,
+        panic: &'a Mutex<Option<Box<dyn Any + Send>>>,
+    }
+    fn trampoline<T: Sync, R: Send, F: Fn(&T) -> R + Sync>(raw: *const (), idx: usize) -> bool {
+        let ctx = unsafe { &*(raw as *const Ctx<'_, T, R, F>) };
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (ctx.f)(&ctx.items[idx]))) {
+            Ok(val) => {
+                unsafe { (*ctx.slots[idx].get()) = Some(val) };
+                true
+            }
+            Err(payload) => {
+                ctx.aborted.store(true, Ordering::Release);
+                let mut slot = ctx.panic.lock().unwrap_or_else(|e| e.into_inner());
+                if slot.is_none() {
+                    *slot = Some(payload);
+                }
+                false
+            }
+        }
+    }
+
+    struct JobGuard<'a> {
+        pool: &'a PersistentPool,
+        active: std::sync::Arc<AtomicUsize>,
+    }
+    impl Drop for JobGuard<'_> {
+        fn drop(&mut self) {
+            {
+                let mut guard = self.pool.state.0.lock().unwrap_or_else(|e| e.into_inner());
+                guard.job = None;
+            }
+            let mut spins = 0u32;
+            while self.active.load(Ordering::Acquire) > 0 {
+                if spins < 256 {
+                    std::hint::spin_loop();
+                    spins += 1;
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+        }
+    }
+
+    let next = AtomicUsize::new(0);
+    let done = AtomicUsize::new(0);
+    let aborted = AtomicBool::new(false);
+    let panic_slot: Mutex<Option<Box<dyn Any + Send>>> = Mutex::new(None);
+    let slots: Vec<UnsafeCell<Option<R>>> = (0..len).map(|_| UnsafeCell::new(None)).collect();
+    let ctx = Ctx {
+        items,
+        slots: &slots,
+        f: &f,
+        aborted: &aborted,
+        panic: &panic_slot,
+    };
+
+    // Declared after all job locals so Drop clears `guard.job` and drains workers before locals drop.
+    let job_guard = {
+        let mut guard = pool.state.0.lock().unwrap_or_else(|e| e.into_inner());
+        guard.epoch = guard.epoch.wrapping_add(1);
+        guard.job = Some(WorkJob {
+            run_one: trampoline::<T, R, F>,
+            ctx: (&ctx as *const Ctx<'_, T, R, F>) as usize,
+            len,
+            next: &next as *const AtomicUsize,
+            done: &done as *const AtomicUsize,
+            aborted: &aborted as *const AtomicBool,
+        });
+        let active = std::sync::Arc::clone(&guard.active_workers);
+        pool.state.1.notify_all();
+        JobGuard { pool, active }
+    };
+
+    // Calling thread participates as worker #0
+    loop {
+        if aborted.load(Ordering::Acquire) {
+            break;
+        }
+        let idx = next.fetch_add(1, Ordering::Relaxed);
+        if idx >= len {
+            break;
+        }
+        let ok = trampoline::<T, R, F>((&ctx as *const Ctx<'_, T, R, F>) as *const (), idx);
+        done.fetch_add(1, Ordering::Release);
+        if !ok {
+            break;
+        }
+    }
+
+    // Wait for all items to complete (or an abort), clear job under lock, then drain active workers
+    let mut spins = 0u32;
+    while !aborted.load(Ordering::Acquire) && done.load(Ordering::Acquire) < len {
+        if spins < 256 {
+            std::hint::spin_loop();
+            spins += 1;
+        } else {
+            std::thread::yield_now();
+        }
+    }
+    drop(job_guard);
+
+    if let Some(payload) = panic_slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        std::panic::resume_unwind(payload);
+    }
+
+    slots.into_iter().map(|c| c.into_inner().expect("parallel_map_bounded slot missing")).collect()
+}
+
+/// Compresses `src` using `KAON-LZ` (single-block for <= 256 KiB, bounded parallel 256 KiB blocks above).
 pub fn compress_lz(src: &[u8]) -> Vec<u8> {
     if src.len() < 16 {
         return Vec::new();
@@ -381,21 +716,13 @@ pub fn compress_lz(src: &[u8]) -> Vec<u8> {
     }
 
     let chunks: Vec<&[u8]> = src.chunks(LZ_BLOCK_SIZE).collect();
-    let encoded: Vec<(u8, Vec<u8>)> = std::thread::scope(|s| {
-        let handles: Vec<_> = chunks
-            .iter()
-            .map(|&ch| {
-                s.spawn(move || {
-                    let c = compress_lz_block(ch);
-                    if !c.is_empty() && c.len() < ch.len() {
-                        (1u8, c)
-                    } else {
-                        (0u8, ch.to_vec())
-                    }
-                })
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap_or((0, Vec::new()))).collect()
+    let encoded: Vec<(u8, Vec<u8>)> = parallel_map_bounded(&chunks, |&ch| {
+        let c = compress_lz_block(ch);
+        if !c.is_empty() && c.len() < ch.len() {
+            (1u8, c)
+        } else {
+            (0u8, ch.to_vec())
+        }
     });
 
     let total: usize = encoded.iter().map(|(_, b)| 9 + b.len()).sum();
@@ -426,6 +753,10 @@ pub fn decompress_lz(src: &[u8], expected_len: usize) -> Result<Vec<u8>, String>
                 return Err("truncated multi-block LZ header".into());
             }
             let num_blocks = u32::from_le_bytes(src[1..5].try_into().unwrap()) as usize;
+            let max_blocks = src.len().saturating_sub(5) / 9;
+            if num_blocks > max_blocks {
+                return Err("corrupt multi-block LZ block count".into());
+            }
             let mut pos = 5usize;
             let mut descs = Vec::with_capacity(num_blocks);
             let mut total_orig = 0usize;
@@ -437,37 +768,29 @@ pub fn decompress_lz(src: &[u8], expected_len: usize) -> Result<Vec<u8>, String>
                 let comp = u32::from_le_bytes(src[pos + 4..pos + 8].try_into().unwrap()) as usize;
                 let mode = src[pos + 8];
                 pos += 9;
-                if pos + comp > src.len() {
+                if pos.checked_add(comp).is_none_or(|e| e > src.len()) {
                     return Err("truncated LZ block payload".into());
                 }
-                descs.push((total_orig, orig, mode, &src[pos..pos + comp]));
-                total_orig += orig;
+                total_orig = total_orig.checked_add(orig).ok_or_else(|| "LZ total length overflow".to_string())?;
+                if total_orig > expected_len {
+                    return Err("multi-block LZ exceeds expected length".into());
+                }
+                descs.push((total_orig - orig, orig, mode, &src[pos..pos + comp]));
                 pos += comp;
             }
             if total_orig != expected_len {
                 return Err("multi-block LZ total length mismatch".into());
             }
-            let decoded: Vec<Result<Vec<u8>, String>> = std::thread::scope(|s| {
-                let handles: Vec<_> = descs
-                    .iter()
-                    .map(|&(_, orig, mode, slice)| {
-                        s.spawn(move || match mode {
-                            0 => {
-                                if slice.len() != orig {
-                                    Err("raw LZ block length mismatch".into())
-                                } else {
-                                    Ok(slice.to_vec())
-                                }
-                            }
-                            1 => decompress_lz_block(slice, orig),
-                            _ => Err("unknown LZ block mode".into()),
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| h.join().unwrap_or_else(|_| Err("LZ worker panic".into())))
-                    .collect()
+            let decoded: Vec<Result<Vec<u8>, String>> = parallel_map_bounded(&descs, |&(_, orig, mode, slice)| match mode {
+                0 => {
+                    if slice.len() != orig {
+                        Err("raw LZ block length mismatch".into())
+                    } else {
+                        Ok(slice.to_vec())
+                    }
+                }
+                1 => decompress_lz_block(slice, orig),
+                _ => Err("unknown LZ block mode".into()),
             });
             let mut out = Vec::with_capacity(expected_len);
             for blk in decoded {
@@ -815,36 +1138,74 @@ pub fn rans8_encode(src: &[u8]) -> Option<Vec<u8>> {
         }
     }
 
+    // Pre-allocate backward buffer (max 2 bytes per symbol + margin) -> zero reverse() pass!
+    let cap = src.len() * 2 + 64;
+    let mut back_buf = vec![0u8; cap];
+    let mut wp = cap;
     let mut states = [RANS_L; 8];
-    let mut rev_bytes: Vec<u8> = Vec::with_capacity(src.len());
+    let bp = back_buf.as_mut_ptr();
+    let sp = src.as_ptr();
 
-    for idx in (0..src.len()).rev() {
-        let lane = idx & 7;
-        let sym = src[idx] as usize;
-        let f = freqs[sym] as u32;
-        let c = cum[sym] as u32;
-        let mut x = states[lane];
-        let x_max = x_max_tbl[sym];
-        while x >= x_max {
-            rev_bytes.push((x & 0xFF) as u8);
-            x >>= 8;
+    #[inline(always)]
+    unsafe fn encode_one(
+        sym: usize,
+        state: &mut u32,
+        freqs: &[u16; 256],
+        cum: &[u16; 256],
+        rcp: &[u64; 256],
+        x_max_tbl: &[u32; 256],
+        bp: *mut u8,
+        wp: &mut usize,
+    ) {
+        unsafe {
+            let f = *freqs.get_unchecked(sym) as u32;
+            let c = *cum.get_unchecked(sym) as u32;
+            let mut x = *state;
+            let x_max = *x_max_tbl.get_unchecked(sym);
+            while x >= x_max {
+                *wp -= 1;
+                *bp.add(*wp) = (x & 0xFF) as u8;
+                x >>= 8;
+            }
+            let mut q = ((x as u64).wrapping_mul(*rcp.get_unchecked(sym)) >> 32) as u32;
+            let mut r = x.wrapping_sub(q.wrapping_mul(f));
+            if r >= f {
+                q += 1;
+                r -= f;
+            }
+            *state = (q << RANS_BITS) + r + c;
         }
-        // Division-free exact `(x / f, x % f)` via floor reciprocal + branchless correction
-        let mut q = ((x as u64).wrapping_mul(rcp[sym]) >> 32) as u32;
-        let mut r = x.wrapping_sub(q.wrapping_mul(f));
-        if r >= f {
-            q += 1;
-            r -= f;
-        }
-        states[lane] = (q << RANS_BITS) + r + c;
     }
 
+    let rem_start = src.len() & !7;
+    unsafe {
+        for idx in (rem_start..src.len()).rev() {
+            let lane = idx & 7;
+            let sym = *sp.add(idx) as usize;
+            encode_one(sym, states.get_unchecked_mut(lane), &freqs, &cum, &rcp, &x_max_tbl, bp, &mut wp);
+        }
+        // Unrolled 8-lane backward encode loop (lanes 7..=0 in register order)
+        let mut base = rem_start;
+        while base >= 8 {
+            base -= 8;
+            encode_one(*sp.add(base + 7) as usize, &mut states[7], &freqs, &cum, &rcp, &x_max_tbl, bp, &mut wp);
+            encode_one(*sp.add(base + 6) as usize, &mut states[6], &freqs, &cum, &rcp, &x_max_tbl, bp, &mut wp);
+            encode_one(*sp.add(base + 5) as usize, &mut states[5], &freqs, &cum, &rcp, &x_max_tbl, bp, &mut wp);
+            encode_one(*sp.add(base + 4) as usize, &mut states[4], &freqs, &cum, &rcp, &x_max_tbl, bp, &mut wp);
+            encode_one(*sp.add(base + 3) as usize, &mut states[3], &freqs, &cum, &rcp, &x_max_tbl, bp, &mut wp);
+            encode_one(*sp.add(base + 2) as usize, &mut states[2], &freqs, &cum, &rcp, &x_max_tbl, bp, &mut wp);
+            encode_one(*sp.add(base + 1) as usize, &mut states[1], &freqs, &cum, &rcp, &x_max_tbl, bp, &mut wp);
+            encode_one(*sp.add(base) as usize, &mut states[0], &freqs, &cum, &rcp, &x_max_tbl, bp, &mut wp);
+        }
+    }
+
+    let payload = &back_buf[wp..];
     let header_est = 1 + 2 + unique * 3 + 32;
-    if header_est + rev_bytes.len() >= src.len() {
+    if header_est + payload.len() >= src.len() {
         return None;
     }
 
-    let mut out = Vec::with_capacity(header_est + rev_bytes.len());
+    let mut out = Vec::with_capacity(header_est + payload.len());
     out.push(1); // tag = 1 (8-way rANS)
     out.extend_from_slice(&(unique as u16).to_le_bytes());
     for s in 0..256 {
@@ -856,8 +1217,7 @@ pub fn rans8_encode(src: &[u8]) -> Option<Vec<u8>> {
     for &st in &states {
         out.extend_from_slice(&st.to_le_bytes());
     }
-    rev_bytes.reverse();
-    out.extend_from_slice(&rev_bytes);
+    out.extend_from_slice(payload);
     Some(out)
 }
 
@@ -886,6 +1246,9 @@ pub fn rans8_decode(src: &[u8], expected_len: usize) -> Result<Vec<u8>, String> 
                 return Err("truncated rANS header".into());
             }
             let unique = u16::from_le_bytes([src[1], src[2]]) as usize;
+            if unique > 256 {
+                return Err("invalid rANS symbol count".into());
+            }
             let mut pos = 3;
             if pos + unique * 3 + 32 > src.len() {
                 return Err("truncated rANS frequency table".into());
@@ -904,6 +1267,9 @@ pub fn rans8_decode(src: &[u8], expected_len: usize) -> Result<Vec<u8>, String> 
                 let f = freqs[s] as usize;
                 if f == 0 {
                     continue;
+                }
+                if f >= RANS_M as usize {
+                    return Err("corrupt rANS symbol frequency".into());
                 }
                 if acc + f > RANS_M as usize {
                     return Err("corrupt rANS frequency sum".into());
@@ -930,21 +1296,48 @@ pub fn rans8_decode(src: &[u8], expected_len: usize) -> Result<Vec<u8>, String> 
             let slen = src.len();
 
             let full_groups = expected_len / 8;
+            let sp = src.as_ptr();
+            let lp = lut.as_ptr();
+            let dp = out.as_mut_ptr();
             for g in 0..full_groups {
                 let base = g * 8;
-                let dst = &mut out[base..base + 8];
-                for lane in 0..8 {
-                    let x = states[lane];
-                    let e = lut[(x & mask) as usize];
-                    dst[lane] = e as u8;
-                    let f = (e >> 8) & 0xFFF;
-                    let rem = e >> 20;
-                    let mut nx = f.wrapping_mul(x >> RANS_BITS).wrapping_add(rem);
-                    while nx < RANS_L && ip < slen {
-                        nx = (nx << 8) | (src[ip] as u32);
-                        ip += 1;
+                if ip + 16 <= slen {
+                    // Branchless 8-lane unrolled refill fast path (zero bounds checks, cmov refill)
+                    unsafe {
+                        let out_p = dp.add(base);
+                        for lane in 0..8 {
+                            let x = *states.get_unchecked(lane);
+                            let e = *lp.add((x & mask) as usize);
+                            *out_p.add(lane) = e as u8;
+                            let f = (e >> 8) & 0xFFF;
+                            let rem = e >> 20;
+                            let mut nx = f.wrapping_mul(x >> RANS_BITS).wrapping_add(rem);
+                            let need1 = (nx < RANS_L) as usize;
+                            let b1 = *sp.add(ip) as u32;
+                            nx = if need1 != 0 { (nx << 8) | b1 } else { nx };
+                            ip += need1;
+                            let need2 = (nx < RANS_L) as usize;
+                            let b2 = *sp.add(ip) as u32;
+                            nx = if need2 != 0 { (nx << 8) | b2 } else { nx };
+                            ip += need2;
+                            *states.get_unchecked_mut(lane) = nx;
+                        }
                     }
-                    states[lane] = nx;
+                } else {
+                    let dst = &mut out[base..base + 8];
+                    for lane in 0..8 {
+                        let x = states[lane];
+                        let e = lut[(x & mask) as usize];
+                        dst[lane] = e as u8;
+                        let f = (e >> 8) & 0xFFF;
+                        let rem = e >> 20;
+                        let mut nx = f.wrapping_mul(x >> RANS_BITS).wrapping_add(rem);
+                        while nx < RANS_L && ip < slen {
+                            nx = (nx << 8) | (src[ip] as u32);
+                            ip += 1;
+                        }
+                        states[lane] = nx;
+                    }
                 }
             }
             for idx in (full_groups * 8)..expected_len {
@@ -986,7 +1379,7 @@ fn write_substream(dst: &mut Vec<u8>, raw: &[u8]) {
     dst.extend_from_slice(raw);
 }
 
-fn read_substream(src: &[u8], pos: &mut usize) -> Result<Vec<u8>, String> {
+fn read_substream(src: &[u8], pos: &mut usize, max_orig_len: usize) -> Result<Vec<u8>, String> {
     if *pos + 9 > src.len() {
         return Err("truncated substream header".into());
     }
@@ -994,13 +1387,21 @@ fn read_substream(src: &[u8], pos: &mut usize) -> Result<Vec<u8>, String> {
     let mode = src[*pos + 4];
     let comp_len = u32::from_le_bytes(src[*pos + 5..*pos + 9].try_into().unwrap()) as usize;
     *pos += 9;
-    if *pos + comp_len > src.len() {
+    if orig_len > max_orig_len {
+        return Err("substream length exceeds block limit".into());
+    }
+    if pos.checked_add(comp_len).is_none_or(|e| e > src.len()) {
         return Err("truncated substream payload".into());
     }
     let slice = &src[*pos..*pos + comp_len];
     *pos += comp_len;
     match mode {
-        0 => Ok(slice.to_vec()),
+        0 => {
+            if slice.len() != orig_len {
+                return Err("raw substream length mismatch".into());
+            }
+            Ok(slice.to_vec())
+        }
         1 => rans8_decode(slice, orig_len),
         _ => Err("invalid substream mode".into()),
     }
@@ -1049,7 +1450,7 @@ fn find_best_match(
     }
 
     // 2. Check 4-way associative hash bucket for 4-byte matches across full 512 KiB window
-    if ip + 4 <= work.len() && best_len < 128 {
+    if ip + 4 <= work.len() && best_len < 32 {
         let h = hash4(work, ip, DEEP_HASH_BITS);
         let cur4 = read_u32_ne(work, ip);
         let slot = &buckets[h];
@@ -1115,23 +1516,37 @@ fn compress_deep_block(block: &[u8]) -> Vec<u8> {
     let mut extras: Vec<u8> = Vec::with_capacity(work.len() / 32);
     let mut off_bits = BitWriter::with_capacity(work.len() / 6);
 
-    let mut buckets = vec![[0u32; 4]; DEEP_BUCKETS]; // 256 KiB (fits in L2 cache)
+    std::thread_local! {
+        static DEEP_SCRATCH: std::cell::RefCell<Vec<[u32; 4]>> = std::cell::RefCell::new(Vec::new());
+    }
+    let mut buckets = DEEP_SCRATCH.with(|cell| {
+        let mut b = cell.borrow_mut().split_off(0);
+        if b.len() != DEEP_BUCKETS {
+            b.resize(DEEP_BUCKETS, [0u32; 4]);
+        } else {
+            b.fill([0u32; 4]);
+        }
+        b
+    });
     let mut rep = [1usize, 4usize, 8usize];
     let mut anchor = 0usize;
     let mut ip = 0usize;
     let limit = work.len().saturating_sub(4);
+    let mut misses: usize = 0;
 
     while ip < limit {
         let (mut best_dist, mut best_len, best_score) = find_best_match(work, ip, &buckets, &rep);
         insert_hash(&mut buckets, work, ip);
 
         if best_len < DEEP_MIN_MATCH {
-            ip += 1;
+            misses += 1;
+            ip += 1 + (misses >> 5).min(16);
             continue;
         }
+        misses = 0;
 
-        // Cost-scored lazy matching at `ip + 1`
-        if ip + 1 < limit && best_len < 64 {
+        // Cost-scored lazy matching at `ip + 1` (skip when current match is already >= 24 bytes)
+        if ip + 1 < limit && best_len < 24 {
             let (d2, l2, s2) = find_best_match(work, ip + 1, &buckets, &rep);
             if l2 >= DEEP_MIN_MATCH && s2 > best_score + 6 {
                 insert_hash(&mut buckets, work, ip + 1);
@@ -1196,6 +1611,7 @@ fn compress_deep_block(block: &[u8]) -> Vec<u8> {
     }
     literals.extend_from_slice(&work[anchor..]);
 
+    DEEP_SCRATCH.with(|cell| { *cell.borrow_mut() = buckets; });
     let raw_bits = off_bits.finish();
 
     let mut deep_out = Vec::with_capacity(block.len() / 2 + 64);
@@ -1234,17 +1650,18 @@ fn decompress_deep_block(src: &[u8], expected_len: usize) -> Result<Vec<u8>, Str
             Ok(body.to_vec())
         }
         2 => {
+            let max_sub = expected_len.saturating_add(64);
             let mut pos = 0;
-            let tokens = read_substream(body, &mut pos)?;
-            let literals = read_substream(body, &mut pos)?;
-            let off_codes = read_substream(body, &mut pos)?;
-            let extras = read_substream(body, &mut pos)?;
+            let tokens = read_substream(body, &mut pos, max_sub)?;
+            let literals = read_substream(body, &mut pos, max_sub)?;
+            let off_codes = read_substream(body, &mut pos, max_sub)?;
+            let extras = read_substream(body, &mut pos, max_sub)?;
             if pos + 4 > body.len() {
                 return Err("truncated off_bits length".into());
             }
             let bits_len = u32::from_le_bytes(body[pos..pos + 4].try_into().unwrap()) as usize;
             pos += 4;
-            if pos + bits_len > body.len() {
+            if pos.checked_add(bits_len).is_none_or(|e| e > body.len()) {
                 return Err("truncated off_bits payload".into());
             }
             let mut bit_reader = BitReader::new(&body[pos..pos + bits_len]);
@@ -1256,7 +1673,7 @@ fn decompress_deep_block(src: &[u8], expected_len: usize) -> Result<Vec<u8>, Str
             let mut ext_i = 0usize;
             let mut rep = [1usize, 4usize, 8usize];
 
-            let read_ext = |ext: &[u8], idx: &mut usize| -> Result<usize, String> {
+            let read_ext = |ext: &[u8], idx: &mut usize, cap: usize| -> Result<usize, String> {
                 let mut total = 0usize;
                 loop {
                     if *idx >= ext.len() {
@@ -1264,7 +1681,10 @@ fn decompress_deep_block(src: &[u8], expected_len: usize) -> Result<Vec<u8>, Str
                     }
                     let b = ext[*idx] as usize;
                     *idx += 1;
-                    total += b;
+                    total = total.checked_add(b).ok_or_else(|| "extra length overflow".to_string())?;
+                    if total > cap {
+                        return Err("extra length exceeds block limit".into());
+                    }
                     if b < 255 {
                         return Ok(total);
                     }
@@ -1275,9 +1695,11 @@ fn decompress_deep_block(src: &[u8], expected_len: usize) -> Result<Vec<u8>, Str
             for (ti, &tok) in tokens.iter().enumerate() {
                 let mut lit_len = (tok >> 4) as usize;
                 if lit_len == 15 {
-                    lit_len += read_ext(&extras, &mut ext_i)?;
+                    lit_len += read_ext(&extras, &mut ext_i, expected_len.saturating_sub(op))?;
                 }
-                if lit_i + lit_len > literals.len() || op + lit_len > expected_len {
+                if lit_i.checked_add(lit_len).is_none_or(|e| e > literals.len())
+                    || op.checked_add(lit_len).is_none_or(|e| e > expected_len)
+                {
                     return Err("truncated split literals".into());
                 }
                 out[op..op + lit_len].copy_from_slice(&literals[lit_i..lit_i + lit_len]);
@@ -1316,9 +1738,9 @@ fn decompress_deep_block(src: &[u8], expected_len: usize) -> Result<Vec<u8>, Str
                 }
                 let mut mlen = (tok & 0x0f) as usize + DEEP_MIN_MATCH;
                 if (tok & 0x0f) == 15 {
-                    mlen += read_ext(&extras, &mut ext_i)?;
+                    mlen += read_ext(&extras, &mut ext_i, expected_len.saturating_sub(op))?;
                 }
-                if op + mlen > expected_len {
+                if op.checked_add(mlen).is_none_or(|e| e > expected_len) {
                     return Err("split output exceeds expected length".into());
                 }
                 copy_match_fast(&mut out, op, dist, mlen);
@@ -1348,17 +1770,7 @@ pub fn compress_deep(src: &[u8]) -> Vec<u8> {
         return Vec::new();
     }
     let chunks: Vec<&[u8]> = src.chunks(DEEP_BLOCK_SIZE).collect();
-    let encoded_blocks: Vec<Vec<u8>> = if chunks.len() >= 2 {
-        std::thread::scope(|s| {
-            let handles: Vec<_> = chunks
-                .iter()
-                .map(|ch| s.spawn(move || compress_deep_block(ch)))
-                .collect();
-            handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
-        })
-    } else {
-        chunks.iter().map(|ch| compress_deep_block(ch)).collect()
-    };
+    let encoded_blocks: Vec<Vec<u8>> = parallel_map_bounded(&chunks, |&ch| compress_deep_block(ch));
 
     let total_payload: usize = encoded_blocks.iter().map(|b| 8 + b.len()).sum();
     let mut out = Vec::with_capacity(4 + total_payload);
@@ -1380,8 +1792,13 @@ pub fn decompress_deep(src: &[u8], expected_len: usize) -> Result<Vec<u8>, Strin
         return Err("truncated deep container".into());
     }
     let num_blocks = u32::from_le_bytes(src[0..4].try_into().unwrap()) as usize;
+    let max_blocks = src.len().saturating_sub(4) / 8;
+    if num_blocks > max_blocks {
+        return Err("corrupt deep container block count".into());
+    }
     let mut pos = 4usize;
     let mut descriptors = Vec::with_capacity(num_blocks);
+    let mut total_orig = 0usize;
     for _ in 0..num_blocks {
         if pos + 8 > src.len() {
             return Err("truncated deep block descriptor".into());
@@ -1389,24 +1806,21 @@ pub fn decompress_deep(src: &[u8], expected_len: usize) -> Result<Vec<u8>, Strin
         let orig = u32::from_le_bytes(src[pos..pos + 4].try_into().unwrap()) as usize;
         let comp = u32::from_le_bytes(src[pos + 4..pos + 8].try_into().unwrap()) as usize;
         pos += 8;
-        if pos + comp > src.len() {
+        if pos.checked_add(comp).is_none_or(|e| e > src.len()) {
             return Err("truncated deep block slice".into());
+        }
+        total_orig = total_orig.checked_add(orig).ok_or_else(|| "deep total length overflow".to_string())?;
+        if total_orig > expected_len {
+            return Err("deep container exceeds expected length".into());
         }
         descriptors.push((orig, &src[pos..pos + comp]));
         pos += comp;
     }
+    if total_orig != expected_len {
+        return Err("deep container total length mismatch".into());
+    }
 
-    let decoded_blocks: Vec<Result<Vec<u8>, String>> = if descriptors.len() >= 2 {
-        std::thread::scope(|s| {
-            let handles: Vec<_> = descriptors
-                .iter()
-                .map(|&(orig, slice)| s.spawn(move || decompress_deep_block(slice, orig)))
-                .collect();
-            handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("worker panic".into()))).collect()
-        })
-    } else {
-        descriptors.iter().map(|&(orig, slice)| decompress_deep_block(slice, orig)).collect()
-    };
+    let decoded_blocks: Vec<Result<Vec<u8>, String>> = parallel_map_bounded(&descriptors, |&(orig, slice)| decompress_deep_block(slice, orig));
 
     let mut out = Vec::with_capacity(expected_len);
     for res in decoded_blocks {
@@ -1482,11 +1896,29 @@ pub fn decode_kcas(data: &[u8]) -> Result<Vec<u8>, String> {
         return Err(format!("unsupported KCAS version {ver}"));
     }
     let flags = u32::from_le_bytes(data[8..12].try_into().unwrap());
-    let orig_len = u64::from_le_bytes(data[12..20].try_into().unwrap()) as usize;
+    if flags & !CODEC_MASK != 0 {
+        return Err(format!("unsupported KCAS flags {flags:#x}"));
+    }
+    let orig_len_u64 = u64::from_le_bytes(data[12..20].try_into().unwrap());
+    let orig_len = usize::try_from(orig_len_u64).map_err(|_| "KCAS length overflow".to_string())?;
     let expected_hash = u64::from_le_bytes(data[20..28].try_into().unwrap());
     let body = &data[HEADER_LEN..];
 
-    let raw = match flags & CODEC_MASK {
+    let codec = flags & CODEC_MASK;
+    if codec == CODEC_RAW && orig_len != body.len() {
+        return Err(format!("KCAS raw length mismatch: {} vs {orig_len}", body.len()));
+    }
+    // KAON-DEEP can compress zero-filled 512 KiB blocks to ~100 bytes (>5000x ratio),
+    // so keep a generous ratio floor + hard 1 GiB cap to guard against corrupt headers.
+    const MAX_KCAS_DECOMPRESSED: usize = 1024 * 1024 * 1024;
+    if codec != CODEC_RAW
+        && (orig_len > MAX_KCAS_DECOMPRESSED
+            || orig_len > body.len().saturating_mul(16 * 1024).max(16 * 1024 * 1024))
+    {
+        return Err("KCAS decompressed length exceeds safety bound".into());
+    }
+
+    let raw = match codec {
         CODEC_RAW => body.to_vec(),
         CODEC_LZ => decompress_lz(body, orig_len)?,
         CODEC_DEEP => decompress_deep(body, orig_len)?,
@@ -1511,6 +1943,12 @@ const EXECUTABLE: u32 = 1 << 31;
 /// Where a file of a bundle is.
 fn place(build_dir: &str, rel: &str) -> String {
     if Path::new(rel).is_absolute() { rel.to_string() } else { format!("{build_dir}/{rel}") }
+}
+
+fn temp_path(dst: &str) -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{dst}.tmp.{}.{seq}", std::process::id())
 }
 
 pub struct CasStore {
@@ -1552,7 +1990,12 @@ impl CasStore {
     }
 
     fn blob_path(&self, key: &str) -> String {
-        format!("{}/{}/{key}.kcas", self.dir, &key[..2])
+        let shard = if key.len() >= 2 && key.is_char_boundary(2) {
+            &key[..2]
+        } else {
+            "00"
+        };
+        format!("{}/{shard}/{key}.kcas", self.dir)
     }
 
     /// `files` have what was read from those in `build_dir`.
@@ -1567,13 +2010,17 @@ impl CasStore {
             raw.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
             raw.extend_from_slice(bytes);
         }
+        if self.compress && raw.len() >= FASTCDC_MAX {
+            let _ = self.put_chunked(key, &raw)?;
+            return Ok(());
+        }
         let encoded = encode_kcas(&raw, self.compress);
         let dst = self.blob_path(key);
         let parent = dirname(&dst);
         if !parent.is_empty() {
             let _ = mkdir(parent);
         }
-        let tmp = format!("{dst}.tmp.{}", std::process::id());
+        let tmp = temp_path(&dst);
         fs::write(&tmp, &encoded).map_err(|e| format!("CAS write {tmp}: {e}"))?;
         let _ = fs::rename(&tmp, &dst);
         let _ = fs::remove_file(&tmp);
@@ -1584,31 +2031,44 @@ impl CasStore {
         let path = self.blob_path(key);
         let data = fs::read(&path).ok()?;
         let raw = decode_kcas(&data).ok()?;
+        let raw = if raw.starts_with(b"KCDC1\0\0\0") {
+            self.get_chunked(key)?
+        } else {
+            raw
+        };
         if raw.len() < 4 {
             return None;
         }
         let count = u32::from_le_bytes(raw[0..4].try_into().ok()?) as usize;
         let mut pos = 4usize;
-        let mut restored = HashMap::with_capacity(count);
+        if count > (raw.len() - pos) / 12 {
+            return None;
+        }
+        let mut restored = HashMap::with_capacity(count.min(4096));
         for _ in 0..count {
-            if pos + 4 > raw.len() {
+            let head_end = pos.checked_add(4)?;
+            if head_end > raw.len() {
                 return None;
             }
-            let head = u32::from_le_bytes(raw[pos..pos + 4].try_into().ok()?);
+            let head = u32::from_le_bytes(raw[pos..head_end].try_into().ok()?);
             let (rlen, executable) = ((head & !EXECUTABLE) as usize, head & EXECUTABLE != 0);
-            pos += 4;
-            if pos + rlen + 8 > raw.len() {
+            pos = head_end;
+            let rel_end = pos.checked_add(rlen)?;
+            let blen_end = rel_end.checked_add(8)?;
+            if blen_end > raw.len() {
                 return None;
             }
-            let rel = std::str::from_utf8(&raw[pos..pos + rlen]).ok()?;
-            pos += rlen;
-            let blen = u64::from_le_bytes(raw[pos..pos + 8].try_into().ok()?) as usize;
-            pos += 8;
-            if pos + blen > raw.len() {
+            let rel = std::str::from_utf8(&raw[pos..rel_end]).ok()?;
+            pos = rel_end;
+            let blen_u64 = u64::from_le_bytes(raw[pos..blen_end].try_into().ok()?);
+            let blen = usize::try_from(blen_u64).ok()?;
+            pos = blen_end;
+            let data_end = pos.checked_add(blen)?;
+            if data_end > raw.len() {
                 return None;
             }
-            let bytes = &raw[pos..pos + blen];
-            pos += blen;
+            let bytes = &raw[pos..data_end];
+            pos = data_end;
 
             let full = place(build_dir, rel);
             let parent = dirname(&full);
@@ -1621,11 +2081,273 @@ impl CasStore {
         }
         Some(restored)
     }
+
+    /// Stores `data` using FastCDC content-defined chunking + KCAS v3 per-chunk compression.
+    /// Identical chunks across shifted builds, PCHs, or archives are written once and shared.
+    pub fn put_chunked(&self, manifest_key: &str, data: &[u8]) -> Result<ChunkedPutStats, String> {
+        let chunks = fastcdc_chunk(data);
+        let mut new_chunks = 0usize;
+        let mut reused_chunks = 0usize;
+        let mut stored_bytes = 0usize;
+
+        let mut manifest = Vec::with_capacity(20 + chunks.len() * 12);
+        manifest.extend_from_slice(b"KCDC1\0\0\0");
+        manifest.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        manifest.extend_from_slice(&(chunks.len() as u32).to_le_bytes());
+
+        for c in &chunks {
+            let chunk_key = format!("cdc_{:016x}_{:08x}", c.hash, c.len);
+            let chunk_path = self.blob_path(&chunk_key);
+            if Path::new(&chunk_path).is_file() {
+                reused_chunks += 1;
+            } else {
+                let encoded = encode_kcas_profile(&data[c.offset..c.offset + c.len], CompressionProfile::Auto);
+                stored_bytes += encoded.len();
+                let parent = dirname(&chunk_path);
+                if !parent.is_empty() {
+                    mkdir(parent)?;
+                }
+                let tmp = temp_path(&chunk_path);
+                fs::write(&tmp, &encoded).map_err(|e| format!("write {tmp}: {e}"))?;
+                let _ = fs::rename(&tmp, &chunk_path);
+                let _ = fs::remove_file(&tmp);
+                new_chunks += 1;
+            }
+            manifest.extend_from_slice(&c.hash.to_le_bytes());
+            manifest.extend_from_slice(&(c.len as u32).to_le_bytes());
+        }
+
+        let mpath = self.blob_path(manifest_key);
+        let mparent = dirname(&mpath);
+        if !mparent.is_empty() {
+            mkdir(mparent)?;
+        }
+        let m_enc = encode_kcas_profile(&manifest, CompressionProfile::Fast);
+        stored_bytes += m_enc.len();
+        let mtmp = temp_path(&mpath);
+        fs::write(&mtmp, &m_enc).map_err(|e| format!("write {mtmp}: {e}"))?;
+        let _ = fs::rename(&mtmp, &mpath);
+        let _ = fs::remove_file(&mtmp);
+
+        Ok(ChunkedPutStats {
+            total_bytes: data.len(),
+            chunks: chunks.len(),
+            new_chunks,
+            reused_chunks,
+            stored_bytes,
+        })
+    }
+
+    /// Reassembles a FastCDC chunked artifact stored by [`CasStore::put_chunked`], verifying
+    /// every chunk's 64-bit hash and total byte length.
+    pub fn get_chunked(&self, manifest_key: &str) -> Option<Vec<u8>> {
+        let mdata = fs::read(self.blob_path(manifest_key)).ok()?;
+        let manifest = decode_kcas(&mdata).ok()?;
+        if manifest.len() < 20 || &manifest[0..8] != b"KCDC1\0\0\0" {
+            return None;
+        }
+        let orig_len = usize::try_from(u64::from_le_bytes(manifest[8..16].try_into().ok()?)).ok()?;
+        let count = u32::from_le_bytes(manifest[16..20].try_into().ok()?) as usize;
+        if manifest.len() != 20usize.checked_add(count.checked_mul(12)?)? {
+            return None;
+        }
+        let mut expected_total = 0usize;
+        let mut out = Vec::with_capacity(orig_len.min(64 * 1024 * 1024));
+        for i in 0..count {
+            let base = 20usize.checked_add(i.checked_mul(12)?)?;
+            let h = u64::from_le_bytes(manifest[base..base + 8].try_into().ok()?);
+            let len = u32::from_le_bytes(manifest[base + 8..base + 12].try_into().ok()?) as usize;
+            expected_total = expected_total.checked_add(len)?;
+            if expected_total > orig_len {
+                return None;
+            }
+            let chunk_key = format!("cdc_{h:016x}_{len:08x}");
+            let cdata = fs::read(self.blob_path(&chunk_key)).ok()?;
+            let raw = decode_kcas(&cdata).ok()?;
+            if raw.len() != len || khash64(&raw) != h {
+                return None;
+            }
+            out.extend_from_slice(&raw);
+        }
+        if out.len() != orig_len {
+            return None;
+        }
+        Some(out)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FastCDC Content-Defined Chunking (Normalized Gear Rolling Hash)
+// ---------------------------------------------------------------------------
+
+pub const FASTCDC_MIN: usize = 4 * 1024;
+pub const FASTCDC_AVG: usize = 16 * 1024;
+pub const FASTCDC_MAX: usize = 64 * 1024;
+
+// Normalized chunking masks: stricter (15-bit) before avg, relaxed (13-bit) after avg
+// to tighten chunk-size variance while preserving shift invariance.
+const FASTCDC_MASK_S: u64 = 0x0000_D903_0353_0000; // 15 set bits
+const FASTCDC_MASK_L: u64 = 0x0000_D900_0353_0000; // 13 set bits
+
+const fn build_gear_table() -> [u64; 256] {
+    let mut lut = [0u64; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut z = (i as u64).wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        lut[i] = z ^ (z >> 31);
+        i += 1;
+    }
+    lut
+}
+
+static FASTCDC_GEAR: [u64; 256] = build_gear_table();
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FastCdcChunk {
+    pub offset: usize,
+    pub len: usize,
+    pub hash: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChunkedPutStats {
+    pub total_bytes: usize,
+    pub chunks: usize,
+    pub new_chunks: usize,
+    pub reused_chunks: usize,
+    pub stored_bytes: usize,
+}
+
+/// Splits `data` into content-defined chunks using Normalized FastCDC (Gear rolling hash).
+/// Inserting or deleting bytes at the start of a large file only changes the local chunk boundary;
+/// downstream chunk hashes remain identical for sub-file CAS deduplication.
+pub fn fastcdc_chunk(data: &[u8]) -> Vec<FastCdcChunk> {
+    if data.is_empty() {
+        return Vec::new();
+    }
+    let mut chunks = Vec::with_capacity((data.len() / FASTCDC_AVG) + 1);
+    let mut pos = 0usize;
+    let total = data.len();
+
+    while pos < total {
+        let rem = total - pos;
+        let len = if rem <= FASTCDC_MIN {
+            rem
+        } else {
+            let max_end = rem.min(FASTCDC_MAX);
+            let norm_end = rem.min(FASTCDC_AVG);
+            let slice = &data[pos..pos + max_end];
+            let mut fp = 0u64;
+            let mut i = FASTCDC_MIN;
+            let mut cut = max_end;
+
+            // 4x unrolled Normalized FastCDC Gear loop for multi-GiB/s throughput
+            while i + 4 <= norm_end {
+                let b0 = slice[i] as usize;
+                let b1 = slice[i + 1] as usize;
+                let b2 = slice[i + 2] as usize;
+                let b3 = slice[i + 3] as usize;
+                fp = (fp << 1).wrapping_add(FASTCDC_GEAR[b0]);
+                if (fp & FASTCDC_MASK_S) == 0 { cut = i + 1; break; }
+                fp = (fp << 1).wrapping_add(FASTCDC_GEAR[b1]);
+                if (fp & FASTCDC_MASK_S) == 0 { cut = i + 2; break; }
+                fp = (fp << 1).wrapping_add(FASTCDC_GEAR[b2]);
+                if (fp & FASTCDC_MASK_S) == 0 { cut = i + 3; break; }
+                fp = (fp << 1).wrapping_add(FASTCDC_GEAR[b3]);
+                if (fp & FASTCDC_MASK_S) == 0 { cut = i + 4; break; }
+                i += 4;
+            }
+            if cut == max_end {
+                while i < norm_end {
+                    fp = (fp << 1).wrapping_add(FASTCDC_GEAR[slice[i] as usize]);
+                    if (fp & FASTCDC_MASK_S) == 0 { cut = i + 1; break; }
+                    i += 1;
+                }
+            }
+            if cut == max_end {
+                while i + 4 <= max_end {
+                    let b0 = slice[i] as usize;
+                    let b1 = slice[i + 1] as usize;
+                    let b2 = slice[i + 2] as usize;
+                    let b3 = slice[i + 3] as usize;
+                    fp = (fp << 1).wrapping_add(FASTCDC_GEAR[b0]);
+                    if (fp & FASTCDC_MASK_L) == 0 { cut = i + 1; break; }
+                    fp = (fp << 1).wrapping_add(FASTCDC_GEAR[b1]);
+                    if (fp & FASTCDC_MASK_L) == 0 { cut = i + 2; break; }
+                    fp = (fp << 1).wrapping_add(FASTCDC_GEAR[b2]);
+                    if (fp & FASTCDC_MASK_L) == 0 { cut = i + 3; break; }
+                    fp = (fp << 1).wrapping_add(FASTCDC_GEAR[b3]);
+                    if (fp & FASTCDC_MASK_L) == 0 { cut = i + 4; break; }
+                    i += 4;
+                }
+            }
+            if cut == max_end {
+                while i < max_end {
+                    fp = (fp << 1).wrapping_add(FASTCDC_GEAR[slice[i] as usize]);
+                    if (fp & FASTCDC_MASK_L) == 0 { cut = i + 1; break; }
+                    i += 1;
+                }
+            }
+            cut
+        };
+
+        let hash = khash64(&data[pos..pos + len]);
+        chunks.push(FastCdcChunk { offset: pos, len, hash });
+        pos += len;
+    }
+    chunks
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fastcdc_shift_invariance_and_chunked_cas_dedup() {
+        let mut buf = Vec::with_capacity(200 * 1024);
+        let mut x: u64 = 0xCAFE_BABE_1234_5678;
+        for _ in 0..(200 * 1024) {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            buf.push((x >> 56) as u8);
+        }
+        let c1 = fastcdc_chunk(&buf);
+        assert!(c1.len() >= 4);
+        let covered: usize = c1.iter().map(|c| c.len).sum();
+        assert_eq!(covered, buf.len());
+
+        // Prepend 137 bytes (shift every subsequent byte offset): FastCDC must resynchronize.
+        let mut shifted = vec![0xA5u8; 137];
+        shifted.extend_from_slice(&buf);
+        let c2 = fastcdc_chunk(&shifted);
+        let h1: std::collections::HashSet<u64> = c1.iter().map(|c| c.hash).collect();
+        let shared = c2.iter().filter(|c| h1.contains(&c.hash)).count();
+        assert!(
+            shared * 2 >= c1.len(),
+            "FastCDC shift-invariance too low: {shared}/{} chunks reused",
+            c1.len()
+        );
+
+        let dir = crate::util::slashes(
+            &std::env::temp_dir()
+                .join(format!("kaon-fastcdc-test-{}", std::process::id()))
+                .to_string_lossy(),
+        );
+        let _ = fs::remove_dir_all(&dir);
+        let store = CasStore::new(dir.clone(), true);
+        let s1 = store.put_chunked("artifact_v1", &buf).unwrap();
+        assert_eq!(s1.new_chunks, c1.len());
+        assert_eq!(s1.reused_chunks, 0);
+        assert_eq!(store.get_chunked("artifact_v1").unwrap(), buf);
+
+        let s2 = store.put_chunked("artifact_v2", &shifted).unwrap();
+        assert!(s2.reused_chunks >= shared, "expected chunk dedup reuse");
+        assert_eq!(store.get_chunked("artifact_v2").unwrap(), shifted);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn kcas_roundtrip_compressible_and_incompressible() {
@@ -1726,5 +2448,49 @@ mod tests {
         assert!(is_executable(&format!("{build}/app")));
         assert!(WINDOWS || !is_executable(&format!("{build}/a.o")));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kcas_deep_zero_filled_512k_roundtrip() {
+        let zeros = vec![0u8; 512 * 1024];
+        let enc = encode_kcas_profile(&zeros, CompressionProfile::Deep);
+        assert!(enc.len() < 1024, "expected extreme compression of zeros, got {}", enc.len());
+        let dec = decode_kcas(&enc).unwrap();
+        assert_eq!(dec, zeros);
+    }
+
+    #[test]
+    fn rans8_rejects_tag1_freq_4096() {
+        // tag=1, unique=1, sym=0, freq=4096 (would overflow 12-bit field into rem) + 32 bytes states
+        let mut bad = vec![1u8, 1, 0, 0, 0x00, 0x10];
+        bad.extend_from_slice(&[0u8; 32]);
+        assert!(rans8_decode(&bad, 16).is_err());
+    }
+
+    #[test]
+    fn blob_path_handles_short_and_non_ascii_keys() {
+        let store = CasStore::new("store".into(), false);
+        assert_eq!(store.blob_path(""), "store/00/.kcas");
+        assert_eq!(store.blob_path("a"), "store/00/a.kcas");
+        assert_eq!(store.blob_path("é"), "store/é/é.kcas");
+        assert_eq!(store.blob_path("😀x"), "store/00/😀x.kcas");
+        assert_eq!(store.blob_path("abcd"), "store/ab/abcd.kcas");
+    }
+
+    #[test]
+    fn parallel_map_bounded_panic_safety() {
+        let items: Vec<usize> = (0..16).collect();
+        let res = std::panic::catch_unwind(|| {
+            parallel_map_bounded(&items, |&x| {
+                if x == 7 {
+                    panic!("boom");
+                }
+                x * 2
+            })
+        });
+        assert!(res.is_err());
+        // Pool must remain usable and deadlock-free after a panic.
+        let out = parallel_map_bounded(&items, |&x| x + 1);
+        assert_eq!(out, (1..=16).collect::<Vec<_>>());
     }
 }

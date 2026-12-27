@@ -9,10 +9,34 @@ struct Project {
     dir: PathBuf,
 }
 
+fn clear_readonly(path: &Path) {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+        if meta.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(path) {
+                for entry in entries.flatten() {
+                    clear_readonly(&entry.path());
+                }
+            }
+        }
+    }
+}
+
 impl Project {
     fn new(name: &str, files: &[(&str, &str)]) -> Self {
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-        let _ = std::fs::remove_dir_all(&dir);
+        let mut dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+        if dir.exists() {
+            clear_readonly(&dir);
+            // Windows doesn't remove a folder that another program has open, such as one that watches git repositories.
+            // What is left of an earlier run would then get into this one.
+            if std::fs::remove_dir_all(&dir).is_err() && dir.exists() {
+                dir.set_file_name(format!("{name} {}", std::process::id()));
+            }
+        }
         let p = Project { dir };
         for (f, text) in files {
             p.write(f, text);
@@ -64,6 +88,477 @@ fn can_build() -> bool {
     ok
 }
 
+#[test]
+fn xclang_by_default() {
+    if !can_build() {
+        return;
+    }
+    // Any Clang does as the tree: what matters is that it is used by its path, and not as a name from PATH.
+    let exe = |n: &str| format!("{n}{}", std::env::consts::EXE_SUFFIX);
+    let path = std::env::var_os("PATH").unwrap();
+    let Some(bin) = std::env::split_paths(&path)
+        .find(|d| d.ends_with("bin") && d.join(exe("clang")).is_file() && d.join(exe("clang++")).is_file())
+    else {
+        eprintln!("skipped: clang isn't in a folder named bin");
+        return;
+    };
+    let root = bin.parent().unwrap().to_str().unwrap();
+    let p = Project::new(
+        "xclang_by_default",
+        &[
+            (
+                "kaon.build",
+                "project('x', 'c', 'cpp')\nl = static_library('l', 'l.c')\ntest('t', executable('app', 'main.cpp', link_with: l))\n",
+            ),
+            ("l.c", "int l(void) { return 0; }\n"),
+            ("main.cpp", "extern \"C\" int l(void);\nint main() { return l(); }\n"),
+        ],
+    );
+    let dir = bin.to_str().unwrap().replace('\\', "/");
+    let out = p.ok_env(&["setup", "build"], &[("XCLANG_ROOT", root), ("CC", ""), ("CXX", "")]);
+    assert!(out.contains(&format!("C compiler: {dir}/clang")), "{out}");
+    assert!(out.contains(&format!("C++ compiler: {dir}/clang++")), "{out}");
+    p.ok_env(&["test", "-C", "build"], &[("XCLANG_ROOT", root), ("CC", ""), ("CXX", "")]);
+
+    // The environment goes first.
+    let out = p.ok_env(&["setup", "given"], &[("XCLANG_ROOT", root)]);
+    assert!(out.contains("C compiler: clang (") && out.contains("C++ compiler: clang++ ("), "{out}");
+
+    // If the tree has no compiler, there are the usual names.
+    let empty = p.dir.join("empty");
+    std::fs::create_dir_all(empty.join("bin")).unwrap();
+    let env = [("XCLANG_ROOT", empty.to_str().unwrap()), ("CC", ""), ("CXX", "")];
+    let out = p.ok_env(&["setup", "usual"], &env);
+    assert!(out.contains("C compiler: ") && !out.contains(&format!("compiler: {dir}/")), "{out}");
+}
+
+/// Whether there is an xclang, with the libraries of all its targets.
+fn has_xclang() -> bool {
+    let ok = kaon(Path::new("."), &["toolchain", "info"], &[]).1.contains("x86_64-unknown-linux-musl");
+    if !ok {
+        eprintln!("skipped: needs xclang");
+    }
+    ok
+}
+
+#[test]
+fn import_std() {
+    if !can_build() || !has_xclang() {
+        return;
+    }
+    let p = Project::new(
+        "import_std",
+        &[
+            (
+                "kaon.build",
+                "project('s', 'cpp', default_options: ['cpp_std=c++23'])\na = static_library('a', 'a.cpp', cpp_args: '-DA=1')\n\
+                 test('t', executable('app', 'main.cpp', 'm.cppm', link_with: a))\n",
+            ),
+            ("a.cpp", "import std.compat;\nstd::string a() { return std::format(\"{}\", strlen(\"abc\") + A); }\n"),
+            ("m.cppm", "export module m;\nimport std;\nexport std::string m() { return \"m\"; }\n"),
+            (
+                "main.cpp",
+                "import std;\nimport m;\nstd::string a();\nint main() { std::println(\"said {}{}\", m(), a()); }\n",
+            ),
+        ],
+    );
+    p.ok(&["setup", "build"]);
+    // Both targets use the same module, as only their own defines are different.
+    assert_eq!(std::fs::read_dir(p.dir.join("build/kaon-std")).unwrap().count(), 2);
+    let out = p.ok(&["test", "-C", "build", "-v"]);
+    assert!(out.contains("said m4"), "{out}");
+    assert!(p.ok(&["compile", "-C", "build"]).contains("no work to do"));
+}
+
+#[test]
+fn xclang_target() {
+    if !can_build() || !has_xclang() {
+        return;
+    }
+    let p = Project::new(
+        "xclang_target",
+        &[
+            (
+                "kaon.build",
+                "project('t', 'c')\nassert(meson.is_cross_build() and host_machine.system() == 'linux')\n\
+                 assert(host_machine.cpu_family() == 'aarch64')\n\
+                 executable('app', 'main.c', link_with: library('l', 'l.c'))\n",
+            ),
+            ("main.c", "int l(void);\nint main(void) { return l(); }\n"),
+            ("l.c", "int l(void) { return 0; }\n"),
+        ],
+    );
+    let options = ["-Db_target=aarch64-unknown-linux-musl", "-Db_lto=true", "-Db_symbols=true"];
+    // What is meant for this machine must not get into a build for another one.
+    p.ok_env(&[&["setup", "build"], &options[..]].concat(), &[("CFLAGS", "--no-such-argument")]);
+    p.ok(&["compile", "-C", "build"]);
+    let elf = std::fs::read(p.dir.join("build/app")).unwrap();
+    assert!(elf.starts_with(b"\x7fELF") && elf[18] == 0xb7, "not for ARM64");
+    assert!(p.dir.join("build/app.gsym").exists());
+    assert!(p.dir.join("build/libl.a").exists());
+    assert!(p.dir.join("build/kaon-private/thinlto").exists());
+
+    let (ok, out) = p.kaon(&["setup", "other", "-Db_target=mips-none-elf"], &[]);
+    assert!(!ok && out.contains("doesn't have the target `mips-none-elf`"), "{out}");
+}
+
+#[test]
+fn stdlib_platform() {
+    if !can_build() || !has_xclang() {
+        return;
+    }
+    let p = Project::new(
+        "stdlib_platform",
+        &[
+            (
+                "kaon.build",
+                "project('sp', 'cpp', default_options: ['cpp_std=c++23'])\nexecutable('app', 'main.cpp')\n",
+            ),
+            ("main.cpp", "import std;\nint main() { std::println(\"hi\"); }\n"),
+        ],
+    );
+    // On MinGW with -stdlib=platform, xclang's libc++ modules are not used, so import std gives a clear error.
+    let (ok, out) = p.kaon(&["setup", "build", "-Db_stdlib=platform"], &[]);
+    assert!(
+        !ok && out.contains("has no modules that Kaon knows"),
+        "expected clear error for import std with -stdlib=platform, got: {out}"
+    );
+}
+
+#[test]
+fn unavailable_sanitizers() {
+    if !can_build() || !has_xclang() {
+        return;
+    }
+    let p = Project::new(
+        "unavailable_sanitizers",
+        &[
+            ("kaon.build", "project('san', 'c')\nexecutable('app', 'main.c')\n"),
+            ("main.c", "int main(void) { return 0; }\n"),
+        ],
+    );
+    let (ok, out) = p.kaon(&["setup", "build", "-Db_target=x86_64-w64-mingw32", "-Db_sanitize=thread"], &[]);
+    assert!(!ok, "expected error for thread sanitizer on MinGW, got: {out}");
+    assert!(
+        out.contains("doesn't have sanitizer `thread`") && out.contains("address") && out.contains("undefined"),
+        "unexpected error: {out}"
+    );
+}
+
+#[test]
+fn first_import_std_reconfigures() {
+    if !can_build() || !has_xclang() {
+        return;
+    }
+    let p = Project::new(
+        "first_import_std_reconfigures",
+        &[
+            (
+                "kaon.build",
+                "project('s', 'cpp', default_options: ['cpp_std=c++23'])\ntest('t', executable('app', 'main.cpp'))\n",
+            ),
+            ("main.cpp", "#include <stdio.h>\nint main() { puts(\"plain\"); }\n"),
+        ],
+    );
+    p.ok(&["setup", "build"]);
+    p.ok(&["compile", "-C", "build"]);
+    // An ordinary edit must NOT reconfigure.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    p.write("main.cpp", "#include <stdio.h>\nint main() { puts(\"edited\"); }\n");
+    let out = p.ok(&["compile", "-C", "build"]);
+    assert!(!out.contains("Configuring again"), "ordinary edit reconfigured: {out}");
+    // Adding the first `import std;` must reconfigure and build cleanly.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    p.write("main.cpp", "import std;\nint main() { std::println(\"now_std\"); }\n");
+    let out = p.ok(&["compile", "-C", "build"]);
+    assert!(out.contains("Configuring again"), "expected reconfigure on first import std: {out}");
+    let out = p.ok(&["test", "-C", "build", "-v"]);
+    assert!(out.contains("now_std"), "{out}");
+}
+
+#[test]
+fn sanitizers_ubsan_tsan_lsan() {
+    if !can_build() || !has_xclang() {
+        return;
+    }
+    // 1. UBSan on Windows (MinGW x64)
+    let p = Project::new(
+        "sanitizers_ubsan",
+        &[
+            ("kaon.build", "project('ub', 'c')\nexecutable('app', 'main.c')\n"),
+            ("main.c", "#include <limits.h>\nint add(int a, int b) { return a + b; }\nint main(void) { volatile int x = INT_MAX; return add(x, 1) > 0 ? 0 : 1; }\n"),
+        ],
+    );
+    p.ok(&["setup", "build", "-Db_sanitize=undefined"]);
+    p.ok(&["compile", "-C", "build"]);
+    let exe = p.dir.join(format!("build/app{}", std::env::consts::EXE_SUFFIX));
+    let out = std::process::Command::new(&exe).output().unwrap();
+    let combined = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(combined.contains("runtime error"), "expected UBSan error, got: {combined}");
+
+    // 2. TSan and LSan in WSL (x86_64-unknown-linux-gnu)
+    if !has_wsl() {
+        return;
+    }
+    let pt = Project::new(
+        "sanitizers_tsan",
+        &[
+            ("kaon.build", "project('ts', 'c')\nexecutable('app', 'main.c', link_args: ['-lpthread'])\n"),
+            ("main.c", "#include <pthread.h>\nint shared = 0;\nvoid *f(void *p) { (void)p; shared++; return 0; }\nint main(void) { pthread_t t; pthread_create(&t, 0, f, 0); shared++; pthread_join(t, 0); return 0; }\n"),
+        ],
+    );
+    pt.ok(&["setup", "build", "-Db_target=x86_64-unknown-linux-gnu", "-Db_sanitize=thread"]);
+    pt.ok(&["compile", "-C", "build"]);
+    let out = run_in_wsl(&pt.dir.join("build/app"), &[]);
+    assert!(out.contains("ThreadSanitizer: data race"), "expected TSan error, got: {out}");
+
+    let pl = Project::new(
+        "sanitizers_lsan",
+        &[
+            ("kaon.build", "project('ls', 'c')\nexecutable('app', 'main.c')\n"),
+            ("main.c", "#include <stdlib.h>\nvoid *leak(void) { return malloc(64); }\nint main(void) { return leak() != 0 ? 0 : 1; }\n"),
+        ],
+    );
+    pl.ok(&["setup", "build", "-Db_target=x86_64-unknown-linux-gnu", "-Db_sanitize=leak"]);
+    pl.ok(&["compile", "-C", "build"]);
+    let out = run_in_wsl(&pl.dir.join("build/app"), &[]);
+    assert!(out.contains("detected memory leaks"), "expected LSan error, got: {out}");
+}
+
+#[test]
+fn libfuzzer_finds_bug() {
+    if !can_build() || !has_xclang() || !has_wsl() {
+        return;
+    }
+    let p = Project::new(
+        "libfuzzer_finds_bug",
+        &[
+            (
+                "kaon.build",
+                "project('fuzz', 'cpp')\n\
+                 executable('fuzz', 'fuzz.cpp', cpp_args: ['-fsanitize=fuzzer-no-link'], link_args: ['-fsanitize=fuzzer'])\n",
+            ),
+            (
+                "fuzz.cpp",
+                "#include <cstdint>\n#include <cstddef>\n\
+                 extern \"C\" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {\n\
+                   if (size >= 3 && data[0] == 'B' && data[1] == 'U' && data[2] == 'G') __builtin_trap();\n\
+                   return 0;\n\
+                 }\n",
+            ),
+        ],
+    );
+    p.ok(&["setup", "build", "-Db_target=x86_64-unknown-linux-gnu"]);
+    p.ok(&["compile", "-C", "build"]);
+    let out = run_in_wsl(&p.dir.join("build/fuzz"), &["-runs=50000"]);
+    assert!(out.contains("ERROR: libFuzzer"), "expected libFuzzer to find bug, got: {out}");
+}
+
+fn has_wsl() -> bool {
+    let ok = std::process::Command::new("wsl")
+        .args(["true"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !ok {
+        eprintln!("skipped: needs WSL");
+    }
+    ok
+}
+
+fn run_in_wsl(exe: &Path, args: &[&str]) -> String {
+    let win = exe.to_string_lossy().replace('\\', "/");
+    let wsl_path = if let Some((drive, rest)) = win.split_once(':') {
+        format!("/mnt/{}{}", drive.to_ascii_lowercase(), rest)
+    } else {
+        win
+    };
+    let mut cmd = std::process::Command::new("wsl");
+    cmd.arg(&wsl_path).args(args);
+    let out = cmd.output().unwrap();
+    format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+}
+
+#[test]
+fn pgo_generate_use_and_auto() {
+    if !can_build() || !has_xclang() {
+        return;
+    }
+    let p = Project::new(
+        "pgo_generate_use_and_auto",
+        &[
+            (
+                "kaon.build",
+                "project('pgo', 'c', default_options: ['buildtype=release'])\n\
+                 app = executable('app', 'main.c')\n\
+                 test('run', app)\n",
+            ),
+            (
+                "main.c",
+                "__attribute__((noinline)) static int hot_static(int n) {\n\
+                   int s = 0;\n\
+                   for (int i = 0; i < n; i++) s += i;\n\
+                   return s;\n\
+                 }\n\
+                 int main(void) { return hot_static(1000) > 0 ? 0 : 1; }\n",
+            ),
+        ],
+    );
+    let pgo_dir = p.dir.join("profiles");
+    let pgo_arg = format!("-Db_pgo_dir={}", pgo_dir.to_string_lossy().replace('\\', "/"));
+
+    // 1. `use` with no profiles fails clearly.
+    let (ok, out) = p.kaon(&["setup", "use_empty", "-Db_pgo=use", &pgo_arg], &[]);
+    assert!(!ok && out.contains("no PGO profiles"), "expected missing profiles error, got: {out}");
+
+    // 2. `generate` -> run -> `use`
+    p.ok(&["setup", "gen", "-Db_pgo=generate", &pgo_arg]);
+    p.ok(&["compile", "-C", "gen"]);
+    p.ok(&["test", "-C", "gen", "--no-rebuild"]);
+    assert!(
+        std::fs::read_dir(&pgo_dir).unwrap().flatten().any(|e| e.path().extension().is_some_and(|x| x == "profraw")),
+        "no .profraw written"
+    );
+
+    p.ok(&["setup", "use", "-Db_pgo=use", &pgo_arg]);
+    let out = p.ok(&["compile", "-C", "use"]);
+    assert!(pgo_dir.join("merged.profdata").exists(), "merged.profdata missing: {out}");
+    p.ok(&["test", "-C", "use", "--no-rebuild"]);
+
+    // Verify the static function got a profile entry in merged.profdata.
+    let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default();
+    let profdata = std::env::var("XCLANG_ROOT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from(home).join(".local/xclang"))
+        .join(format!("bin/llvm-profdata{}", std::env::consts::EXE_SUFFIX));
+    if profdata.is_file() {
+        let show = std::process::Command::new(&profdata)
+            .args(["show", "--all-functions", "--counts"])
+            .arg(pgo_dir.join("merged.profdata"))
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&show.stdout);
+        assert!(text.contains("hot_static"), "static function missing from profdata:\n{text}");
+    }
+
+    // New profiles trigger a recompile on `use`.
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    p.ok(&["test", "-C", "gen", "--no-rebuild"]);
+    let out = p.ok(&["compile", "-C", "use"]);
+    assert!(out.contains("Merged") && out.contains("main.c"), "expected merge & recompile, got: {out}");
+
+    // 3. `auto` in one command (uses sibling folder `auto-pgo-gen`).
+    let auto_dir = p.dir.join("auto_profiles");
+    let auto_arg = format!("-Db_pgo_dir={}", auto_dir.to_string_lossy().replace('\\', "/"));
+    p.ok(&["setup", "auto", "-Db_pgo=auto", &auto_arg]);
+    let out = p.ok(&["compile", "-C", "auto"]);
+    assert!(out.contains("PGO auto") && auto_dir.join("merged.profdata").exists(), "{out}");
+    assert!(p.dir.join("auto-pgo-gen").is_dir(), "expected sibling auto-pgo-gen dir");
+    p.ok(&["test", "-C", "auto", "--no-rebuild"]);
+
+    // Second compile reuses existing profiles.
+    let out = p.ok(&["compile", "-C", "auto"]);
+    assert!(!out.contains("PGO auto") && out.contains("no work to do"), "{out}");
+
+    // `--retrain` collects fresh profiles.
+    let out = p.ok(&["compile", "-C", "auto", "--retrain"]);
+    assert!(out.contains("PGO auto") && out.contains("Merged"), "{out}");
+
+    // 4. `auto` with no tests or benchmarks fails clearly.
+    let pn = Project::new(
+        "pgo_auto_no_tests",
+        &[
+            ("kaon.build", "project('pgo', 'c')\nexecutable('app', 'main.c')\n"),
+            ("main.c", "int main(void) { return 0; }\n"),
+        ],
+    );
+    pn.ok(&["setup", "auto", "-Db_pgo=auto"]);
+    let (ok, out) = pn.kaon(&["compile", "-C", "auto"], &[]);
+    assert!(!ok && out.contains("benchmark or test"), "expected error for no tests, got: {out}");
+}
+
+#[test]
+fn runtimes_from_source_hardening_and_cache() {
+    if !can_build() || !has_xclang() {
+        return;
+    }
+    // Reject invalid combinations quickly.
+    let p_err = Project::new(
+        "runtimes_reject",
+        &[
+            ("kaon.build", "project('rt', 'cpp')\nexecutable('app', 'main.cpp')\n"),
+            ("main.cpp", "int main() { return 0; }\n"),
+        ],
+    );
+    let (ok, out) = p_err.kaon(&["setup", "b1", "-Db_runtimes=source", "-Db_stdlib=platform"], &[]);
+    assert!(!ok && out.contains("b_stdlib=platform"), "{out}");
+    let (ok, out) = p_err.kaon(&["setup", "b2", "-Db_target=x86_64-w64-mingw32", "-Db_sanitize=memory"], &[]);
+    assert!(!ok && out.contains("doesn't have sanitizer `memory`"), "{out}");
+
+    // Build hardened libc++ from source and verify it catches an out-of-bounds vector[] access.
+    let p = Project::new(
+        "runtimes_hardened",
+        &[
+            (
+                "kaon.build",
+                "project('rt', 'cpp', default_options: ['cpp_std=c++20', 'buildtype=release'])\n\
+                 executable('app', 'main.cpp')\n",
+            ),
+            (
+                "main.cpp",
+                "#include <vector>\nint main() { std::vector<int> v{1, 2, 3}; volatile int x = v[5]; return x; }\n",
+            ),
+        ],
+    );
+    p.ok(&["setup", "build", "-Db_runtimes=source", "-Db_libcxx_hardening=debug"]);
+    p.ok(&["compile", "-C", "build"]);
+    let exe = p.dir.join(format!("build/app{}", std::env::consts::EXE_SUFFIX));
+    let out = std::process::Command::new(&exe).output().unwrap();
+    assert!(!out.status.success(), "expected hardened libc++ to trap on v[5]");
+
+    // A second project with the same options must reuse the cached runtime without rebuilding.
+    let p2 = Project::new(
+        "runtimes_hardened_cached",
+        &[
+            (
+                "kaon.build",
+                "project('rt2', 'cpp', default_options: ['cpp_std=c++20', 'buildtype=release'])\n\
+                 executable('app', 'main.cpp')\n",
+            ),
+            ("main.cpp", "#include <vector>\nint main() { std::vector<int> v{1}; return v[0] - 1; }\n"),
+        ],
+    );
+    let out = p2.ok(&["setup", "build", "-Db_runtimes=source", "-Db_libcxx_hardening=debug"]);
+    assert!(!out.contains("Building C++ runtime from source"), "expected cache hit, got: {out}");
+    p2.ok(&["compile", "-C", "build"]);
+}
+
+#[test]
+fn msan_in_wsl() {
+    if !can_build() || !has_xclang() || !has_wsl() {
+        return;
+    }
+    let p = Project::new(
+        "msan_in_wsl",
+        &[
+            (
+                "kaon.build",
+                "project('msan', 'cpp', default_options: ['cpp_std=c++20'])\nexecutable('app', 'main.cpp')\n",
+            ),
+            (
+                "main.cpp",
+                "#include <iostream>\nint main() { int x; if (x == 42) std::cout << \"hit\\n\"; return 0; }\n",
+            ),
+        ],
+    );
+    p.ok(&["setup", "build", "-Db_target=x86_64-unknown-linux-gnu", "-Db_sanitize=memory"]);
+    p.ok(&["compile", "-C", "build"]);
+    let out = run_in_wsl(&p.dir.join("build/app"), &[]);
+    assert!(
+        out.contains("MemorySanitizer: use-of-uninitialized-value"),
+        "expected MSan error in WSL, got: {out}"
+    );
+}
+
 /// How often something was built, from the output of `compile`.
 fn count(out: &str, what: &str) -> usize {
     out.lines().filter(|l| l.starts_with('[') && l.contains(what)).count()
@@ -75,7 +570,7 @@ fn language() {
         "language",
         &[
             (
-                "meson.build",
+                "kaon.build",
                 r#"project('language', version: '1.2.3', default_options: {'list': 'a,b'})
 assert(meson.project_version().version_compare('>=1.2') and not '1.10'.version_compare('<1.9'))
 assert(get_option('list') == ['a', 'b'] and get_option('feature').auto() and get_option('number') == 7)
@@ -112,11 +607,11 @@ error('not reached')
 "#,
             ),
             (
-                "meson.options",
+                "kaon.options",
                 "option('list', type: 'array', choices: ['a', 'b', 'c'])\noption('feature', type: 'feature')\n\
                  option('number', type: 'integer', value: 7, min: 1, max: 9)\n",
             ),
-            ("sub/meson.build", "from_sub = meson.current_source_dir().split('/')[-1]\n"),
+            ("sub/kaon.build", "from_sub = meson.current_source_dir().split('/')[-1]\n"),
         ],
     );
     p.ok(&["setup", "build"]);
@@ -130,16 +625,16 @@ error('not reached')
 fn errors_say_where() {
     let p = Project::new("errors", &[]);
     for (text, message) in [
-        ("project('x')\n\nfoo()\n", "meson.build:3: unknown function `foo`"),
-        ("project('x')\na = [1,\n  2\nb = 3\n", "meson.build:4: unexpected `b`"),
-        ("project('x')\nmessage(y)\n", "meson.build:2: unknown variable `y`"),
-        ("project('x')\nsubdir('s')\n", "s/meson.build:2: can't add a string to a number"),
+        ("project('x')\n\nfoo()\n", "kaon.build:3: unknown function `foo`"),
+        ("project('x')\na = [1,\n  2\nb = 3\n", "kaon.build:4: unexpected `b`"),
+        ("project('x')\nmessage(y)\n", "kaon.build:2: unknown variable `y`"),
+        ("project('x')\nsubdir('s')\n", "s/kaon.build:2: can't add a string to a number"),
         ("project('x')\nmessage('x', chek: true)\n", "doesn't support the argument `chek`"),
         ("project('x', meson_version: '>=9')\n", "needs Meson >=9"),
         ("project('x', 'fortran')\n", "doesn't support the language `fortran`"),
     ] {
-        p.write("meson.build", text);
-        p.write("s/meson.build", "\nx = 1 + 'a'\n");
+        p.write("kaon.build", text);
+        p.write("s/kaon.build", "\nx = 1 + 'a'\n");
         let (ok, out) = p.kaon(&["setup", "build"], &[]);
         assert!(!ok && out.contains(message), "expected {message:?} in:\n{out}");
     }
@@ -155,7 +650,7 @@ fn build_and_test() {
         "build and test",
         &[
             (
-                "meson.build",
+                "kaon.build",
                 r#"project('demo', 'c', 'cpp', default_options: ['cpp_std=c++20', 'warning_level=2'])
 py = import('python').find_installation()
 conf = configure_file(input: 'conf.h.in', output: 'conf.h', configuration: {'NAME': 'demo', 'N': 3})
@@ -177,7 +672,7 @@ test('slow', py, args: ['-c', 'import time; time.sleep(9)'], timeout: 1, suite: 
                 "import sys, os\nopen(sys.argv[1], 'w').write('#define GEN \"%s\"\\n' % os.environ.get('KAON_TEST', 'unset'))\n",
             ),
             (
-                "lib/meson.build",
+                "lib/kaon.build",
                 "stat = static_library('stat', 'a.c', 'b.c')\nshar = shared_library('shar', 'c.cpp', link_with: stat)\n",
             ),
             ("lib/a.c", "int a(void) { return 1; }\n"),
@@ -224,7 +719,7 @@ test('slow', py, args: ['-c', 'import time; time.sleep(9)'], timeout: 1, suite: 
     }
 
     // A source that is no longer listed also leaves the library.
-    p.write("lib/meson.build", "stat = static_library('stat', 'a.c')\nshar = shared_library('shar', 'c.cpp', link_with: stat)\n");
+    p.write("lib/kaon.build", "stat = static_library('stat', 'a.c')\nshar = shared_library('shar', 'c.cpp', link_with: stat)\n");
     let (ok, out) = p.kaon(&["compile", "-C", "build"], &[]);
     assert!(!ok && out.contains("undefined symbol: b") || out.contains("undefined reference to `b'"), "{out}");
 }
@@ -238,7 +733,7 @@ fn subprojects() {
         "subprojects",
         &[
             (
-                "meson.build",
+                "kaon.build",
                 "project('main', 'c', default_options: ['c_std=c17', 'sub:value=2'])\n\
                  dep = dependency('kaon-no-such-thing', fallback: ['sub', 'sub_dep'])\nassert(dep.version() == '4')\n\
                  assert(meson.project_name() == 'main' and get_option('c_std') == 'c17')\n\
@@ -247,14 +742,14 @@ fn subprojects() {
             ),
             ("main.c", "#include \"sub.h\"\nint main(void) { return sub() == 2 ? 0 : 1; }\n"),
             (
-                "subprojects/sub/meson.build",
+                "subprojects/sub/kaon.build",
                 "project('sub', 'c', version: '4', default_options: ['c_std=c99', 'value=1'])\n\
                  assert(meson.project_name() == 'sub' and get_option('c_std') == 'c99' and get_option('value') == 2)\n\
                  run_target('t', command: ['clang', '--version'])\n\
                  lib = static_library('sub', 'sub.c', c_args: '-DVALUE=@0@'.format(get_option('value')))\n\
                  sub_dep = declare_dependency(link_with: lib, include_directories: include_directories('include'))\n",
             ),
-            ("subprojects/sub/meson.options", "option('value', type: 'integer', value: 0)\n"),
+            ("subprojects/sub/kaon.options", "option('value', type: 'integer', value: 0)\n"),
             ("subprojects/sub/include/sub.h", "int sub(void);\n"),
             ("subprojects/sub/sub.c", "#include \"include/sub.h\"\nint sub(void) { return VALUE; }\n"),
         ],
@@ -275,7 +770,7 @@ fn rust() {
         "rust",
         &[
             (
-                "meson.build",
+                "kaon.build",
                 r#"project('mix', 'rust', 'c', 'cpp', default_options: ['rust_std=2021', 'cpp_std=c++17'])
 rust = import('rust')
 assert(meson.get_compiler('rust').get_id() == 'rustc')
@@ -347,13 +842,13 @@ test('dylib', executable('use-dyn', 'use_dyn.rs', link_with: dyn))
     assert!(p.ok_env(&["compile", "-C", "build"], &env).contains("no work to do"));
 
     // C can't use a library that is only for Rust.
-    let text = p.read("meson.build");
-    p.write("meson.build", &(text + "executable('bad', 'use.c', link_with: lib)\n"));
+    let text = p.read("kaon.build");
+    p.write("kaon.build", &(text + "executable('bad', 'use.c', link_with: lib)\n"));
     let (ok, out) = p.kaon(&["setup", "build"], &[]);
     assert!(!ok && out.contains("only Rust can use the library `my-lib`"), "{out}");
 }
 
-/// `kaon.build` counts over `meson.build`, in each folder.
+/// Only `kaon.build` and `kaon.options` are read, not `meson.build` and `meson.options`.
 #[test]
 fn kaon_files() {
     let p = Project::new(
@@ -363,28 +858,126 @@ fn kaon_files() {
                 "kaon.build",
                 "project('own', version: '2.5', kaon_version: '>=0.1')\n\
                  assert(kaon.project_version() == '2.5' and get_option('from') == 'kaon')\n\
-                 assert(kaon.version() != meson.version())\nsubdir('a')\nsubdir('b')\n\
-                 assert(a == 'kaon' and b == 'meson')\n\
-                 assert(subproject('old').get_variable('from') == 'meson')\nmessage('all read')\n",
+                 assert(kaon.version() != meson.version())\nsubdir('a')\nassert(a == 'kaon')\n\
+                 assert(subproject('sub').get_variable('from') == 'sub')\nmessage('all read')\n",
             ),
             ("kaon.options", "option('from', type: 'string', value: 'kaon')\n"),
             ("meson.build", "project('own')\nerror('the one of Meson')\n"),
             ("meson.options", "option('from', type: 'string', value: 'meson')\n"),
             ("a/kaon.build", "a = 'kaon'\n"),
             ("a/meson.build", "a = 'meson'\n"),
-            ("b/meson.build", "kaon = 'meson'\nb = kaon\n"),
-            // In Meson's files, `kaon` is a name like any other, and kaon.options aren't theirs.
-            ("subprojects/old/meson.build", "project('old')\nkaon = get_option('from')\nfrom = kaon\n"),
-            ("subprojects/old/meson.options", "option('from', type: 'string', value: 'meson')\n"),
-            ("subprojects/old/kaon.options", "option('from', type: 'string', value: 'kaon')\n"),
+            ("b/meson.build", "b = 'meson'\n"),
+            ("subprojects/sub/kaon.build", "project('sub')\nfrom = get_option('from')\n"),
+            ("subprojects/sub/kaon.options", "option('from', type: 'string', value: 'sub')\n"),
         ],
     );
     assert!(p.ok(&["setup", "build"]).contains("all read"));
+    p.write("kaon.build", "project('own')\nsubdir('b')\n");
+    let (ok, out) = p.kaon(&["setup", "build"], &[]);
+    assert!(!ok && out.contains("the folder `b` has no kaon.build"), "{out}");
     p.write("kaon.build", "project('own', kaon_version: '>=99')\n");
     let (ok, out) = p.kaon(&["setup", "build"], &[]);
     assert!(!ok && out.contains("kaon.build:1") && out.contains("needs Kaon >=99"), "{out}");
     p.write("kaon.build", "project('own')\nkaon = 1\n");
     assert!(p.kaon(&["setup", "build"], &[]).1.contains("`kaon` can't be assigned"));
+}
+
+/// `--rev` and `--save`: programs of other versions, next to those of today.
+#[test]
+fn other_versions() {
+    if !can_build() || !has("git") {
+        return;
+    }
+    let build = "project('versions', 'c')\nlib = shared_library('part', 'lib/part.c')\n\
+                 exe = executable('app', 'main.c', link_with: lib)\nexecutable('other', 'other.c')\ntest('t', exe)\n";
+    let part = |n: u8| {
+        let export = "#ifdef _WIN32\n__declspec(dllexport)\n#endif\n";
+        format!("{export}int part(void) {{ return {n}; }}\n")
+    };
+    let main = "#include <stdio.h>\nint part(void);\nint main(void) { printf(\"%d\\n\", part()); return 0; }\n";
+    let p = Project::new(
+        "other versions",
+        // The project is not at the top of the repository.
+        &[
+            ("code/kaon.build", build),
+            ("code/lib/part.c", &part(1)),
+            ("code/main.c", main),
+            ("code/other.c", "int main(void) { return 0; }\n"),
+        ],
+    );
+    let git = |dir: &str, args: &[&str]| {
+        let user = ["-c", "user.name=t", "-c", "user.email=t@localhost", "-c", "commit.gpgsign=false"];
+        let o = Command::new("git").args(user).args(args).current_dir(p.dir.join(dir)).output().unwrap();
+        assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    };
+    git(".", &["init", "-q"]);
+    git(".", &["add", "code"]);
+    git(".", &["commit", "-q", "-m", "one"]);
+    p.write("code/lib/part.c", &part(2));
+    git(".", &["commit", "-q", "-a", "-m", "two"]);
+    // Neither committed, nor known to the first commit.
+    p.write("code/lib/part.c", &part(3));
+    p.write("code/profiles/fast.ini", "[built-in options]\noptimization = '2'\n");
+    let before = git(".", &["status", "--porcelain"]);
+
+    let code = p.dir.join("code");
+    let ok = |args: &[&str]| {
+        let (ok, out) = kaon(&code, args, &[]);
+        assert!(ok, "kaon {args:?} failed:\n{out}");
+        out
+    };
+    let exe = |name: &str| format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    let says = |folder: &Path| {
+        let o = Command::new(folder.join(exe("app"))).output().unwrap();
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    };
+    let saved = code.join("build/saved");
+    ok(&["--save", "now"]);
+    ok(&["--rev", "HEAD~1", "--save=old", "profile=fast"]);
+    ok(&["--rev", "HEAD"]);
+    let short = &git(".", &["rev-parse", "HEAD"])[..10];
+    assert_eq!([says(&saved.join("now")), says(&saved.join("old")), says(&saved.join(short))], ["3", "1", "2"]);
+    assert!(saved.join("old").join(exe("other")).exists());
+
+    // Only one program, in another folder. What was built is still there.
+    let out = ok(&["--rev", "HEAD~1", "profile=fast", "--save", "../bench/x", &exe("app")]);
+    assert!(out.contains("no work to do"), "{out}");
+    assert_eq!(says(&p.dir.join("bench/x")), "1");
+    assert!(!p.dir.join("bench/x").join(exe("other")).exists());
+    std::fs::remove_dir_all(p.dir.join("bench")).unwrap();
+
+    let out = ok(&["test", "-v", "--rev", "HEAD~1"]);
+    assert!(out.lines().any(|l| l == "1"), "{out}");
+    // Later builds don't change what was saved, and git sees nothing of all this.
+    p.write("code/lib/part.c", &part(4));
+    ok(&[]);
+    assert_eq!(says(&saved.join("now")), "3");
+    assert_eq!(git(".", &["status", "--porcelain"]), before);
+
+    for (args, what) in [
+        (&["--rev", "nothing"][..], "there is no commit `nothing`"),
+        (&["--rev", "HEAD", "-C", "build/default"], "without -C"),
+        (&["--save", "build/default"], "the build folder itself"),
+        (&["--save"], "--save needs a value"),
+    ] {
+        let (ok, out) = kaon(&code, args, &[]);
+        assert!(!ok && out.contains(what), "{args:?}: {out}");
+    }
+
+    // A submodule has the files of the version that belongs to the commit.
+    p.write("sub/value.h", "#define VALUE 10\n");
+    git("sub", &["init", "-q"]);
+    git("sub", &["add", "."]);
+    git("sub", &["commit", "-q", "-m", "ten"]);
+    p.write("code/lib/part.c", &("#include \"../../sub/value.h\"\n".to_string() + &part(5).replace('5', "VALUE")));
+    git(".", &["add", "sub", "code/lib"]);
+    git(".", &["commit", "-q", "-m", "with a submodule"]);
+    p.write("sub/value.h", "#define VALUE 20\n");
+    git("sub", &["commit", "-q", "-a", "-m", "twenty"]);
+    ok(&["--rev", "HEAD", "--save", "ten"]);
+    ok(&["--save", "twenty"]);
+    assert_eq!([says(&saved.join("ten")), says(&saved.join("twenty"))], ["10", "20"]);
 }
 
 /// Building from the project's folder, without naming a build folder.
@@ -397,17 +990,17 @@ fn from_project_folder() {
         "from project",
         &[
             (
-                "meson.build",
+                "kaon.build",
                 "project('auto', 'c')\nexe = executable('app', 'main.c', c_args: '-DWHO=\"@0@ @1@ @2@\"'.format(\n  \
                  get_option('who'), get_option('loud'), get_option('extra').enabled()))\ntest('t', exe)\nsubdir('sub')\n",
             ),
             (
-                "meson.options",
+                "kaon.options",
                 "option('who', type: 'string', value: 'nobody')\noption('loud', type: 'boolean', value: false)\n\
                  option('extra', type: 'feature')\n",
             ),
             ("main.c", "#include <stdio.h>\nint main(void) { puts(WHO); return 0; }\n"),
-            ("sub/meson.build", "x = 1\n"),
+            ("sub/kaon.build", "x = 1\n"),
         ],
     );
     let says = |args: &[&str], what: &str| {
@@ -465,11 +1058,11 @@ fn built_in_cache() {
     let p = Project::new(
         "built-in cache",
         &[
-            ("a/meson.build", build),
+            ("a/kaon.build", build),
             ("a/main.cpp", main),
             ("a/part.c", part),
             ("a/value.h", "#define V 1\n"),
-            ("b/meson.build", build),
+            ("b/kaon.build", build),
             ("b/main.cpp", main),
             ("b/part.c", part),
             ("b/value.h", "#define V 2\n"),
@@ -501,7 +1094,7 @@ fn new_header_in_front() {
         "new header",
         &[
             (
-                "meson.build",
+                "kaon.build",
                 "project('p', 'c')\nexecutable('app', 'src/main.c', include_directories: include_directories('first', 'second'))\n",
             ),
             ("src/main.c", "#include <lib/value.h>\n#include <stdio.h>\nint main(void) { return V; }\n"),
@@ -551,7 +1144,7 @@ fn comment_edits() {
     let p = Project::new(
         "comment edits",
         &[
-            ("meson.build", "project('p', 'cpp', default_options: ['buildtype=release'])\nexecutable('app', 'main.cpp')\n"),
+            ("kaon.build", "project('p', 'cpp', default_options: ['buildtype=release'])\nexecutable('app', 'main.cpp')\n"),
             ("main.cpp", "#include \"value.h\"\nint main() { return V; } // one\n"),
             ("value.h", "#define V 1 // one\n"),
         ],
@@ -575,6 +1168,38 @@ fn comment_edits() {
     assert_eq!(result_of(&p), 2);
 }
 
+/// A compiler that is installed again brings the same headers with other times. If they are older than a precompiled
+/// header nothing makes that again, so it must still be good for what is compiled next.
+#[test]
+fn header_that_got_older() {
+    if !can_build() {
+        return;
+    }
+    let p = Project::new(
+        "older header",
+        &[
+            ("kaon.build", "project('p', 'cpp')\nexecutable('app', 'main.cpp', cpp_pch: 'pch.h')\n"),
+            ("pch.h", "#include \"value.h\"\n"),
+            ("value.h", "#define V 1\n"),
+            ("main.cpp", "int main() { return V; }\n"),
+        ],
+    );
+    let compile = || {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let out = p.ok_env(&["compile", "-C", "build"], &NO_CACHE);
+        (count(&out, "Precompiling"), count(&out, "Compiling"), result_of(&p))
+    };
+    p.ok(&["setup", "build"]);
+    assert_eq!(compile(), (1, 1, 1));
+    let header = std::fs::File::options().write(true).open(p.dir.join("value.h")).unwrap();
+    header.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(86400)).unwrap();
+    drop(header);
+    p.write("main.cpp", "int main() { return V + 1; }\n");
+    assert_eq!(compile(), (0, 1, 2));
+    p.write("value.h", "#define V 2\n");
+    assert_eq!(compile(), (1, 1, 3));
+}
+
 /// Modules that import others, and crates that use others, come from the cache until one of them changes.
 #[test]
 fn cached_modules_and_crates() {
@@ -594,7 +1219,7 @@ fn cached_modules_and_crates() {
     let p = Project::new(
         "cached modules",
         &[
-            ("meson.build", &build),
+            ("kaon.build", &build),
             ("low.h", "#define LOW 1\n"),
             ("low.cppm", "module;\n#include \"low.h\"\nexport module low;\nexport inline int low() { return LOW; }\n"),
             ("mid.cppm", "export module mid;\nimport low;\nexport inline int mid() { return low(); }\n"),
@@ -637,10 +1262,10 @@ fn only_internal_tools() {
     let p = Project::new(
         "internal tools",
         &[
-            ("meson.build", "project('cached', 'c', 'cpp')\nexecutable('app', 'main.cpp', 'part.c')\n"),
+            ("kaon.build", "project('cached', 'c', 'cpp')\nexecutable('app', 'main.cpp', 'part.c')\n"),
             ("main.cpp", "extern \"C\" int part(void);\nint main() { return part(); }\n"),
             ("part.c", "int part(void) { return 0; }\n"),
-            ("rs/meson.build", "project('cached-rs', 'c', 'rust')\nstatic_library('one', 'one.rs')\n"),
+            ("rs/kaon.build", "project('cached-rs', 'c', 'rust')\nstatic_library('one', 'one.rs')\n"),
             ("rs/one.rs", "pub fn one() -> i32 { 1 }\n"),
         ],
     );
@@ -680,7 +1305,7 @@ fn profiles() {
     let p = Project::new(
         "profiles",
         &[
-            ("meson.build", "project('p', 'c', default_options: ['optimization=g'])\nexecutable('app', 'main.c')\n"),
+            ("kaon.build", "project('p', 'c', default_options: ['optimization=g'])\nexecutable('app', 'main.c')\n"),
             ("main.c", "#include <assert.h>\nint main(void) { assert(0 && \"asserts are on\"); return 0; }\n"),
         ],
     );
@@ -773,7 +1398,7 @@ fn builds_again_what_changed() {
         "builds again",
         &[
             (
-                "meson.build",
+                "kaon.build",
                 r#"project('again', 'c')
 py = import('python').find_installation()
 two = custom_target(output: ['one.h', 'two.h'], input: ['gen.py', 'value.txt'], command: [py, '@INPUT@', '@OUTPUT@'])
@@ -830,7 +1455,7 @@ fn unfinished_steps() {
         "unfinished",
         &[
             (
-                "meson.build",
+                "kaon.build",
                 "project('unfinished', 'c')\npy = import('python').find_installation()\n\
                  custom_target(output: 't.txt', input: ['t.py', 'mode.txt'], command: [py, '@INPUT@', '@OUTPUT@'], build_by_default: true)\n\
                  executable('app', 'main.c')\n",
@@ -883,7 +1508,7 @@ fn cas_knows_headers() {
     let p = Project::new(
         "cas",
         &[
-            ("meson.build", "project('cas', 'c')\nexecutable('app', 'main.c')\n"),
+            ("kaon.build", "project('cas', 'c')\nexecutable('app', 'main.c')\n"),
             ("main.c", "#include \"value.h\"\nint main(void) { return V; }\n"),
         ],
     );
@@ -931,7 +1556,7 @@ fn ide_finds_the_build_folder() {
     }
     let p = Project::new(
         "ide",
-        &[("meson.build", "project('p', 'c')\nexecutable('app', 'm.c')\n"), ("m.c", "int main(void) { return 0; }\n")],
+        &[("kaon.build", "project('p', 'c')\nexecutable('app', 'm.c')\n"), ("m.c", "int main(void) { return 0; }\n")],
     );
     p.ok(&["ide"]);
     assert!(p.read("compile_commands.json").contains("m.c"));
@@ -947,7 +1572,7 @@ fn affected_tests() {
     let p = Project::new(
         "affected",
         &[
-            ("in/meson.build", "project('p', 'c')\ntest('ta', executable('a', 'a.c'))\ntest('tb', executable('b', 'b.c'))\n"),
+            ("in/kaon.build", "project('p', 'c')\ntest('ta', executable('a', 'a.c'))\ntest('tb', executable('b', 'b.c'))\n"),
             ("in/a.c", main),
             ("in/b.c", main),
         ],
@@ -983,7 +1608,7 @@ fn new_module_import() {
         "module import",
         &[
             (
-                "meson.build",
+                "kaon.build",
                 "project('p', 'cpp', default_options: ['cpp_std=c++20'])\n\
                  test('t', executable('app', 'two.cppm', 'main.cpp'))\n",
             ),
@@ -1008,7 +1633,7 @@ fn native_program() {
         "native program",
         &[
             (
-                "meson.build",
+                "kaon.build",
                 r#"project('native', 'c')
 add_project_arguments('-DFOR_HOST', language: 'c')
 add_project_arguments('-DFOR_BUILD', language: 'c', native: true)
@@ -1047,8 +1672,8 @@ test('uses it', executable('app', 'app.c', h), args: meson.is_cross_build() ? 'c
     }
     assert!(p.read("cross/build.shuriken").contains("c_FOR_BUILD_COMPILER"));
 
-    let text = p.read("meson.build");
-    p.write("meson.build", &(text + "add_project_arguments('-DLATE', language: 'c')\n"));
+    let text = p.read("kaon.build");
+    p.write("kaon.build", &(text + "add_project_arguments('-DLATE', language: 'c')\n"));
     let (ok, out) = p.kaon(&["setup", "native"], &[]);
     assert!(!ok && out.contains("has to come before the first target"), "{out}");
 }
@@ -1063,7 +1688,7 @@ fn generator_and_project_deps() {
         "gen_and_proj_deps",
         &[
             (
-                "meson.build",
+                "kaon.build",
                 &format!(
                     r#"project('genproj', 'c')
 d = declare_dependency(compile_args: ['-DPROJ_DEP=42'])
@@ -1098,7 +1723,7 @@ fn both_libraries_and_object_reuse() {
         "both_libs",
         &[
             (
-                "meson.build",
+                "kaon.build",
                 r#"project('bothlibs', 'c')
 bl = both_libraries('mylib', 'a.c', 'b.c')
 s = bl.get_static_lib()
@@ -1128,6 +1753,46 @@ executable('use_both', 'main.c', link_with: [bl, auto_b])
     assert_eq!(b_compiles, 1, "expected 1 compile edge for b.c (shared objects), got {b_compiles}:\n{build}");
 }
 
+/// Targets can be given by their name in the build file, not only by their output.
+#[test]
+fn targets_by_name() {
+    if !can_build() {
+        return;
+    }
+    let p = Project::new(
+        "targets by name",
+        &[
+            (
+                "kaon.build",
+                "project('names', 'c')\nexecutable('app', 'main.c')\nboth_libraries('twice', 'lib.c')\n\
+                 custom_target('text', output: 'text.txt', input: 'lib.c', command: [find_program('python3', 'python'),\n  \
+                 '-c', 'import shutil, sys; shutil.copy(*sys.argv[1:])', '@INPUT@', '@OUTPUT@'])\nsubdir('sub')\n",
+            ),
+            ("sub/kaon.build", "executable('inner', '../main.c')\nexecutable('app', '../main.c')\n"),
+            ("lib.c", "int lib(void) { return 1; }\n"),
+            ("main.c", "int main(void) { return 0; }\n"),
+        ],
+    );
+    let dir = p.dir.join("build/default");
+    let exe = |name: &str| dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    assert_eq!(count(&p.ok(&["inner"]), "Linking"), 1);
+    assert!(exe("sub/inner").exists() && !exe("app").exists());
+    p.ok(&["text"]);
+    assert!(dir.join("text.txt").exists() && !exe("sub/app").exists());
+    p.ok(&["sub/app"]);
+    assert!(exe("sub/app").exists() && !exe("app").exists());
+    assert!(p.ok(&["inner", "sub/inner"]).contains("no work to do"));
+
+    let (ok, out) = p.kaon(&["twice"], &[]);
+    assert!(!ok && out.contains("`twice` can be several targets: ") && out.contains("libtwice.a"), "{out}");
+    let (ok, out) = p.kaon(&["nothing"], &[]);
+    assert!(!ok && out.contains("unknown target `nothing`"), "{out}");
+
+    p.ok(&["sub/inner", "--save", "one"]);
+    let saved = p.dir.join("build/saved/one/sub");
+    assert!(saved.join(exe("inner").file_name().unwrap()).exists() && !saved.join(exe("app").file_name().unwrap()).exists());
+}
+
 #[test]
 fn unity_builds() {
     if !has("clang") {
@@ -1137,7 +1802,7 @@ fn unity_builds() {
         "unity_builds",
         &[
             (
-                "meson.build",
+                "kaon.build",
                 r#"project('unitytest', 'c')
 sub = subproject('sub')
 executable('app', 's1.c', 's2.c', 's3.c', 's4.c', 's5.c')
@@ -1148,7 +1813,7 @@ executable('app', 's1.c', 's2.c', 's3.c', 's4.c', 's5.c')
             ("s3.c", "int f3(void) { return 3; }\n"),
             ("s4.c", "int f4(void) { return 4; }\n"),
             ("s5.c", "int main(void) { return 0; }\n"),
-            ("subprojects/sub/meson.build", "project('sub', 'c')\nstatic_library('sublib', 'u1.c', 'u2.c', 'u3.c')\n"),
+            ("subprojects/sub/kaon.build", "project('sub', 'c')\nstatic_library('sublib', 'u1.c', 'u2.c', 'u3.c')\n"),
             ("subprojects/sub/u1.c", "int u1(void) { return 1; }\n"),
             ("subprojects/sub/u2.c", "int u2(void) { return 2; }\n"),
             ("subprojects/sub/u3.c", "int u3(void) { return 3; }\n"),
@@ -1175,7 +1840,7 @@ fn introspect_graph_and_analyze() {
         "introspect_graph_analyze",
         &[
             (
-                "meson.build",
+                "kaon.build",
                 &format!(
                     r#"project('intel', 'c', version: '2.5.0')
 prog = find_program('{kaon_bin}')
@@ -1233,7 +1898,7 @@ fn test_runner_setups_benchmarks_and_reports() {
         "runner_nextgen",
         &[
             (
-                "meson.build",
+                "kaon.build",
                 &format!(
                     r#"project('runnertest')
 prog = find_program('{kaon_bin}')
@@ -1271,7 +1936,7 @@ fn pkgconfig_diff_doctor_and_clean() {
         "pkg_diff_doctor_clean",
         &[
             (
-                "meson.build",
+                "kaon.build",
                 &format!(
                     r#"project('wave4', 'c', version: '3.1.4')
 lib = static_library('w4', 'a.c', 'b.c')
@@ -1330,7 +1995,7 @@ fn compiler_introspection_and_watch() {
         "comp_introspect_watch",
         &[
             (
-                "meson.build",
+                "kaon.build",
                 r#"project('wave5', 'c')
 cc = meson.get_compiler('c')
 assert(cc.sizeof('int') == 4)
@@ -1357,7 +2022,13 @@ fn copy(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for e in std::fs::read_dir(from).unwrap() {
         let e = e.unwrap();
-        let to = to.join(e.file_name());
+        let name = e.file_name();
+        // Meson's projects, under the names that Kaon reads.
+        let to = to.join(match name.to_str() {
+            Some("meson.build") => "kaon.build".as_ref(),
+            Some("meson.options" | "meson_options.txt") => "kaon.options".as_ref(),
+            _ => name.as_os_str(),
+        });
         if e.file_type().unwrap().is_dir() {
             copy(&e.path(), &to);
         } else {

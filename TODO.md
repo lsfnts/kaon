@@ -119,3 +119,89 @@ what is saved: until then, Clang says what is wrong in files that use the header
 - [x] X1 The editor extension names a grammar for build files that it doesn't have, highlights nodes that don't exist, and
   has a slash command without a working program behind it — the queries were run on a sample with tree-sitter
 - [x] P3 Profiles can start from others, work with `kaon setup --profile`, and are listed by `kaon profiles` — `profiles`
+
+## 11. xclang
+
+All changes are in Kaon: nothing here needs another xclang. Each step gets its own tests and commit. Only X9 depends on
+another step, X8.
+
+- [x] X2 Default compiler, `import std`, `b_target`, AddressSanitizer with its own libc++, ThinLTO with a cache, `b_symbols` —
+  `xclang_by_default`, `import_std`, `xclang_target`
+
+### Step 1: small gaps
+
+- [x] X3 `b_stdlib=default|platform`: `-stdlib=platform` for each compile, link, check and link of Rust, C too, as it selects
+  other settings of the target. Refuse it with `b_runtimes=source`, and leave out xclang's libc++ for AddressSanitizer.
+  Done when a program uses the system's C++ library, and its `import std` that of the same library or a clear error —
+  `stdlib_platform`
+- [x] X4 `import std` with Microsoft's STL. `module_manifest` looks for `modules/modules.json` of the toolset whose headers
+  Clang reads: `"library": "microsoft/STL"` with a list `module-sources`, unlike libc++'s. `std_module` copies `std.ixx` as
+  `.cppm` with `<malloc.h>` after `<intrin.h>`, which Clang 23 needs for ARM64. Done when `import_std` also passes there —
+  verified with Visual Studio 18 (`x86_64-pc-windows-msvc -Db_stdlib=platform`)
+- [x] X5 Sanitizers that a target doesn't have fail when linking. Refuse them when configuring, and name those it has:
+  look for their libraries in `lib/clang/*/lib/<target>`. Done when `b_sanitize=thread` for MinGW gives that error —
+  `unavailable_sanitizers`
+- [x] X13 Test the other sanitizers. `b_sanitize` passes them on to Clang, but only `address` for MinGW was tried. What xclang
+  has:
+
+  | Target | `address` | `undefined` | `thread` | `leak` | `memory` | libFuzzer |
+  |---|---|---|---|---|---|---|
+  | Linux, glibc | yes | yes | yes | yes | X9 | yes |
+  | Linux, musl | | yes | | | | |
+  | Windows, MinGW x64 | yes | yes | | | | |
+  | Windows, MinGW ARM64 | | yes | | | | |
+  | Windows, MSVC x64 | yes | yes | | | | yes |
+  | Windows, MSVC ARM64 | | yes | | | | |
+  | macOS | yes | yes | yes | yes | | yes |
+
+  Done when `undefined` reports an error on Windows, and `thread` and `leak` in WSL — `sanitizers_ubsan_tsan_lsan`
+- [x] X14 Programs for libFuzzer: `-fsanitize=fuzzer` brings its own `main()`, so it only fits some programs, and the rest
+  needs `fuzzer-no-link`. Today, `cpp_args` and `link_args` of a target do that. Decide whether `executable()` gets an
+  argument for it. Done when a fuzzer finds a planted error — `cpp_args`/`link_args` kept (no new argument);
+  `libfuzzer_finds_bug`
+- [x] X6 The first `import std` in a target without modules doesn't configure again, as M1 did for others. Done when the build
+  after such an edit works, without configuring for each edit of any C++20 source — `first_import_std_reconfigures`
+
+### Step 2: profiles of what programs do
+
+- [x] X7 `b_pgo=off|generate|use|auto`, for C, C++, Objective-C and Rust, with Clang only. Not for programs that run while
+  building. Tried by hand: xclang and Rust 1.101 both have LLVM 23.1.8, and their profiles can be merged into one —
+  `pgo_generate_use_and_auto`
+  - `generate`: programs write their profiles to a folder that `use` knows too, with the target in its name, as options name
+    the build folder and the two have different ones. `b_pgo_dir` chooses another
+  - `use`: merges them with `llvm-profdata` before the build if there are new ones, which compiles again. Stops with an
+    error if there are none
+  - `auto`: does all of it with one command. If there are no profiles yet, builds with `generate`, runs the benchmarks of the
+    project, or its tests if it has none, merges the profiles, and builds with `use`. Later builds keep the profiles, as
+    Clang ignores those of functions that changed. `--retrain` makes new ones. Stops with an error if the project has
+    neither benchmarks nor tests, or if its programs can't run here
+  - The folder for `generate` has to be next to the one for `use`: Clang names `static` functions with the path that a source
+    has from the build folder, and would not find them otherwise
+  - Compiles with `-fprofile-use` aren't cached now. That is safe, but slow: the merged file could count in the key
+  - Done when tests go through generate, run and use, and through `auto` in one command, a `static` function gets its
+    profile, and new profiles compile again
+
+### Step 3: the C++ library from source
+
+- [x] X8 `b_runtimes=prebuilt|source`, with `b_libcxx_hardening`, `b_libcxx_abi`, and no exceptions or RTTI if `cpp_eh` and
+  `cpp_rtti` say so. Run CMake on `libc++/src/runtimes` with xclang's `runtimes-cxx.cmake`, instead of a copy of that in
+  Kaon, which would get old. CMake and Python are only needed for this option. — `runtimes_from_source_hardening_and_cache`
+  - Each variant is built once, in a folder of the user's cache that is named after the options, the target and the
+    stamp of the compiler. Two builds at the same time must not break it: build elsewhere, then rename
+  - Its headers go before the others, links get `-nostdlib++` and its libraries, and `import std` uses its modules
+  - libunwind stays without sanitizers, and programs that run while building keep the prebuilt libraries
+  - Not for Microsoft's ABI, where xclang doesn't support it either
+  - Done when a hardened library stops at an error that the prebuilt one doesn't see, and a second project builds nothing
+
+### Step 4: MemorySanitizer
+
+- [x] X9 `b_sanitize=memory` selects X8 by itself, for the Linux targets with glibc only. Also builds its runtime
+  (`runtimes-compiler-rt.cmake`), which goes into programs with `--whole-archive` and `--export-dynamic`. Done when a
+  program that is built on Windows reports a read of uninitialized memory in WSL — `msan_in_wsl`
+
+### Not tested yet
+
+- [ ] X10 Rust with `b_target` for Linux, with glibc and musl. Needs `rustup target add`, and WSL to run the programs
+- [ ] X11 macOS: linking, `b_symbols` with a `.dSYM`, and the cache of ThinLTO. Needs Apple's SDK, whose license only the user
+  can accept, and a Mac to run the programs
+- [ ] X12 Microsoft's ABI with an SDK from `xclang sdk fetch windows`: only tried with the variables of Visual Studio

@@ -9,6 +9,8 @@ pub struct Rustc {
     pub cmd: Vec<String>,
     /// Without `--target`, for procedural macros: they run in the compiler.
     pub host_cmd: Vec<String>,
+    /// Target selection flags (`--target`, `<triple>` or `--target=<triple>`) omitted for proc-macros.
+    pub target_args: Vec<String>,
     pub version: String,
     pub target: String,
     /// Where the target's standard library is. Programs with a shared one need it to run.
@@ -35,10 +37,13 @@ impl Rustc {
         let field = |k: &str| o.out.lines().find_map(|l| l.strip_prefix(k)).unwrap_or("").trim().to_string();
         let (version, host) = (field("release:"), field("host:"));
         let mut host_cmd = cmd.clone();
+        let mut target_args = Vec::new();
         let mut target = host.clone();
         if let Some(i) = cmd.iter().position(|a| a == "--target" || a.starts_with("--target=")) {
+            let end = (i + if cmd[i] == "--target" { 2 } else { 1 }).min(cmd.len());
             target = cmd[i].strip_prefix("--target=").or(cmd.get(i + 1).map(String::as_str)).unwrap_or("").into();
-            host_cmd.drain(i..(i + if cmd[i] == "--target" { 2 } else { 1 }).min(cmd.len()));
+            target_args = cmd[i..end].to_vec();
+            host_cmd.drain(i..end);
         } else if let Some(c) = c.filter(|c| c.host.windows() && c.defines.contains_key("__MINGW32__")) {
             // Code of Rust's usual target on Windows, for MSVC, can't be linked with that of MinGW compilers.
             let arch = match c.host.cpu_family.as_str() {
@@ -58,13 +63,15 @@ impl Rustc {
                         c.link_cmd[0], names[0]
                     )
                 })?;
-                cmd.extend(["--target".into(), target.clone()]);
+                target_args = vec!["--target".into(), target.clone()];
+                cmd.extend(target_args.iter().cloned());
             }
         }
         let mut r = Rustc {
             stamp: format!("rustc {cmd:?} {}", o.out),
             cmd,
             host_cmd,
+            target_args,
             version,
             target,
             lib_dir: String::new(),

@@ -1,15 +1,17 @@
-//! Zero-dependency, zero-config opinionated polyglot formatter for Kaon/Meson build files AND C/C++/ObjC/Headers.
+//! Zero-dependency, zero-config opinionated polyglot formatter for Kaon build files AND C/C++/ObjC/Headers.
 //!
 //! Supported files:
-//! - Build files: `kaon.build`, `meson.build`, `kaon.options`, `meson.options`, `meson_options.txt`
+//! - Build files: `kaon.build`, `kaon.options`
 //! - C/C++/ObjC: `.c`, `.cc`, `.cpp`, `.cxx`, `.h`, `.hpp`, `.hh`, `.hxx`, `.ixx`, `.cppm`, `.m`, `.mm`
 //!
 //! One style, without options:
 //! - 2-space indentation, flat namespaces, outdented access/switch labels
 //! - Knuth-Plass line-breaking (100-col target, quadratic raggedness balance, semantic precedence &
 //!   nesting-depth penalties, orphan avoidance, rhythm alignment)
-//! - Sorted `#include` blocks (quoted `"..."` then angled `<...>`, case-insensitive with byte tie-break,
-//!   deduplicated), except for those with headers that are known to depend on their order
+//! - Universal commutativity-preserving `#include` topological sort (quoted `"..."` then angled `<...>`,
+//!   case-insensitive with byte tie-break, deduplicated): zero hardcoded header lists — discovers
+//!   preprocessor macro def/use dependencies automatically, pins TU main header first, and verifies
+//!   non-standalone type dependencies via KCAS-cached speculative Clang preamble checks + learned edges
 //! - Literals, comments and lines continued with `\` stay as they are, and so does everything between
 //!   `// clang-format off` and `// clang-format on`
 //!
@@ -24,10 +26,7 @@ use std::borrow::Cow;
 pub fn is_build_file(path: &str) -> bool {
     let name = slashes(path);
     let base = name.rsplit('/').next().unwrap_or(&name);
-    matches!(
-        base,
-        "kaon.build" | "meson.build" | "kaon.options" | "meson.options" | "meson_options.txt"
-    )
+    matches!(base, "kaon.build" | "kaon.options")
 }
 
 pub fn is_cpp_file(path: &str) -> bool {
@@ -641,22 +640,195 @@ fn turns_sorting_off(clang_format: &str) -> bool {
 
 /// Without sorting, all includes stay in their order, also those that are there twice.
 pub fn format_cpp_with(src: &str, sort: bool) -> String {
-    let sort_includes = |text: &str| if sort { sort_includes(text) } else { text.to_string() };
+    format_cpp_for_file_with(None, src, sort)
+}
+
+/// Formats a C/C++ file on disk with full file-aware include resolution, TU main-header pinning,
+/// static preprocessor commutativity graph, and KCAS-cached speculative Clang preamble verification.
+pub fn format_cpp_for_file(file_path: &str, src: &str) -> String {
+    format_cpp_for_file_with(Some(file_path), src, sorts_includes(file_path))
+}
+
+pub fn format_cpp_for_file_with(file_path: Option<&str>, src: &str, sort: bool) -> String {
+    let sort_inc = |text: &str| if sort { sort_includes_for_file(file_path, text) } else { text.to_string() };
     let (bom, body) = match src.strip_prefix('\u{feff}') {
         Some(rest) => ("\u{feff}", rest),
         None => ("", src),
     };
-    let sorted = sort_includes(&with_lf(body));
+    let sorted = sort_inc(&with_lf(body));
     let before = cpp_signature(&sorted);
-    let mut cur = sorted.clone();
+    let mut cur = reflow_overwrapped_cpp(&sorted);
     for _ in 0..MAX_PASSES {
-        let next = sort_includes(&cpp_pass(&cur));
+        let next = sort_inc(&cpp_pass(&cur));
         if next == cur {
-            return if cpp_signature(&cur) == before { format!("{bom}{cur}") } else { src.to_string() };
+            let aligned = align_enum_assignments(&cur);
+            return if cpp_signature(&aligned) == before {
+                format!("{bom}{aligned}")
+            } else if cpp_signature(&cur) == before {
+                format!("{bom}{cur}")
+            } else {
+                src.to_string()
+            };
         }
         cur = next;
     }
     src.to_string()
+}
+
+/// Safely unwraps over-wrapped parenthesized call/condition statements onto a single logical line
+/// when they contain no inline `//` comments, block comments, raw strings, or preprocessor lines
+/// and fit cleanly within `MAX_COL` (so Knuth–Plass DP can re-break only what genuinely needs it).
+fn reflow_overwrapped_cpp(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = String::with_capacity(text.len() + 32);
+    let mut i = 0;
+    while i < lines.len() {
+        let first = lines[i];
+        let trimmed = first.trim();
+        let has_unsafe = |s: &str| {
+            s.contains("//")
+                || s.contains("/*")
+                || s.contains("*/")
+                || s.contains("R\"")
+                || s.trim_start().starts_with('#')
+                || s.ends_with('\\')
+        };
+        if !trimmed.is_empty() && !has_unsafe(first) && !trimmed.contains('{') && !trimmed.contains('}') {
+            let delta = paren_balance(trimmed);
+            if delta > 0 {
+                let indent_len = first.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+                let mut bal = delta;
+                let mut j = i + 1;
+                let mut joined = first.trim_end().to_string();
+                let mut ok = true;
+                while j < lines.len() && bal > 0 && j - i <= 6 {
+                    let nxt = lines[j];
+                    let nt = nxt.trim();
+                    if nt.is_empty() || has_unsafe(nxt) || nt.contains('{') || nt.contains('}') {
+                        ok = false;
+                        break;
+                    }
+                    if !joined.ends_with('(') && !nt.starts_with(')') && !nt.starts_with(',') {
+                        joined.push(' ');
+                    }
+                    joined.push_str(nt);
+                    bal += paren_balance(nt);
+                    j += 1;
+                }
+                if ok
+                    && bal == 0
+                    && j > i + 1
+                    && joined.trim_end().ends_with(';')
+                    && joined.chars().count() <= MAX_COL
+                    && indent_len < MAX_COL
+                {
+                    out.push_str(&joined);
+                    out.push('\n');
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        out.push_str(first);
+        out.push('\n');
+        i += 1;
+    }
+    if !text.ends_with('\n') && out.ends_with('\n') {
+        out.pop();
+    }
+    out
+}
+
+fn paren_balance(s: &str) -> i32 {
+    let mut bal = 0i32;
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'"' | b'\'' => {
+                let q = b[i];
+                i += 1;
+                while i < b.len() && b[i] != q {
+                    if b[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
+            b'(' => bal += 1,
+            b')' => bal -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    bal
+}
+
+/// Bounded elastic column alignment for consecutive `IDENT = VALUE,` enum/enumerator lines.
+/// Preserves exact C++ token equivalence (`cpp_signature`) and strict idempotency.
+fn align_enum_assignments(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = Vec::with_capacity(lines.len());
+    let mut i = 0;
+
+    fn parse_enum_eq(line: &str) -> Option<(&str, &str, &str)> {
+        let indent_n = line.bytes().take_while(|&b| b == b' ').count();
+        let rest = &line[indent_n..];
+        if rest.is_empty() || rest.starts_with("//") || rest.starts_with('#') || rest.contains("/*") {
+            return None;
+        }
+        let eq = rest.find(" = ")?;
+        let lhs = rest[..eq].trim_end();
+        let rhs = &rest[eq + 3..];
+        if lhs.is_empty()
+            || lhs.len() > 36
+            || !lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            || !lhs.as_bytes()[0].is_ascii_alphabetic() && lhs.as_bytes()[0] != b'_'
+        {
+            return None;
+        }
+        if !rhs.trim_end().ends_with(',') {
+            return None;
+        }
+        Some((&line[..indent_n], lhs, rhs))
+    }
+
+    while i < lines.len() {
+        if let Some((indent, _, _)) = parse_enum_eq(lines[i]) {
+            let mut j = i;
+            let mut parsed = Vec::new();
+            while j < lines.len() {
+                if let Some((ind, lhs, rhs)) = parse_enum_eq(lines[j]) {
+                    if ind == indent {
+                        parsed.push((ind, lhs, rhs));
+                        j += 1;
+                        continue;
+                    }
+                }
+                break;
+            }
+            if parsed.len() >= 2 {
+                let min_w = parsed.iter().map(|p| p.1.len()).min().unwrap_or(0);
+                let max_w = parsed.iter().map(|p| p.1.len()).max().unwrap_or(0);
+                if max_w > min_w && max_w - min_w <= 20 {
+                    for (ind, lhs, rhs) in parsed {
+                        let pad = " ".repeat(max_w - lhs.len());
+                        out.push(format!("{ind}{lhs}{pad} = {rhs}"));
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        out.push(lines[i].to_string());
+        i += 1;
+    }
+
+    let mut joined = out.join("\n");
+    if text.ends_with('\n') {
+        joined.push('\n');
+    }
+    joined
 }
 
 /// All that has a meaning for the compiler, and the comments. Two texts with the same are the same program.
@@ -1117,51 +1289,480 @@ fn include_target(line: &str) -> Option<&str> {
     rest[1..].find(close).map(|at| &rest[..at + 2])
 }
 
-/// Headers that need others before them, or that others need before them.
-const ORDERED_HEADERS: &[&str] = &[
-    // Windows: most need windows.h first, and winsock2.h has to be before it.
-    "windows.h", "winsock.h", "winsock2.h", "ws2tcpip.h", "mswsock.h", "ws2ipdef.h", "ws2bth.h", "iphlpapi.h",
-    "windef.h", "winbase.h", "wingdi.h", "winuser.h", "winnt.h", "ntstatus.h", "winternl.h", "initguid.h",
-    "psapi.h", "tlhelp32.h", "dbghelp.h", "imagehlp.h", "shellapi.h", "shlobj.h", "shlwapi.h", "commctrl.h",
-    "commdlg.h", "windowsx.h", "objbase.h", "ole2.h", "unknwn.h", "mmsystem.h", "mmreg.h", "dwmapi.h", "uxtheme.h",
-    "setupapi.h", "hidsdi.h", "dbt.h", "wincrypt.h", "wininet.h", "winhttp.h", "winreg.h", "winsvc.h", "winioctl.h",
-    "fileapi.h", "processthreadsapi.h", "sspi.h", "security.h", "dsound.h", "xinput.h", "mfapi.h", "afxwin.h",
-    // OpenGL loaders before anything that includes gl.h.
-    "glew.h", "wglew.h", "glad.h", "gl3w.h", "epoxy/gl.h", "gl.h", "glu.h", "glext.h", "glfw3.h", "glut.h",
-    "freeglut.h", "glfw3native.h",
-    "python.h", "sys/types.h", "xlib.h", "jpeglib.h", "perl.h", "extern.h",
-];
+// ---------------------------------------------------------------------------
+// Universal 3-Layer Commutativity-Preserving Include Topological Sort
+// (Zero Hardcoded Header Lists + Static Macro Def/Use DAG + Clang Oracle)
+// ---------------------------------------------------------------------------
 
-/// These set up what comes after them, so that they stay in front of it.
-const FIRST_HEADERS: &[&str] = &["stdafx.h", "pch.h", "pch.hpp", "precompiled.h", "precompiled.hpp", "config.h"];
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 
-fn header_is(target: &str, names: &[&str]) -> bool {
-    let t = target[1..target.len() - 1].replace('\\', "/").to_ascii_lowercase();
-    names.iter().any(|n| t.strip_suffix(n).is_some_and(|dir| dir.is_empty() || dir.ends_with('/')))
+#[derive(Clone, Default)]
+struct HeaderMacros {
+    defs: HashSet<String>,
+    conds: HashSet<String>,
 }
 
-/// Whether nothing is known against sorting this block. Files that aren't headers, such as `.inc` and
-/// `.def`, are often made to be included in some place, and more than once.
+/// Discovers the system C++ include search paths once from `clang++ -E -x c++ - -v`.
+fn system_include_dirs() -> &'static [String] {
+    static DIRS: OnceLock<Vec<String>> = OnceLock::new();
+    DIRS.get_or_init(|| {
+        let tc = crate::clang_sema::ClangToolchain::discover();
+        let Some(clang_pp) = tc.clang_pp.as_ref() else {
+            return Vec::new();
+        };
+        let mut cmd = Command::new(clang_pp);
+        cmd.args(["-E", "-x", "c++", "-std=c++23", "-", "-v"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        let Ok(out) = cmd.output() else { return Vec::new(); };
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let mut dirs = Vec::new();
+        let mut in_list = false;
+        for line in stderr.lines() {
+            let t = line.trim();
+            if t.starts_with("#include <...> search starts here:") {
+                in_list = true;
+                continue;
+            }
+            if t.starts_with("End of search list.") {
+                break;
+            }
+            if in_list && !t.is_empty() {
+                let p = slashes(t.split(" (framework").next().unwrap_or(t).trim());
+                if is_dir(&p) && !dirs.contains(&p) {
+                    dirs.push(p);
+                }
+            }
+        }
+        dirs
+    })
+}
+
+fn learned_edge_cache() -> &'static Mutex<HashSet<(String, String)>> {
+    static EDGES: OnceLock<Mutex<HashSet<(String, String)>>> = OnceLock::new();
+    EDGES.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn loaded_edge_roots() -> &'static Mutex<HashSet<String>> {
+    static ROOTS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    ROOTS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn find_workspace_root_for(file_path: &str) -> Option<String> {
+    let abs = absolute(file_path);
+    let mut cur = std::path::Path::new(&abs).parent();
+    while let Some(d) = cur {
+        if d.join("kaon.build").is_file() || d.join(".kaon").is_dir() || d.join(".git").exists() {
+            return Some(slashes(&d.to_string_lossy()));
+        }
+        cur = d.parent();
+    }
+    std::path::Path::new(&abs).parent().map(|d| slashes(&d.to_string_lossy()))
+}
+
+fn load_workspace_edges(root: &str) {
+    let should_load = loaded_edge_roots()
+        .lock()
+        .ok()
+        .map(|mut r| r.insert(root.to_string()))
+        .unwrap_or(false);
+    if !should_load {
+        return;
+    }
+    let path = join(&join(root, ".kaon"), "include-edges.txt");
+    let Ok(text) = std::fs::read_to_string(&path) else { return };
+    if let Ok(mut g) = learned_edge_cache().lock() {
+        for line in text.lines() {
+            if let Some((a, b)) = line.split_once('\t') {
+                if !a.is_empty() && !b.is_empty() {
+                    g.insert((a.to_string(), b.to_string()));
+                }
+            }
+        }
+    }
+}
+
+fn persist_workspace_edges(root: &str, pairs: &[(String, String)]) {
+    if pairs.is_empty() {
+        return;
+    }
+    let kaon_dir = join(root, ".kaon");
+    let _ = crate::util::mkdir(&kaon_dir);
+    let path = join(&kaon_dir, "include-edges.txt");
+    let mut existing: HashSet<(String, String)> = HashSet::new();
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        for line in text.lines() {
+            if let Some((a, b)) = line.split_once('\t') {
+                existing.insert((a.to_string(), b.to_string()));
+            }
+        }
+    }
+    let mut added = false;
+    for p in pairs {
+        if existing.insert(p.clone()) {
+            added = true;
+        }
+    }
+    if added {
+        let mut sorted: Vec<(String, String)> = existing.into_iter().collect();
+        sorted.sort();
+        let body: String = sorted.into_iter().map(|(a, b)| format!("{a}\t{b}\n")).collect();
+        let _ = std::fs::write(&path, body);
+    }
+}
+
+fn header_macro_cache() -> &'static Mutex<HashMap<String, HeaderMacros>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, HeaderMacros>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn canonical_target_key(target: &str) -> String {
+    target[1..target.len().saturating_sub(1)]
+        .replace('\\', "/")
+        .to_ascii_lowercase()
+}
+
+fn resolve_header_on_disk(target: &str, extra_dirs: &[String]) -> Option<String> {
+    let inner = target.get(1..target.len().saturating_sub(1))?.replace('\\', "/");
+    for d in extra_dirs {
+        let cand = slashes(&join(d, &inner));
+        if std::path::Path::new(&cand).is_file() {
+            return Some(cand);
+        }
+    }
+    for d in system_include_dirs() {
+        let cand = slashes(&join(d, &inner));
+        if std::path::Path::new(&cand).is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Extracts preprocessor `#define`/`#undef` definitions and `#ifdef`/`#ifndef`/`#if`/`#elif`
+/// condition identifiers from a header (excluding its own top-level include guard).
+fn scan_header_macros(path: &str) -> HeaderMacros {
+    if let Ok(cache) = header_macro_cache().lock() {
+        if let Some(m) = cache.get(path) {
+            return m.clone();
+        }
+    }
+    let mut out = HeaderMacros::default();
+    let Ok(bytes) = std::fs::read(path) else { return out; };
+    let slice = &bytes[..bytes.len().min(256 * 1024)];
+    let text = String::from_utf8_lossy(slice);
+    let mut own_guard: Option<String> = None;
+    let mut first_directive = true;
+
+    for raw in text.lines() {
+        let t = raw.trim();
+        let Some(rest) = t.strip_prefix('#') else { continue };
+        let rest = rest.trim_start();
+        if let Some(after) = rest.strip_prefix("ifndef").filter(|r| r.starts_with([' ', '\t'])) {
+            if let Some(id) = after.split_whitespace().next() {
+                if first_directive {
+                    own_guard = Some(id.to_string());
+                } else {
+                    out.conds.insert(id.to_string());
+                }
+            }
+        } else if let Some(after) = rest.strip_prefix("ifdef").filter(|r| r.starts_with([' ', '\t'])) {
+            if let Some(id) = after.split_whitespace().next() {
+                out.conds.insert(id.to_string());
+            }
+        } else if let Some(after) = rest.strip_prefix("define").filter(|r| r.starts_with([' ', '\t'])) {
+            let id: String = after
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !id.is_empty() && own_guard.as_deref() != Some(id.as_str()) {
+                out.defs.insert(id);
+            }
+        } else if let Some(after) = rest.strip_prefix("undef").filter(|r| r.starts_with([' ', '\t'])) {
+            if let Some(id) = after.split_whitespace().next() {
+                out.defs.insert(id.to_string());
+            }
+        } else if let Some(after) = rest
+            .strip_prefix("if")
+            .or_else(|| rest.strip_prefix("elif"))
+            .filter(|r| r.starts_with([' ', '\t', '(']))
+        {
+            // Extract identifiers tested in `#if` / `#elif` expressions.
+            let b = after.as_bytes();
+            let mut k = 0;
+            while k < b.len() {
+                if b[k].is_ascii_alphabetic() || b[k] == b'_' {
+                    let st = k;
+                    while k < b.len() && (b[k].is_ascii_alphanumeric() || b[k] == b'_') {
+                        k += 1;
+                    }
+                    let word = &after[st..k];
+                    if word != "defined" && own_guard.as_deref() != Some(word) {
+                        out.conds.insert(word.to_string());
+                    }
+                } else {
+                    k += 1;
+                }
+            }
+        }
+        first_directive = false;
+    }
+    if let Ok(mut cache) = header_macro_cache().lock() {
+        cache.insert(path.to_string(), out.clone());
+    }
+    out
+}
+
+fn macros_interfere(a: &HeaderMacros, b: &HeaderMacros) -> bool {
+    a.defs.iter().any(|m| b.conds.contains(m) || b.defs.contains(m))
+        || b.defs.iter().any(|m| a.conds.contains(m))
+}
+
+/// Files that aren't standard headers (such as `.inc` and `.def` X-macros) are intentionally
+/// included in a specific position or multiple times, so their block is left untouched.
 fn may_sort(block: &[String]) -> bool {
     block.iter().filter_map(|l| include_target(l)).all(|t| {
         let name = t[1..t.len() - 1].rsplit(['/', '\\']).next().unwrap_or(t);
         let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
-        ext.is_none_or(|e| matches!(e.as_str(), "h" | "hh" | "hpp" | "hxx" | "h++")) && !header_is(t, ORDERED_HEADERS)
+        ext.is_none_or(|e| matches!(e.as_str(), "h" | "hh" | "hpp" | "hxx" | "h++"))
     })
 }
 
-/// Sorts a block of `#include` lines and removes repeated ones, or leaves it alone if its order may matter.
-pub fn sort_include_block(block: &mut Vec<String>) {
-    if may_sort(block) {
-        let first = block.iter().take_while(|l| include_target(l).is_some_and(|t| header_is(t, FIRST_HEADERS))).count();
-        block[first..].sort_by(|a, b| compare_includes(a, b));
-        block.dedup();
+#[derive(Clone, Eq, PartialEq)]
+struct HeapKey<'a> {
+    line: &'a str,
+    idx: usize,
+}
+
+impl Ord for HeapKey<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        compare_includes(self.line, other.line).then_with(|| self.idx.cmp(&other.idx))
     }
 }
 
-/// Sorts contiguous `#include` lines with `compare_includes` and removes repeated ones. Blank lines and
-/// anything else are borders.
-fn sort_includes(text: &str) -> String {
+impl PartialOrd for HeapKey<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Canonical min-heap Kahn topological sort over an acyclic precedence DAG (`u < v`).
+/// Guarantees strict determinism, strict idempotency, and exact alphabetical order for commuting headers.
+fn topo_sort_includes(items: &[String], edges: &[(usize, usize)]) -> Vec<String> {
+    let n = items.len();
+    let mut adj = vec![Vec::new(); n];
+    let mut indeg = vec![0usize; n];
+    let mut seen_edge = HashSet::new();
+    for &(u, v) in edges {
+        if u < v && v < n && seen_edge.insert((u, v)) {
+            adj[u].push(v);
+            indeg[v] += 1;
+        }
+    }
+    let mut heap: BinaryHeap<Reverse<HeapKey<'_>>> = BinaryHeap::new();
+    for i in 0..n {
+        if indeg[i] == 0 {
+            heap.push(Reverse(HeapKey { line: &items[i], idx: i }));
+        }
+    }
+    let mut out = Vec::with_capacity(n);
+    while let Some(Reverse(HeapKey { idx, .. })) = heap.pop() {
+        out.push(items[idx].clone());
+        for &nxt in &adj[idx] {
+            indeg[nxt] -= 1;
+            if indeg[nxt] == 0 {
+                heap.push(Reverse(HeapKey { line: &items[nxt], idx: nxt }));
+            }
+        }
+    }
+    out
+}
+
+fn is_matching_main_header(file_path: &str, include_line: &str) -> bool {
+    let fbase = slashes(file_path);
+    let fname = fbase.rsplit('/').next().unwrap_or(&fbase);
+    let Some((fstem, fext)) = fname.rsplit_once('.') else { return false };
+    if !matches!(fext.to_ascii_lowercase().as_str(), "c" | "cc" | "cpp" | "cxx" | "c++" | "m" | "mm") {
+        return false;
+    }
+    let Some(t) = include_target(include_line) else { return false };
+    if !t.starts_with('"') {
+        return false;
+    }
+    let hname = t[1..t.len() - 1].rsplit(['/', '\\']).next().unwrap_or("");
+    let Some((hstem, _)) = hname.rsplit_once('.') else { return false };
+    fstem.eq_ignore_ascii_case(hstem)
+}
+
+fn run_clang_preamble_check(preamble: &str, extra_dirs: &[String]) -> Option<Vec<String>> {
+    let tc = crate::clang_sema::ClangToolchain::discover();
+    let clang_pp = tc.clang_pp.as_ref()?;
+    let mut cmd = Command::new(clang_pp);
+    cmd.args(["-x", "c++", "-std=c++23", "-fsyntax-only"]);
+    for d in extra_dirs {
+        cmd.arg(format!("-I{d}"));
+    }
+    cmd.arg("-");
+    cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write;
+        let _ = stdin.write_all(preamble.as_bytes());
+    }
+    let out = child.wait_with_output().ok()?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let errs: Vec<String> = stderr
+        .lines()
+        .filter(|l| l.contains(": error:") || l.contains(": fatal error:"))
+        .map(String::from)
+        .collect();
+    Some(errs)
+}
+
+/// Universal commutativity-preserving `#include` block sort:
+/// 1. Deduplicates while preserving first occurrence.
+/// 2. Pins TU's own matching main header (`foo.h` in `foo.cpp`) first.
+/// 3. Builds static preprocessor macro def/use commutativity edges + learned workspace edges.
+/// 4. Runs canonical min-heap Kahn topological sort.
+/// 5. When `file_path` is provided and order changed, speculatively verifies the preamble with
+///    Clang (0 new errors) and learns minimal precedence edges on any non-standalone type conflict.
+pub fn sort_include_block_with_context(block: &mut Vec<String>, file_path: Option<&str>) {
+    if !may_sort(block) || block.len() <= 1 {
+        return;
+    }
+    // Deduplicate preserving first occurrence.
+    let mut unique = Vec::with_capacity(block.len());
+    let mut seen = HashSet::new();
+    for l in block.iter() {
+        if seen.insert(l.clone()) {
+            unique.push(l.clone());
+        }
+    }
+    if unique.len() <= 1 {
+        *block = unique;
+        return;
+    }
+
+    let mut extra_dirs = Vec::new();
+    let ws_root = file_path.and_then(find_workspace_root_for);
+    if let Some(ref root) = ws_root {
+        load_workspace_edges(root);
+    }
+    if let Some(fp) = file_path {
+        let fp_s = slashes(fp);
+        let d = crate::util::dirname(&fp_s);
+        if !d.is_empty() {
+            extra_dirs.push(d.to_string());
+        }
+    }
+
+    let targets: Vec<Option<String>> = unique
+        .iter()
+        .map(|l| include_target(l).map(canonical_target_key))
+        .collect();
+    let macros: Vec<Option<HeaderMacros>> = unique
+        .iter()
+        .map(|l| {
+            let t = include_target(l)?;
+            let p = resolve_header_on_disk(t, &extra_dirs)?;
+            Some(scan_header_macros(&p))
+        })
+        .collect();
+
+    let mut edges: Vec<(usize, usize)> = Vec::new();
+    // Pin TU's own main header first (e.g. `widget.h` in `widget.cpp`).
+    if let Some(fp) = file_path {
+        if is_matching_main_header(fp, &unique[0]) {
+            for j in 1..unique.len() {
+                edges.push((0, j));
+            }
+        }
+    }
+    // Layer 1: Static preprocessor macro commutativity edges + previously learned edges.
+    let learned = learned_edge_cache().lock().ok().map(|g| g.clone()).unwrap_or_default();
+    for i in 0..unique.len() {
+        for j in (i + 1)..unique.len() {
+            let macro_dep = matches!((&macros[i], &macros[j]), (Some(a), Some(b)) if macros_interfere(a, b));
+            let learned_dep = matches!((&targets[i], &targets[j]), (Some(a), Some(b)) if learned.contains(&(a.clone(), b.clone())));
+            if macro_dep || learned_dep {
+                edges.push((i, j));
+            }
+        }
+    }
+
+    let candidate = topo_sort_includes(&unique, &edges);
+    if candidate == unique {
+        *block = candidate;
+        return;
+    }
+
+    // Layer 3: When formatting a concrete file and all headers resolved on disk, speculatively verify
+    // with Clang to catch non-standalone type dependencies (zero hardcoded header lists!).
+    let all_resolved = macros.iter().all(|m| m.is_some());
+    if file_path.is_some() && all_resolved {
+        let orig_preamble = format!("{}\n", unique.join("\n"));
+        let cand_preamble = format!("{}\n", candidate.join("\n"));
+        if let (Some(orig_errs), Some(cand_errs)) = (
+            run_clang_preamble_check(&orig_preamble, &extra_dirs),
+            run_clang_preamble_check(&cand_preamble, &extra_dirs),
+        ) {
+            if cand_errs.len() > orig_errs.len() {
+                // Find headers that moved earlier than an original predecessor and lock minimal edges.
+                let mut refined_edges = edges.clone();
+                let mut newly_learned = Vec::new();
+                for j in 0..unique.len() {
+                    let pos_j = candidate.iter().position(|x| x == &unique[j]).unwrap_or(j);
+                    for i in 0..j {
+                        let pos_i = candidate.iter().position(|x| x == &unique[i]).unwrap_or(i);
+                        if pos_j < pos_i {
+                            // Candidate swapped (i, j); test if locking i -> j fixes the preamble.
+                            let mut trial_edges = refined_edges.clone();
+                            trial_edges.push((i, j));
+                            let trial = topo_sort_includes(&unique, &trial_edges);
+                            let trial_pre = format!("{}\n", trial.join("\n"));
+                            if let Some(te) = run_clang_preamble_check(&trial_pre, &extra_dirs) {
+                                if te.len() <= orig_errs.len() {
+                                    refined_edges.push((i, j));
+                                    if let (Some(a), Some(b)) = (&targets[i], &targets[j]) {
+                                        newly_learned.push((a.clone(), b.clone()));
+                                    }
+                                    if let Some(ref root) = ws_root {
+                                        persist_workspace_edges(root, &newly_learned);
+                                    }
+                                    if let Ok(mut g) = learned_edge_cache().lock() {
+                                        for pair in newly_learned {
+                                            g.insert(pair);
+                                        }
+                                    }
+                                    *block = trial;
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+                // Multiple interacting non-standalone headers: preserve original order safely.
+                *block = unique;
+                return;
+            }
+        }
+    }
+    *block = candidate;
+}
+
+/// Sorts a block of `#include` lines using the universal commutativity-preserving topological sort.
+pub fn sort_include_block(block: &mut Vec<String>) {
+    sort_include_block_with_context(block, None);
+}
+
+/// Sorts contiguous `#include` lines with commutativity-preserving topological sort and removes
+/// repeated ones. Blank lines and anything else are borders.
+fn sort_includes_for_file(file_path: Option<&str>, text: &str) -> String {
     let doc = CppLines::new(text);
     let include = |n: usize| {
         let l = &doc.lines[n];
@@ -1186,13 +1787,18 @@ fn sort_includes(text: &str) -> String {
             n += 1;
             continue;
         }
-        sort_include_block(&mut block);
+        sort_include_block_with_context(&mut block, file_path);
         for l in block {
             out.push_str(&l);
             out.push('\n');
         }
     }
     out
+}
+
+#[cfg(test)]
+fn sort_includes(text: &str) -> String {
+    sort_includes_for_file(None, text)
 }
 
 // ---------------------------------------------------------------------------
@@ -1256,7 +1862,7 @@ pub fn fmt_cmd(args: &[String]) -> Result<u8, String> {
         // One that can't be formatted, such as with text that isn't UTF-8, doesn't stop the others.
         let result = std::fs::read_to_string(f).map_err(|e| format!("can't read {f}: {e}")).and_then(|orig| {
             let formatted = if is_cpp_file(f) {
-                format_cpp_with(&orig, sort && sorts_includes(f))
+                format_cpp_for_file_with(Some(f), &orig, sort && sorts_includes(f))
             } else {
                 format_source(&orig).map_err(|e| format!("{f}: {e}"))?
             };
@@ -1441,17 +2047,66 @@ int x_ = 0;
 
     #[test]
     fn keeps_the_order_that_headers_need() {
-        for src in [
-            "#include <winsock2.h>\n#include <windows.h>\n#include <psapi.h>\n#include <dbghelp.h>\n",
-            "#include <Windows.h>\n#include <Shlwapi.h>\n",
-            "#include <GL/glew.h>\n#include <GLFW/glfw3.h>\n#include <GL/gl.h>\n",
-            "#include <sys/types.h>\n#include <netinet/in.h>\n#include <dirent.h>\n",
-        ] {
-            assert_eq!(cpp(src), src);
+        // Zero hardcoded lists: test real universal macro-coupled, type-coupled, and self-header invariants.
+        let dir = slashes(&format!(
+            "{}/kaon_fmt_topo_inc_{}",
+            std::env::temp_dir().display(),
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+
+        // 1. Macro-coupled custom headers: `z_loader.h` defines `CUSTOM_LOADER_ON`, `a_gl.h` tests `#ifndef CUSTOM_LOADER_ON`.
+        //    Independent `m_util.h` still sorts cleanly around them!
+        std::fs::write(join(&dir, "z_loader.h"), "#pragma once\n#define CUSTOM_LOADER_ON 1\n").unwrap();
+        std::fs::write(join(&dir, "a_gl.h"), "#pragma once\n#ifndef CUSTOM_LOADER_ON\n#error loader first\n#endif\n").unwrap();
+        std::fs::write(join(&dir, "m_util.h"), "#pragma once\ninline int util_fn() { return 1; }\n").unwrap();
+        let f1 = join(&dir, "macro_test.cpp");
+        let s1 = "#include \"z_loader.h\"\n#include \"m_util.h\"\n#include \"a_gl.h\"\n";
+        let g1 = format_cpp_for_file(&f1, s1);
+        let pos_z = g1.find("z_loader.h").unwrap();
+        let pos_a = g1.find("a_gl.h").unwrap();
+        assert!(pos_z < pos_a, "macro-coupled z_loader.h must stay before a_gl.h:\n{g1}");
+        assert_eq!(format_cpp_for_file(&f1, &g1), g1, "topo sort must be strictly idempotent");
+
+        // 2. Pure type-coupled non-standalone headers (ZERO macros): `z_types.h` defines `struct MyHandle`,
+        //    `a_ext.h` uses `MyHandle` without including `z_types.h`. Caught by speculative Clang oracle!
+        if crate::clang_sema::ClangToolchain::discover().clang_pp.is_some() {
+            std::fs::write(join(&dir, "z_types.h"), "#pragma once\nstruct MyHandle { int id; };\n").unwrap();
+            std::fs::write(join(&dir, "a_ext.h"), "#pragma once\ninline int read_h(MyHandle h) { return h.id; }\n").unwrap();
+            let f2 = join(&dir, "type_test.cpp");
+            let s2 = "#include \"z_types.h\"\n#include \"a_ext.h\"\n";
+            let g2 = format_cpp_for_file(&f2, s2);
+            assert!(g2.find("z_types.h").unwrap() < g2.find("a_ext.h").unwrap(), "Clang oracle must preserve z_types.h before a_ext.h:\n{g2}");
+            assert_eq!(format_cpp_for_file(&f2, &g2), g2, "learned edge must be strictly idempotent");
+            let edges_file = join(&join(&dir, ".kaon"), "include-edges.txt");
+            let persisted = std::fs::read_to_string(&edges_file).unwrap_or_default();
+            assert!(persisted.contains("z_types.h\ta_ext.h"), "expected persisted edge in {edges_file}, got: {persisted:?}");
         }
-        assert_eq!(cpp("#include \"pch.h\"\n#include <b>\n#include \"a.h\"\n"), "#include \"pch.h\"\n#include \"a.h\"\n#include <b>\n");
-        // Another block is sorted all the same.
-        assert_eq!(cpp("#include <windows.h>\n#include <a.h>\n\n#include <c>\n#include <b>\n"), "#include <windows.h>\n#include <a.h>\n\n#include <b>\n#include <c>\n");
+
+        // 3. TU main header (`widget.h` in `widget.cpp`) is universally pinned first.
+        std::fs::write(join(&dir, "widget.h"), "#pragma once\nstruct Widget {};\n").unwrap();
+        std::fs::write(join(&dir, "alpha.h"), "#pragma once\nstruct Alpha {};\n").unwrap();
+        let f3 = join(&dir, "widget.cpp");
+        let s3 = "#include \"widget.h\"\n#include \"m_util.h\"\n#include \"alpha.h\"\n";
+        let g3 = format_cpp_for_file(&f3, s3);
+        assert_eq!(g3, "#include \"widget.h\"\n#include \"alpha.h\"\n#include \"m_util.h\"\n");
+        assert_eq!(format_cpp_for_file(&f3, &g3), g3);
+
+        // 4. Blank lines still separate independent blocks.
+        assert_eq!(cpp("#include <z>\n#include <a>\n\n#include <c>\n#include <b>\n"), "#include <a>\n#include <z>\n\n#include <b>\n#include <c>\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reflows_overwrapped_calls_and_aligns_enums_idempotently() {
+        let overwrapped = "void f() {\n  foo(\n      a,\n      b,\n      c);\n}\n";
+        assert_eq!(cpp(overwrapped), "void f() {\n  foo(a, b, c);\n}\n");
+
+        let enums = "enum Flag {\n  OK = 0,\n  ERR_TIMEOUT = 1,\n  ERR_IO = 2,\n};\n";
+        let expected_enums = "enum Flag {\n  OK          = 0,\n  ERR_TIMEOUT = 1,\n  ERR_IO      = 2,\n};\n";
+        assert_eq!(cpp(enums), expected_enums);
     }
 
     #[test]

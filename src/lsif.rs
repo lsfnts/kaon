@@ -8,7 +8,6 @@
 //! Usage: `kaon lsif [SOURCE_DIR] [-o dump.lsif | --stdout]`
 
 use crate::cpp_index::{CppSymbol, CppWorkspaceIndex};
-use crate::json;
 use crate::json::Value as Json;
 use crate::lsp::{Columns, PositionEncoding, path_to_uri};
 use crate::util::{absolute, is_dir, normalize, slashes};
@@ -406,7 +405,7 @@ pub fn lsif_cmd(args: &[String]) -> Result<u8, String> {
 mod tests {
     use super::*;
     use crate::json;
-
+    
     #[test]
     fn emits_valid_lsif_0_6_ndjson_graph() {
         let mut ws = CppWorkspaceIndex::new("/proj");

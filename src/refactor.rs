@@ -187,6 +187,19 @@ fn find_enclosing_block(lines: &[&str], target_line: usize) -> Option<(usize, us
             if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
                 break;
             }
+            if b[i].is_ascii_digit() && (i == 0 || !is_ident_byte(b[i - 1])) {
+                i += 1;
+                while i < b.len() {
+                    if b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'.' {
+                        i += 1;
+                    } else if b[i] == b'\'' && i + 1 < b.len() && b[i + 1].is_ascii_alphanumeric() {
+                        i += 2;
+                    } else {
+                        break;
+                    }
+                }
+                continue;
+            }
             if b[i] == b'"' || b[i] == b'\'' {
                 let q = b[i];
                 i += 1;
@@ -224,6 +237,19 @@ fn find_enclosing_function(lines: &[&str], target_line: usize) -> Option<(usize,
         while i < b.len() {
             if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
                 break;
+            }
+            if b[i].is_ascii_digit() && (i == 0 || !is_ident_byte(b[i - 1])) {
+                i += 1;
+                while i < b.len() {
+                    if b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'.' {
+                        i += 1;
+                    } else if b[i] == b'\'' && i + 1 < b.len() && b[i + 1].is_ascii_alphanumeric() {
+                        i += 2;
+                    } else {
+                        break;
+                    }
+                }
+                continue;
             }
             if b[i] == b'"' || b[i] == b'\'' {
                 let q = b[i];
@@ -275,6 +301,19 @@ fn scan_identifiers(src: &str) -> Vec<(String, usize, usize)> {
         if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
             while i < b.len() && b[i] != b'\n' {
                 i += 1;
+            }
+            continue;
+        }
+        if b[i].is_ascii_digit() && (i == 0 || !is_ident_byte(b[i - 1])) {
+            i += 1;
+            while i < b.len() {
+                if b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'.' {
+                    i += 1;
+                } else if b[i] == b'\'' && i + 1 < b.len() && b[i + 1].is_ascii_alphanumeric() {
+                    i += 2;
+                } else {
+                    break;
+                }
             }
             continue;
         }
@@ -388,6 +427,73 @@ fn collect_local_decls(
     decls
 }
 
+fn find_code_expr(line: &str, expr: &str, in_block: &mut bool) -> Option<usize> {
+    let b = line.as_bytes();
+    let eb = expr.as_bytes();
+    if eb.is_empty() {
+        return None;
+    }
+    let left_bound = is_ident_byte(eb[0]);
+    let right_bound = is_ident_byte(eb[eb.len() - 1]);
+    let mut i = 0;
+    while i < b.len() {
+        if *in_block {
+            if b[i] == b'*' && i + 1 < b.len() && b[i + 1] == b'/' {
+                *in_block = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
+            break;
+        }
+        if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+            *in_block = true;
+            i += 2;
+            continue;
+        }
+        if b[i].is_ascii_digit() && (i == 0 || !is_ident_byte(b[i - 1])) {
+            i += 1;
+            while i < b.len() {
+                if b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'.' {
+                    i += 1;
+                } else if b[i] == b'\'' && i + 1 < b.len() && b[i + 1].is_ascii_alphanumeric() {
+                    i += 2;
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
+        if b[i] == b'"' || b[i] == b'\'' {
+            let q = b[i];
+            i += 1;
+            while i < b.len() {
+                if b[i] == b'\\' && i + 1 < b.len() {
+                    i += 2;
+                } else if b[i] == q {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if i + eb.len() <= b.len() && &b[i..i + eb.len()] == eb {
+            let left_ok = !left_bound || i == 0 || !is_ident_byte(b[i - 1]);
+            let right_ok = !right_bound || i + eb.len() == b.len() || !is_ident_byte(b[i + eb.len()]);
+            if left_ok && right_ok {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 // ---------------------------------------------------------------------------
 // 1. Extract Variable (`refactor.extract.variable`)
 // ---------------------------------------------------------------------------
@@ -438,9 +544,10 @@ pub fn extract_variable(
     // Beyond SOTA: also deduplicate identical occurrences of `expr` later in the same block!
     let mut dup_count = 0usize;
     if let Some((_, block_end)) = find_enclosing_block(&lines, sl) {
+        let mut in_block = false;
         for ln in (sl + 1)..block_end {
             let l = lines[ln];
-            if let Some(pos) = l.find(expr) {
+            if let Some(pos) = find_code_expr(l, expr, &mut in_block) {
                 edits.push(TextEdit {
                     file: file.to_string(),
                     start_line: ln,
@@ -1095,6 +1202,9 @@ pub fn implement_pure_virtuals(
                     && !lt.ends_with(';')
                 {
                     if let Some((_, bend)) = find_enclosing_block(&slines, i) {
+                        if bend <= i + 1 {
+                            continue;
+                        }
                         for bl in &slines[(i + 1)..bend] {
                             let bt = bl.trim();
                             if bt.starts_with("virtual ") && bt.contains("= 0;") && bt.contains('(') {
@@ -1147,11 +1257,37 @@ pub fn modernize_deducing_this(file: &str, text: &str, line: usize) -> Option<Re
     let lines: Vec<&str> = text.lines().collect();
     let raw = *lines.get(line)?;
     let trimmed = raw.trim();
-    if trimmed.contains("this ") || trimmed.starts_with("static ") || !trimmed.contains('(') || !trimmed.contains(") const") {
+    if trimmed.contains("this ") || trimmed.starts_with("static ") {
         return None;
     }
-    let paren_open = raw.find('(')?;
-    let paren_close = raw.find(") const")?;
+    // Skip leading C++ `[[...]]` attributes before locating the parameter list `(`.
+    let mut scan = 0usize;
+    while let Some(rel) = raw[scan..].find("[[") {
+        let attr_start = scan + rel;
+        if raw[scan..attr_start].contains('(') {
+            break;
+        }
+        let end_rel = raw[attr_start + 2..].find("]]")?;
+        scan = attr_start + 2 + end_rel + 2;
+    }
+    let paren_open = scan + raw[scan..].find('(')?;
+    // Match `) const` only as a standalone qualifier (not `consteval`/`constexpr`, etc.).
+    let mut search = paren_open + 1;
+    let paren_close = loop {
+        let rel = raw[search..].find(") const")?;
+        let pos = search + rel;
+        let after = &raw[pos + 7..];
+        let valid_after = after.is_empty()
+            || after.starts_with(|c: char| c.is_ascii_whitespace() || matches!(c, '{' | ';' | ':'))
+            || after.starts_with("->")
+            || after.starts_with("noexcept")
+            || after.starts_with("override")
+            || after.starts_with("final");
+        if valid_after {
+            break pos;
+        }
+        search = pos + 7;
+    };
     if paren_close <= paren_open {
         return None;
     }
@@ -1218,6 +1354,9 @@ pub fn modernize_range_for(file: &str, text: &str, line: usize) -> Option<Refact
         return None;
     }
     let (_, block_end) = find_enclosing_block(&lines, line)?;
+    if block_end <= line + 1 {
+        return None;
+    }
     let body = lines[(line + 1)..block_end].join("\n");
     let indexed_pat = format!("{container}[{idx_var}]");
     if !body.contains(&indexed_pat) {
@@ -1390,6 +1529,329 @@ pub fn auto_include_for_diagnostics(file: &str, text: &str, diag_messages: &[Str
     actions
 }
 
+// ---------------------------------------------------------------------------
+// 11. ABI-Optimal Struct/Class Field Packing (Clang `-fdump-record-layouts`)
+// ---------------------------------------------------------------------------
+
+/// Reorders direct fields of a `struct`/`class` at `line` into descending-alignment optimal
+/// order when Clang's ABI record layout proves it saves padding bytes.
+pub fn pack_struct_fields(
+    ws: &CppWorkspaceIndex,
+    file: &str,
+    text: &str,
+    line: usize,
+) -> Option<RefactorAction> {
+    let lines: Vec<&str> = text.lines().collect();
+    let header = lines.get(line)?.trim();
+    let rest = header
+        .strip_prefix("struct ")
+        .or_else(|| header.strip_prefix("class "))?;
+    let name: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    if name.is_empty() {
+        return None;
+    }
+    let layouts = crate::clang_sema::query_record_layouts(ws, file, text);
+    let layout = layouts.into_iter().find(|l| l.name == name)?;
+    if layout.savings_bytes == 0 || layout.optimal_order.len() < 2 {
+        return None;
+    }
+    let (block_start, block_end) = find_enclosing_block(&lines, line)?;
+    // Map each field name in `optimal_order` to its exact declaration line inside the struct body.
+    let mut field_lines: Vec<(usize, String, String)> = Vec::new();
+    for ln in (block_start + 1)..block_end {
+        let t = lines[ln].trim();
+        if !t.ends_with(';') || t.contains('(') || t.starts_with("//") || t.starts_with("#") {
+            continue;
+        }
+        let decl_no_init = t.split('=').next().unwrap_or(t).trim_end_matches(';').trim();
+        if let Some(fname) = decl_no_init.split_whitespace().last() {
+            let clean = fname.trim_start_matches(['*', '&']).split('[').next().unwrap_or(fname);
+            if layout.optimal_order.iter().any(|o| o == clean) {
+                field_lines.push((ln, clean.to_string(), lines[ln].to_string()));
+            }
+        }
+    }
+    if field_lines.len() != layout.optimal_order.len() {
+        return None;
+    }
+    let first_ln = field_lines.first()?.0;
+    let last_ln = field_lines.last()?.0;
+    // Only reorder contiguous field blocks (no interleaved access specifiers/methods).
+    if last_ln - first_ln + 1 != field_lines.len() {
+        return None;
+    }
+    let mut reordered = String::new();
+    for opt_name in &layout.optimal_order {
+        let (_, _, raw) = field_lines.iter().find(|(_, n, _)| n == opt_name)?;
+        reordered.push_str(raw);
+        reordered.push('\n');
+    }
+    Some(RefactorAction {
+        title: format!(
+            "Kaon: Pack `{name}` fields optimally (saves {} B: {} -> {} B)",
+            layout.savings_bytes, layout.sizeof_bytes, layout.optimal_sizeof
+        ),
+        kind: "refactor.rewrite.pack_struct",
+        edits: vec![TextEdit {
+            file: file.to_string(),
+            start_line: first_ln,
+            start_col: 0,
+            end_line: last_ln + 1,
+            end_col: 0,
+            new_text: reordered,
+        }],
+    })
+}
+
+
+
+// ---------------------------------------------------------------------------
+// 13. Clang-Verified Unused `#include` Pruning
+// ---------------------------------------------------------------------------
+
+/// Speculatively removes each non-main `#include` directive and verifies with Clang that zero
+/// new diagnostics are introduced, returning a single clean `RefactorAction` removing all unused includes.
+pub fn prune_unused_includes(ws: &CppWorkspaceIndex, file: &str, text: &str) -> Option<RefactorAction> {
+    let lines: Vec<&str> = text.lines().collect();
+    let file_stem = crate::util::slashes(file)
+        .rsplit('/')
+        .next()
+        .unwrap_or(file)
+        .rsplit_once('.')
+        .map(|(s, _)| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let mut removed_lines: Vec<usize> = Vec::new();
+    let mut cur_lines: Vec<Option<&str>> = lines.iter().copied().map(Some).collect();
+    let mut cur_text = text.to_string();
+
+    for (idx, raw) in lines.iter().enumerate() {
+        let t = raw.trim();
+        if !t.starts_with("#include ") && !t.starts_with("#include\t") {
+            continue;
+        }
+        // Skip X-macros (.inc/.def) and TU's own matching main header.
+        let lower = t.to_ascii_lowercase();
+        if lower.contains(".inc") || lower.contains(".def") {
+            continue;
+        }
+        if !file_stem.is_empty() && t.contains('"') {
+            let inner = t.split('"').nth(1).unwrap_or("");
+            let hstem = inner
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(inner)
+                .rsplit_once('.')
+                .map(|(s, _)| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if hstem == file_stem {
+                continue;
+            }
+        }
+        cur_lines[idx] = None;
+        let mut trial = String::with_capacity(cur_text.len());
+        for l in cur_lines.iter().flatten() {
+            trial.push_str(l);
+            trial.push('\n');
+        }
+        let vr = verify_refactor_with_clang(ws, file, &cur_text, &trial);
+        if vr.passed {
+            removed_lines.push(idx);
+            cur_text = trial;
+        } else {
+            cur_lines[idx] = Some(*raw);
+        }
+    }
+    if removed_lines.is_empty() {
+        return None;
+    }
+    let edits: Vec<TextEdit> = removed_lines
+        .iter()
+        .map(|&ln| TextEdit {
+            file: file.to_string(),
+            start_line: ln,
+            start_col: 0,
+            end_line: if ln + 1 < lines.len() { ln + 1 } else { ln },
+            end_col: if ln + 1 < lines.len() { 0 } else { lines[ln].len() },
+            new_text: String::new(),
+        })
+        .collect();
+    Some(RefactorAction {
+        title: format!("Kaon: Prune {} unused `#include`(s) (Clang-verified)", removed_lines.len()),
+        kind: "source.organizeImports.prune_includes",
+        edits,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 14. Cross-TU Atomic Refactoring Verification
+// ---------------------------------------------------------------------------
+
+/// Verifies a refactoring edit against Clang for `file` AND, when `file` is a header,
+/// checks up to 6 direct workspace includers (`ws.header_includers`) so header edits
+/// cannot silently break downstream translation units.
+pub fn verify_refactor_cross_tu(
+    ws: &CppWorkspaceIndex,
+    file: &str,
+    before: &str,
+    after: &str,
+) -> VerifyResult {
+    let mut vr = verify_refactor_with_clang(ws, file, before, after);
+    if !vr.passed {
+        return vr;
+    }
+    let norm = crate::util::normalize(&crate::util::slashes(file));
+    let base_name = norm.rsplit('/').next().unwrap_or(&norm).to_ascii_lowercase();
+    let mut inc_set: Vec<String> = ws
+        .header_includers
+        .get(&norm)
+        .cloned()
+        .unwrap_or_default();
+    if inc_set.is_empty() {
+        for (fpath, fidx) in &ws.files {
+            if fidx.includes.iter().any(|inc| {
+                inc.resolved
+                    .as_deref()
+                    .is_some_and(|r| crate::util::normalize(&crate::util::slashes(r)).eq_ignore_ascii_case(&norm))
+                    || inc.header.rsplit(['/', '\\']).next().unwrap_or(&inc.header).eq_ignore_ascii_case(&base_name)
+            }) {
+                inc_set.push(fpath.clone());
+            }
+        }
+    }
+    let includers: Vec<String> = inc_set
+        .into_iter()
+        .filter(|p| !crate::util::normalize(&crate::util::slashes(p)).eq_ignore_ascii_case(&norm))
+        .take(6)
+        .collect();
+    if includers.is_empty() {
+        return vr;
+    }
+
+    let mut baselines: Vec<(String, String, HashSet<String>)> = Vec::new();
+    for inc in &includers {
+        let Ok(inc_text) = std::fs::read_to_string(inc) else { continue };
+        let diags = crate::lsp::check_syntax(inc, &inc_text, ws).ok().flatten().unwrap_or_default();
+        let errs: HashSet<String> = diags
+            .iter()
+            .filter(|d| d["severity"].as_u64() == Some(1))
+            .filter_map(|d| d["message"].as_str().map(String::from))
+            .collect();
+        baselines.push((inc.clone(), inc_text, errs));
+    }
+
+    let mut open = crate::cpp_index::Open::new();
+    open.insert(
+        crate::cpp_index::path_key(file),
+        crate::cpp_index::OpenFile::new(file, &std::sync::Arc::from(after)),
+    );
+    for (inc, inc_text, base_errs) in &baselines {
+        let after_diags = crate::lsp::check_syntax_with_overlay(inc, inc_text, ws, &open)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        for d in &after_diags {
+            if d["severity"].as_u64() == Some(1) {
+                if let Some(m) = d["message"].as_str() {
+                    if !base_errs.contains(m) {
+                        vr.passed = false;
+                        vr.after_errors += 1;
+                        vr.new_messages.push(format!("[includer {inc}] {m}"));
+                    }
+                }
+            }
+        }
+    }
+    vr
+}
+
+// ---------------------------------------------------------------------------
+// 15. Universal C++23 Real-Time / Hot-Path, Noexcept & ABI Padding Auditor
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HotpathFinding {
+    pub category: String, // "hotpath-alloc" | "hotpath-lock" | "noexcept-throw" | "abi-padding"
+    pub line: usize,      // 0-based
+    pub symbol: String,
+    pub message: String,
+}
+
+/// Universal C++23 hot-path & real-time safety auditor: inspects functions marked
+/// `noexcept`, `[[gnu::hot]]`, `[[clang::nonblocking]]`, `[[clang::nonallocating]]`,
+/// or `// kaon:hot` / `// kaon:realtime` for transitive heap allocations, mutex locks,
+/// or exceptions via the call-graph effect analyzer, plus Clang ABI record padding waste.
+pub fn audit_hotpath(ws: &CppWorkspaceIndex, file: &str, text: &str) -> Vec<HotpathFinding> {
+    let mut findings = Vec::new();
+    let lines: Vec<&str> = text.lines().collect();
+
+    for eff in ws.analyze_effects(file) {
+        let prev = if eff.line > 0 { lines.get(eff.line - 1).copied().unwrap_or("") } else { "" };
+        let cur = lines.get(eff.line).copied().unwrap_or("");
+        let combined = format!("{prev} {cur}");
+        let is_noexcept = cur.contains("noexcept");
+        let is_nonblocking = combined.contains("clang::nonblocking")
+            || combined.contains("clang::nonallocating")
+            || combined.contains("gnu::hot")
+            || combined.contains("kaon:hot")
+            || combined.contains("kaon:realtime");
+
+        if !is_noexcept && !is_nonblocking {
+            continue;
+        }
+        let via_note = if eff.via.is_empty() {
+            String::new()
+        } else {
+            format!(" (transitively via `{}`)", eff.via.join("`, `"))
+        };
+        if is_noexcept && eff.throws {
+            findings.push(HotpathFinding {
+                category: "noexcept-throw".into(),
+                line: eff.line,
+                symbol: eff.qualified.clone(),
+                message: format!("`noexcept` function `{}` can throw{via_note}", eff.name),
+            });
+        }
+        if is_nonblocking && eff.allocates {
+            findings.push(HotpathFinding {
+                category: "hotpath-alloc".into(),
+                line: eff.line,
+                symbol: eff.qualified.clone(),
+                message: format!("Heap allocation in hot/nonblocking function `{}`{via_note}", eff.name),
+            });
+        }
+        if is_nonblocking && eff.locks {
+            findings.push(HotpathFinding {
+                category: "hotpath-lock".into(),
+                line: eff.line,
+                symbol: eff.qualified.clone(),
+                message: format!("Mutex lock in hot/nonblocking function `{}`{via_note}", eff.name),
+            });
+        }
+    }
+
+    // Clang ABI record layout padding waste check (only when file is materialized and declares a record)
+    if std::path::Path::new(file).is_file() && (text.contains("struct ") || text.contains("class ")) {
+        for lay in crate::clang_sema::query_record_layouts(ws, file, text) {
+            if lay.savings_bytes > 0 {
+                findings.push(HotpathFinding {
+                    category: "abi-padding".into(),
+                    line: 0,
+                    symbol: lay.name.clone(),
+                    message: format!(
+                        "`{}` wastes {} B of ABI padding ({} B -> {} B optimal; run `kaon refactor pack-struct`)",
+                        lay.name, lay.savings_bytes, lay.sizeof_bytes, lay.optimal_sizeof
+                    ),
+                });
+            }
+        }
+    }
+    findings
+}
+
 /// Collects all applicable interactive refactoring actions for an LSP `codeAction` range.
 pub fn collect_refactor_actions(
     ws: &CppWorkspaceIndex,
@@ -1425,8 +1887,16 @@ pub fn collect_refactor_actions(
     if let Some(a) = modernize_range_for(file, text, sl) {
         actions.push(a);
     }
+    if let Some(a) = pack_struct_fields(ws, file, text, sl) {
+        actions.push(a);
+    }
     if sl <= 2 {
         if let Some(a) = modernize_header_guard(file, text) {
+            actions.push(a);
+        }
+    }
+    if text.lines().nth(sl).is_some_and(|l| l.trim_start().starts_with("#include")) {
+        if let Some(a) = prune_unused_includes(ws, file, text) {
             actions.push(a);
         }
     }
@@ -1578,10 +2048,14 @@ int compute(int scale) {
         assert!(applied_a.starts_with("#include \"local.hpp\"\n#include <algorithm>\n#include <expected>\n#include <vector>\n"));
         assert_eq!(crate::fmt::format_cpp(&applied_a), applied_a, "auto-include output must already match format_cpp");
 
-        // Where the order matters, the new one comes last.
+        // Real system Windows headers keep their relative macro-dependency order while `<expected>` sorts cleanly.
         let windows = "#include <winsock2.h>\n#include <windows.h>\n#include <psapi.h>\n";
         let added = auto_include_for_diagnostics("w.cpp", windows, &diags_a[..1]);
-        assert_eq!(apply_text_edits(windows, &added[0].edits), format!("{windows}#include <expected>\n"));
+        let out_w = apply_text_edits(windows, &added[0].edits);
+        assert!(out_w.contains("#include <expected>\n"), "out_w:\n{out_w}");
+        if crate::clang_sema::ClangToolchain::discover().clang_pp.is_some() {
+            assert!(out_w.find("<winsock2.h>").unwrap() < out_w.find("<windows.h>").unwrap(), "out_w:\n{out_w}");
+        }
 
         // 6. Speculative Clang 23 verification guarantees zero regressions on refactored code
         if crate::clang_sema::ClangToolchain::discover().clang_pp.is_some() {
@@ -1594,6 +2068,55 @@ int compute(int scale) {
             let broken = "int f(int x) { return undeclared_xyz; }\n";
             let vr_bad = verify_refactor_with_clang(&ws, "f.cpp", clean, broken);
             assert!(!vr_bad.passed, "broken code should fail speculative Clang verify");
+
+            // 7. ABI-optimal struct field packing (24 B -> 16 B, saves 8 B)
+            let pkt = "struct Packet {\n  unsigned char tag;\n  unsigned long long id;\n  unsigned char flags;\n  int count;\n};\n";
+            let pack_act = pack_struct_fields(&ws, "pkt.hpp", pkt, 0).expect("pack_struct_fields");
+            assert!(pack_act.title.contains("saves 8 B"), "title: {}", pack_act.title);
+            let packed = apply_text_edits(pkt, &pack_act.edits);
+            let vr_pack = verify_refactor_with_clang(&ws, "pkt.hpp", pkt, &packed);
+            assert!(vr_pack.passed, "packed struct must verify cleanly: {:?}", vr_pack);
+        }
+
+        // 8. Clang-verified unused #include pruning + cross-TU atomic verification + universal hot-path auditor
+        if crate::clang_sema::ClangToolchain::discover().clang_pp.is_some() {
+            let dir = normalize(&slashes(&format!(
+                "{}/kaon_prune_xtu_{}",
+                std::env::temp_dir().display(),
+                std::process::id()
+            )));
+            let _ = fs::remove_dir_all(&dir);
+            let _ = mkdir(&dir);
+            let used_h = join(&dir, "used.hpp");
+            let unused_h = join(&dir, "unused.hpp");
+            let main_c = join(&dir, "main.cpp");
+            fs::write(&used_h, "#pragma once\ninline int used_fn() { return 42; }\n").unwrap();
+            fs::write(&unused_h, "#pragma once\ninline int unused_fn() { return 99; }\n").unwrap();
+            let main_src = "#include \"used.hpp\"\n#include \"unused.hpp\"\nint main() { return used_fn(); }\n";
+            fs::write(&main_c, main_src).unwrap();
+
+            let mut ws2 = CppWorkspaceIndex::new(&dir);
+            ws2.index_workspace();
+            let pruned = prune_unused_includes(&ws2, &main_c, main_src).expect("prune unused include");
+            let out_p = apply_text_edits(main_src, &pruned.edits);
+            assert!(out_p.contains("#include \"used.hpp\""), "out_p:\n{out_p}");
+            assert!(!out_p.contains("#include \"unused.hpp\""), "out_p:\n{out_p}");
+
+            // Breaking used.hpp must be caught by cross-TU verification on main.cpp!
+            let orig_used = "#pragma once\ninline int used_fn() { return 42; }\n";
+            let broken_used = "#pragma once\ninline int renamed_fn() { return 42; }\n";
+            let xtu = verify_refactor_cross_tu(&ws2, &used_h, orig_used, broken_used);
+            assert!(!xtu.passed, "cross-TU verify must catch broken includer main.cpp: {:?}", xtu);
+
+            // 9. Universal C++23 hot-path & noexcept auditor (transitive alloc in [[clang::nonblocking]] + throw in noexcept)
+            let hot_f = join(&dir, "hot.cpp");
+            let hot_src = "void alloc_helper() { auto p = std::make_unique<int>(1); }\nvoid throw_helper() { throw 1; }\n[[clang::nonblocking]]\nvoid step_frame(double dt) { alloc_helper(); }\nvoid safe_fn() noexcept { throw_helper(); }\n";
+            fs::write(&hot_f, hot_src).unwrap();
+            ws2.update_file(&hot_f, hot_src);
+            let audit = audit_hotpath(&ws2, &hot_f, hot_src);
+            assert!(audit.iter().any(|f| f.category == "hotpath-alloc"), "audit: {:?}", audit);
+            assert!(audit.iter().any(|f| f.category == "noexcept-throw"), "audit: {:?}", audit);
+            let _ = fs::remove_dir_all(&dir);
         }
     }
 }

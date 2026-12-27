@@ -43,6 +43,82 @@ impl OptValue {
     }
 }
 
+/// Encodes an array option so commas and quotes inside elements survive round-tripping.
+pub fn encode_array_opt(items: &[String]) -> String {
+    let mut out = String::from("[");
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        out.push('\'');
+        for ch in item.chars() {
+            if ch == '\\' || ch == '\'' {
+                out.push('\\');
+            }
+            out.push(ch);
+        }
+        out.push('\'');
+    }
+    out.push(']');
+    out
+}
+
+fn parse_array_opt(text: &str) -> Result<Vec<String>, String> {
+    let trimmed = text.trim();
+    if !(trimmed.starts_with('[') && trimmed.ends_with(']')) {
+        return Ok(text.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect());
+    }
+    let inner = &trimmed[1..trimmed.len() - 1];
+    let mut items = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut saw_quote = false;
+    let mut escaped = false;
+    let push = |items: &mut Vec<String>, cur: &mut String, saw_quote: &mut bool| {
+        let s = if *saw_quote { std::mem::take(cur) } else { cur.trim().to_string() };
+        cur.clear();
+        *saw_quote = false;
+        if !s.is_empty() {
+            items.push(s);
+        }
+    };
+    for c in inner.chars() {
+        if escaped {
+            cur.push(c);
+            escaped = false;
+            continue;
+        }
+        match quote {
+            Some(q) => match c {
+                '\\' => escaped = true,
+                _ if c == q => quote = None,
+                _ => cur.push(c),
+            },
+            None => match c {
+                '\'' | '"' => {
+                    if !saw_quote && cur.trim().is_empty() {
+                        cur.clear();
+                    }
+                    quote = Some(c);
+                    saw_quote = true;
+                }
+                '\\' => escaped = true,
+                ',' => push(&mut items, &mut cur, &mut saw_quote),
+                c if saw_quote && c.is_whitespace() => {}
+                _ => cur.push(c),
+            },
+        }
+    }
+    if escaped {
+        return Err("trailing escape in array option".into());
+    }
+    if quote.is_some() {
+        return Err("unterminated quote in array option".into());
+    }
+    push(&mut items, &mut cur, &mut saw_quote);
+    Ok(items)
+}
+
 impl Opt {
     /// Checks and converts text, as given with `-Dname=text`.
     pub fn parse(&self, name: &str, text: &str) -> Result<OptValue, String> {
@@ -74,12 +150,7 @@ impl Opt {
                 _ => return Err(bad("enabled, disabled or auto")),
             },
             OptKind::Array(choices) => {
-                let items: Vec<String> = if text.starts_with('[') && text.ends_with(']') {
-                    text[1..text.len() - 1].split(',').map(|s| s.trim().trim_matches(['\'', '"']).to_string()).collect()
-                } else {
-                    text.split(',').map(str::to_string).collect()
-                };
-                let items: Vec<String> = items.into_iter().filter(|s| !s.is_empty()).collect();
+                let items = parse_array_opt(text).map_err(|e| format!("option `{name}`: {e}"))?;
                 if let Some(c) = choices
                     && let Some(i) = items.iter().find(|i| !c.contains(i))
                 {
@@ -141,7 +212,43 @@ impl Options {
             "Links that may run at the same time, 0 for no limit",
         );
         add("b_lto", flag(false), "Link-time optimization");
-        add("b_lto_mode", (combo(&["default", "thin"]), text("default")), "Kind of link-time optimization");
+        add(
+            "b_lto_mode",
+            (combo(&["default", "thin", "full"]), text("default")),
+            "Kind of link-time optimization. The default is thin with xclang, full with others",
+        );
+        add("b_target", (OptKind::Str, text("")), "What to build for with xclang, such as aarch64-unknown-linux-musl");
+        add(
+            "b_stdlib",
+            (combo(&["default", "platform"]), text("default")),
+            "C++ standard library: default (the compiler's own) or platform (the system's)",
+        );
+        add("b_symbols", flag(false), "Debug symbols in files of their own: GSYM, and for macOS also dSYM");
+        add(
+            "b_pgo",
+            (combo(&["off", "generate", "use", "auto"]), text("off")),
+            "Profile-guided optimization (Clang and Rust)",
+        );
+        add(
+            "b_pgo_dir",
+            (OptKind::Str, text("")),
+            "Folder for PGO profiles (defaults to a sibling folder named after the target)",
+        );
+        add(
+            "b_runtimes",
+            (combo(&["prebuilt", "source"]), text("prebuilt")),
+            "C++ runtime libraries: prebuilt or built from xclang's source",
+        );
+        add(
+            "b_libcxx_hardening",
+            (combo(&["none", "fast", "extensive", "debug"]), text("none")),
+            "libc++ hardening mode when b_runtimes=source",
+        );
+        add(
+            "b_libcxx_abi",
+            (combo(&["default", "unstable"]), text("default")),
+            "libc++ ABI version when b_runtimes=source",
+        );
         add("b_ndebug", (combo(&["true", "false", "if-release"]), text("false")), "Disable asserts");
         add("b_pie", flag(false), "Position-independent executables");
         add("b_staticpic", flag(true), "Position-independent static libraries");

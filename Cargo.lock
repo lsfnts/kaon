@@ -5,3 +5,30 @@ version = 4
 [[package]]
 name = "kaon"
 version = "0.1.0"
+dependencies = [
+ "substrate-json",
+]
+
+[[package]]
+name = "substrate-json"
+version = "0.1.0"
+dependencies = [
+ "substrate-serde",
+ "substrate-simd",
+]
+
+[[package]]
+name = "substrate-serde"
+version = "0.1.0"
+dependencies = [
+ "substrate-serde-derive",
+ "substrate-simd",
+]
+
+[[package]]
+name = "substrate-serde-derive"
+version = "0.1.0"
+
+[[package]]
+name = "substrate-simd"
+version = "0.1.0"

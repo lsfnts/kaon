@@ -30,7 +30,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -284,7 +284,7 @@ fn code_of(b: &[u8]) -> Option<Code> {
                 }
             }
             b'<' if names_file(&out[line_start..]) => {
-                let line = b[i..].split(|c| *c == b'\n').next().unwrap_or_default();
+                let line = &b[i..i + crate::simd::find_byte(&b[i..], b'\n')];
                 if let Some(end) = line.iter().position(|c| *c == b'>') {
                     let name = &line[..end];
                     if name.windows(2).any(|w| w == b"//" || w == b"/*") || name.iter().any(|c| matches!(c, b'"' | b'\'')) {
@@ -309,7 +309,13 @@ fn has_checksum(object: &[u8], source: &[u8]) -> bool {
         // ELF for 64 bits, little endian: no section has the flag for compression.
         [0x7f, b'E', b'L', b'F', 2, 1, ..] => (|| {
             let (at, size, count) = (u64_at(0x28)? as usize, u16_at(0x3a)?, u16_at(0x3c)?);
-            (0..count).map(|n| u64_at(at + n * size + 8)).all(|f| f.is_some_and(|f| f & 0x800 == 0)).then_some(())
+            (0..count)
+                .map(|n| {
+                    let off = n.checked_mul(size)?.checked_add(at)?.checked_add(8)?;
+                    u64_at(off)
+                })
+                .all(|f| f.is_some_and(|f| f & 0x800 == 0))
+                .then_some(())
         })()
         .is_some_and(|()| u16_at(0x3c) != Some(0)),
         // COFF for x86-64 and ARM64, and Mach-O.
@@ -640,26 +646,35 @@ fn archive_members(b: &[u8]) -> Option<Vec<String>> {
     let mut rest = b.strip_prefix(b"!<arch>\n")?;
     let mut long_names: &[u8] = b"";
     let mut names = Vec::new();
+    fn trim_ascii_end(s: &[u8]) -> &[u8] {
+        let end = s.iter().rposition(|c| !c.is_ascii_whitespace()).map_or(0, |i| i + 1);
+        &s[..end]
+    }
     while !rest.is_empty() {
-        let header = std::str::from_utf8(rest.get(..60)?).ok()?;
-        let (name, size) = (header[..16].trim_end(), header[48..58].trim_end().parse::<usize>().ok()?);
-        let data = rest.get(60..60 + size)?;
-        rest = rest.get(60 + size + size % 2..).unwrap_or_default();
+        let hdr = rest.get(..60)?;
+        let name = trim_ascii_end(&hdr[..16]);
+        let size = std::str::from_utf8(&hdr[48..58]).ok()?.trim_end().parse::<usize>().ok()?;
+        let data_end = 60usize.checked_add(size)?;
+        let data = rest.get(60..data_end)?;
+        let next = data_end.checked_add(size % 2)?;
+        rest = rest.get(next..).unwrap_or_default();
         let text = |b: &[u8]| String::from_utf8_lossy(b).trim_end_matches(['\0', '/', '\n']).to_string();
         names.push(match name {
-            "//" => {
+            b"//" => {
                 long_names = data;
                 continue;
             }
-            "/" | "/SYM64/" => continue,
+            b"/" | b"/SYM64/" => continue,
             _ => {
-                if let Some(len) = name.strip_prefix("#1/") {
-                    text(data.get(..len.parse().ok()?)?)
-                } else if let Some(at) = name.strip_prefix('/') {
-                    let start = long_names.get(at.parse::<usize>().ok()?..)?;
+                if let Some(len) = name.strip_prefix(b"#1/") {
+                    let len: usize = std::str::from_utf8(len).ok()?.parse().ok()?;
+                    text(data.get(..len)?)
+                } else if let Some(at) = name.strip_prefix(b"/") {
+                    let at: usize = std::str::from_utf8(at).ok()?.parse().ok()?;
+                    let start = long_names.get(at..)?;
                     text(start.split(|c| matches!(c, b'\n' | b'\0')).next()?)
                 } else {
-                    text(name.as_bytes())
+                    text(name)
                 }
             }
         });
@@ -745,18 +760,58 @@ fn parse_msvc(argv: &[String]) -> Result<ParsedCompile, &'static str> {
 }
 
 /// Whether what a source compiles to depends on more than the text of it and its headers: on the time, or on files
-/// that only the assembler reads.
+/// that only the assembler reads. SIMD-accelerated via `crate::simd::find_byte`.
 fn reads_more_than_text(bytes: &[u8]) -> bool {
-    let fixed_date = std::env::var("SOURCE_DATE_EPOCH").is_ok();
-    bytes.iter().enumerate().any(|(i, c)| match c {
-        b'_' => {
-            let s = &bytes[i..];
-            s.starts_with(b"__TIMESTAMP__")
-                || !fixed_date && (s.starts_with(b"__DATE__") || s.starts_with(b"__TIME__"))
+    let fixed_date = std::env::var_os("SOURCE_DATE_EPOCH").is_some();
+    let n = bytes.len();
+    let mut i = 0;
+    while i + 8 <= n {
+        let off = crate::simd::find_byte(&bytes[i..], b'_');
+        i += off;
+        if i + 8 > n {
+            break;
         }
-        b'.' => bytes[i..].starts_with(b".incbin") || bytes[i..].starts_with(b".include"),
-        _ => false,
-    })
+        let s = &bytes[i..];
+        if s.starts_with(b"__TIMESTAMP__")
+            || (!fixed_date && (s.starts_with(b"__DATE__") || s.starts_with(b"__TIME__")))
+        {
+            return true;
+        }
+        i += 1;
+    }
+    let mut j = 0;
+    while j + 7 <= n {
+        let off = crate::simd::find_byte(&bytes[j..], b'.');
+        j += off;
+        if j + 7 > n {
+            break;
+        }
+        let s = &bytes[j..];
+        if s.starts_with(b".incbin") || s.starts_with(b".include") {
+            return true;
+        }
+        j += 1;
+    }
+    false
+}
+
+/// SIMD-accelerated scan for the `embed` token (`#embed`).
+#[inline]
+fn has_embed_token(bytes: &[u8]) -> bool {
+    let n = bytes.len();
+    let mut i = 0;
+    while i + 5 <= n {
+        let off = crate::simd::find_byte(&bytes[i..], b'e');
+        i += off;
+        if i + 5 > n {
+            break;
+        }
+        if &bytes[i..i + 5] == b"embed" {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// The headers from the output of `/showIncludes`. In another language than English there are none.
@@ -792,7 +847,7 @@ impl FileState {
             len: bytes.len() as u64,
             hash: fnv1a_64(bytes),
             uncacheable: reads_more_than_text(bytes),
-            embeds: text.windows(5).any(|w| w == b"embed"),
+            embeds: has_embed_token(text),
             code: code.map(|c| (fnv1a_64(&c.text), c.text.len(), c.needs_cxx)),
         }
     }
@@ -874,19 +929,251 @@ fn shadows_of(p: &ParsedCompile, argv: &[String], build_dir: &str, headers: &[St
     shadow::candidates(&mut Folders::default(), build_dir, &shadow::include_dirs(argv), &source, headers)
 }
 
+const L0_SHARDS: usize = 64;
+const KMF_MAGIC: &[u8; 4] = b"KMF6";
+const KMF_VERSION: u32 = 1;
+
+/// 64-shard lock-striped RwLock L0 file-state cache eliminating cross-worker Mutex contention.
+struct ShardedL0Cache {
+    shards: [RwLock<HashMap<String, (FileState, Duration)>>; L0_SHARDS],
+}
+
+impl ShardedL0Cache {
+    fn new() -> Self {
+        Self { shards: std::array::from_fn(|_| RwLock::new(HashMap::new())) }
+    }
+    #[inline]
+    fn shard_idx(path: &str) -> usize {
+        (fnv1a_64(path.as_bytes()) as usize) & (L0_SHARDS - 1)
+    }
+    #[inline]
+    fn get(&self, path: &str, modified: Duration, len: u64) -> Option<FileState> {
+        let guard = self.shards[Self::shard_idx(path)].read().unwrap();
+        let (s, read) = guard.get(path)?;
+        if (s.modified, s.len) == (modified, len) && s.is_older_than(*read) {
+            Some(s.clone())
+        } else {
+            None
+        }
+    }
+    #[inline]
+    fn insert(&self, path: String, state: FileState, now: Duration) {
+        let idx = Self::shard_idx(&path);
+        self.shards[idx].write().unwrap().insert(path, (state, now));
+    }
+}
+
+/// Compact binary direct-mode manifest entry (`KMF6`).
+#[derive(Clone, Debug)]
+struct ManifestEntry {
+    blob_key: String,
+    headers: Vec<(String, String)>,
+    env: Vec<(String, Option<String>)>,
+    shadows: Vec<String>,
+    compile_ms: u64,
+    stdout: String,
+    stderr: String,
+}
+
+fn kmf_put_varu32(buf: &mut Vec<u8>, mut v: u32) {
+    while v >= 0x80 {
+        buf.push((v as u8) | 0x80);
+        v >>= 7;
+    }
+    buf.push(v as u8);
+}
+fn kmf_put_str(buf: &mut Vec<u8>, s: &str) {
+    kmf_put_varu32(buf, s.len() as u32);
+    buf.extend_from_slice(s.as_bytes());
+}
+
+struct KmfReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+impl<'a> KmfReader<'a> {
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
+    fn varu32(&mut self) -> Option<u32> {
+        let mut out = 0u32;
+        let mut shift = 0u32;
+        loop {
+            let b = *self.data.get(self.pos)?;
+            self.pos += 1;
+            out |= ((b & 0x7f) as u32) << shift;
+            if b < 0x80 {
+                return Some(out);
+            }
+            shift += 7;
+            if shift >= 35 {
+                return None;
+            }
+        }
+    }
+    fn u64(&mut self) -> Option<u64> {
+        let end = self.pos.checked_add(8)?;
+        let bytes: [u8; 8] = self.data.get(self.pos..end)?.try_into().ok()?;
+        self.pos = end;
+        Some(u64::from_le_bytes(bytes))
+    }
+    fn u8(&mut self) -> Option<u8> {
+        let b = *self.data.get(self.pos)?;
+        self.pos += 1;
+        Some(b)
+    }
+    fn str(&mut self) -> Option<String> {
+        let len = self.varu32()? as usize;
+        if len == 0 {
+            return Some(String::new());
+        }
+        let end = self.pos.checked_add(len)?;
+        let slice = self.data.get(self.pos..end)?;
+        self.pos = end;
+        std::str::from_utf8(slice).ok().map(String::from)
+    }
+}
+
+fn encode_kmf_manifest(entries: &[ManifestEntry]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(entries.len() * 512 + 32);
+    buf.extend_from_slice(KMF_MAGIC);
+    buf.extend_from_slice(&KMF_VERSION.to_le_bytes());
+    kmf_put_varu32(&mut buf, entries.len() as u32);
+    for e in entries {
+        kmf_put_str(&mut buf, &e.blob_key);
+        kmf_put_varu32(&mut buf, e.headers.len() as u32);
+        for (p, h) in &e.headers {
+            kmf_put_str(&mut buf, p);
+            kmf_put_str(&mut buf, h);
+        }
+        kmf_put_varu32(&mut buf, e.env.len() as u32);
+        for (k, v) in &e.env {
+            kmf_put_str(&mut buf, k);
+            match v {
+                Some(val) => {
+                    buf.push(1);
+                    kmf_put_str(&mut buf, val);
+                }
+                None => buf.push(0),
+            }
+        }
+        kmf_put_varu32(&mut buf, e.shadows.len() as u32);
+        for s in &e.shadows {
+            kmf_put_str(&mut buf, s);
+        }
+        buf.extend_from_slice(&e.compile_ms.to_le_bytes());
+        kmf_put_str(&mut buf, &e.stdout);
+        kmf_put_str(&mut buf, &e.stderr);
+    }
+    buf
+}
+
+fn decode_kmf_manifest(data: &[u8]) -> Option<Vec<ManifestEntry>> {
+    if data.len() < 8 || &data[0..4] != KMF_MAGIC {
+        return None;
+    }
+    let ver = u32::from_le_bytes(data[4..8].try_into().ok()?);
+    if ver != KMF_VERSION {
+        return None;
+    }
+    let mut r = KmfReader { data, pos: 8 };
+    let count = r.varu32()? as usize;
+    if count > r.remaining() / 15 {
+        return None;
+    }
+    let mut entries = Vec::with_capacity(count.min(32));
+    for _ in 0..count {
+        let blob_key = r.str()?;
+        let hlen = r.varu32()? as usize;
+        if hlen > r.remaining() / 2 {
+            return None;
+        }
+        let mut headers = Vec::with_capacity(hlen.min(1024));
+        for _ in 0..hlen {
+            headers.push((r.str()?, r.str()?));
+        }
+        let elen = r.varu32()? as usize;
+        if elen > r.remaining() / 2 {
+            return None;
+        }
+        let mut env = Vec::with_capacity(elen.min(256));
+        for _ in 0..elen {
+            let k = r.str()?;
+            let has_v = r.u8()? != 0;
+            let v = if has_v { Some(r.str()?) } else { None };
+            env.push((k, v));
+        }
+        let slen = r.varu32()? as usize;
+        if slen > r.remaining() {
+            return None;
+        }
+        let mut shadows = Vec::with_capacity(slen.min(1024));
+        for _ in 0..slen {
+            shadows.push(r.str()?);
+        }
+        let compile_ms = r.u64()?;
+        let stdout = r.str()?;
+        let stderr = r.str()?;
+        entries.push(ManifestEntry { blob_key, headers, env, shadows, compile_ms, stdout, stderr });
+    }
+    Some(entries)
+}
+
+fn decode_legacy_json_manifest(text: &str) -> Option<Vec<ManifestEntry>> {
+    let manifest = json::from_str::<Json>(text).ok()?;
+    let arr = manifest["entries"].as_array()?;
+    let mut out = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let Some(blob_key) = entry["blob_key"].as_str() else { continue };
+        let Some(hdrs) = entry["headers"].as_array() else { continue };
+        let mut headers = Vec::with_capacity(hdrs.len());
+        for h in hdrs {
+            let (Some(p), Some(hash)) = (h[0].as_str(), h[1].as_str()) else { continue };
+            headers.push((p.to_string(), hash.to_string()));
+        }
+        let mut env = Vec::new();
+        if let Some(earr) = entry["env"].as_array() {
+            for v in earr {
+                if let Some(k) = v[0].as_str() {
+                    env.push((k.to_string(), v[1].as_str().map(String::from)));
+                }
+            }
+        }
+        let mut shadows = Vec::new();
+        if let Some(sarr) = entry["shadows"].as_array() {
+            for s in sarr {
+                if let Some(sv) = s.as_str() {
+                    shadows.push(sv.to_string());
+                }
+            }
+        }
+        out.push(ManifestEntry {
+            blob_key: blob_key.to_string(),
+            headers,
+            env,
+            shadows,
+            compile_ms: entry["compile_ms"].as_i64().unwrap_or(0).max(0) as u64,
+            stdout: entry["stdout"].as_str().unwrap_or_default().to_string(),
+            stderr: entry["stderr"].as_str().unwrap_or_default().to_string(),
+        });
+    }
+    Some(out)
+}
+
 /// Shared in-process Lithify cache session (lives across an entire `kaon compile` build).
 pub struct CacheSession {
     pub dir: String,
     cas: CasStore,
-    /// L0 RAM cache by absolute path, with the time of reading. What was changed since, also by a step of this build, is
-    /// read again.
-    l0_hashes: Mutex<HashMap<String, (FileState, Duration)>>,
+    /// 64-shard RwLock L0 RAM cache by absolute path, with the time of reading.
+    l0_hashes: ShardedL0Cache,
     /// By program, folder and target.
     rust_tools: Mutex<HashMap<String, Option<Arc<RustTool>>>>,
     /// By path and hash.
     crates: Mutex<HashMap<String, Option<Arc<CrateInfo>>>>,
     /// Compiler binary stamp cache: `compiler_path -> stamp_string`
     compiler_stamps: Mutex<HashMap<String, String>>,
+    /// Serializes manifest/stats read-modify-write updates within a session.
+    manifest_lock: Mutex<()>,
     pub hits: AtomicU64,
     pub misses: AtomicU64,
     pub l0_hash_hits: AtomicU64,
@@ -902,10 +1189,11 @@ impl CacheSession {
         Self {
             dir,
             cas,
-            l0_hashes: Mutex::new(HashMap::new()),
+            l0_hashes: ShardedL0Cache::new(),
             rust_tools: Mutex::new(HashMap::new()),
             crates: Mutex::new(HashMap::new()),
             compiler_stamps: Mutex::new(HashMap::new()),
+            manifest_lock: Mutex::new(()),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             l0_hash_hits: AtomicU64::new(0),
@@ -916,12 +1204,9 @@ impl CacheSession {
     fn file_state(&self, path: &str) -> Option<FileState> {
         let (modified, len) = stamp(path)?;
         // One that was read right after it was written could have been written again, with the same time stamp.
-        if let Some((s, read)) = self.l0_hashes.lock().unwrap().get(path)
-            && (s.modified, s.len) == (modified, len)
-            && s.is_older_than(*read)
-        {
+        if let Some(s) = self.l0_hashes.get(path, modified, len) {
             self.l0_hash_hits.fetch_add(1, Ordering::Relaxed);
-            return Some(s.clone());
+            return Some(s);
         }
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         let bytes = fs::read(path).ok()?;
@@ -929,8 +1214,16 @@ impl CacheSession {
             return None;
         }
         let s = FileState::new(modified, &bytes);
-        self.l0_hashes.lock().unwrap().insert(path.to_string(), (s.clone(), now));
+        self.l0_hashes.insert(path.to_string(), s.clone(), now);
         Some(s)
+    }
+
+    /// Parallel batch file-state hashing via Kaon's zero-spawn persistent work-stealing pool.
+    fn file_states_batch(&self, paths: &[String]) -> Vec<Option<FileState>> {
+        if paths.len() < 16 {
+            return paths.iter().map(|p| self.file_state(p)).collect();
+        }
+        crate::cas::parallel_map_bounded(paths, |p| self.file_state(p))
     }
 
     fn rust_tool(&self, prog: &str, cwd: &str, target: Option<&str>) -> Option<Arc<RustTool>> {
@@ -973,10 +1266,14 @@ impl CacheSession {
             return s.clone();
         }
         let resolved = program_path(prog);
-        let stamp = match stamp(&resolved) {
+        let behind = crate::util::llvm_behind(&slashes(&resolved)).and_then(|p| stamp(&p));
+        let mut stamp = match stamp(&resolved) {
             Some((modified, len)) => format!("{resolved}:{len}:{}", modified.as_nanos()),
             None => resolved,
         };
+        if let Some((modified, len)) = behind {
+            stamp += &format!(":{len}:{}", modified.as_nanos());
+        }
         self.compiler_stamps.lock().unwrap().insert(prog.to_string(), stamp.clone());
         stamp
     }
@@ -1025,37 +1322,50 @@ impl CacheSession {
     }
 
     fn manifest_path(&self, mkey: &str) -> String {
-        format!("{}/manifests/{}/{mkey}.json", self.dir, &mkey[..2])
+        format!("{}/manifests/{}/{mkey}.kmf", self.dir, &mkey[..2])
+    }
+
+    fn load_manifest_entries(&self, mpath: &str) -> Option<Vec<ManifestEntry>> {
+        if let Ok(bytes) = fs::read(mpath) {
+            if let Some(entries) = decode_kmf_manifest(&bytes) {
+                return Some(entries);
+            }
+        }
+        // Transparent backward-compatible fallback for legacy `.json` manifests.
+        if let Some(stem) = mpath.strip_suffix(".kmf") {
+            let legacy = format!("{stem}.json");
+            if let Ok(text) = fs::read_to_string(&legacy) {
+                return decode_legacy_json_manifest(&text);
+            }
+        }
+        None
     }
 
     /// Restores the object, and the depfile, of an earlier compile whose headers are the same as those here now.
     fn restore(&self, mpath: &str, build_dir: &str, p: &ParsedCompile, argv: &[String]) -> Option<(String, String)> {
-        let manifest = json::from_str::<Json>(&fs::read_to_string(mpath).ok()?).ok()?;
-        let is_same = |h: &Json| -> Option<bool> {
-            let state = self.file_state(&resolve_path(build_dir, h[0].as_str()?))?;
-            // Those for which comments count were stored with the hash of the whole file.
-            let known = h[1].as_str()?;
-            Some(!state.uncacheable && (state.text(Comments::Count) == known || state.text(p.comments) == known))
-        };
-        for entry in manifest["entries"].as_array()?.iter().rev() {
-            let (Some(blob_key), Some(headers)) = (entry["blob_key"].as_str(), entry["headers"].as_array()) else {
+        let entries = self.load_manifest_entries(mpath)?;
+        for entry in entries.iter().rev() {
+            // Check fast env deps before touching header files.
+            if !entry.env.iter().all(|(n, v)| env_value(n).as_deref() == v.as_deref()) {
                 continue;
-            };
-            let is_set = |v: &Json| v[0].as_str().is_some_and(|n| env_value(n).as_deref() == v[1].as_str());
-            if headers.iter().all(|h| is_same(h) == Some(true))
-                && entry["env"].as_array().is_some_and(|e| e.iter().all(is_set))
-                && entry["shadows"].as_array().is_some_and(|known| {
-                    let headers: Vec<String> = headers.iter().filter_map(|h| h[0].as_str().map(String::from)).collect();
-                    let is_known = |s: &String| known.iter().any(|k| k.as_str() == Some(s));
-                    shadows_of(p, argv, build_dir, &headers).iter().all(is_known)
-                })
-                && self.cas.restore_bundle(blob_key, build_dir).is_some()
-            {
-                let saved_ms = entry["compile_ms"].as_i64().unwrap_or(0).max(0) as u64;
+            }
+            // Parallel header verification via Kaon's persistent pool + 64-shard RwLock L0 cache.
+            let resolved: Vec<String> = entry.headers.iter().map(|(h, _)| resolve_path(build_dir, h)).collect();
+            let states = self.file_states_batch(&resolved);
+            let headers_ok = states.iter().zip(&entry.headers).all(|(st, (_, known))| {
+                let Some(state) = st else { return false };
+                !state.uncacheable && (state.text(Comments::Count) == *known || state.text(p.comments) == *known)
+            });
+            if !headers_ok {
+                continue;
+            }
+            let header_names: Vec<String> = entry.headers.iter().map(|(h, _)| h.clone()).collect();
+            let shadows = shadows_of(p, argv, build_dir, &header_names);
+            let shadows_ok = shadows.iter().all(|s| entry.shadows.iter().any(|k| k == s));
+            if shadows_ok && self.cas.restore_bundle(&entry.blob_key, build_dir).is_some() {
                 self.hits.fetch_add(1, Ordering::Relaxed);
-                self.time_saved_ms.fetch_add(saved_ms, Ordering::Relaxed);
-                let text = |k: &str| entry[k].as_str().unwrap_or_default().to_string();
-                return Some((text("stdout"), text("stderr")));
+                self.time_saved_ms.fetch_add(entry.compile_ms, Ordering::Relaxed);
+                return Some((entry.stdout.clone(), entry.stderr.clone()));
             }
         }
         None
@@ -1167,13 +1477,19 @@ impl CacheSession {
         if self.file_state(&src_full)? != *source || !source.is_older_than(started) {
             return None;
         }
-        let mut states = Vec::with_capacity(found.len() + 1);
+        let mut to_hash: Vec<(String, String)> = Vec::with_capacity(found.len());
         for h in found {
             let full = resolve_path(build_dir, &h);
             if full == src_full || in_key.contains(&full) {
                 continue;
             }
-            let state = self.file_state(&full)?;
+            to_hash.push((h, full));
+        }
+        let full_paths: Vec<String> = to_hash.iter().map(|(_, full)| full.clone()).collect();
+        let hashed = self.file_states_batch(&full_paths);
+        let mut states = Vec::with_capacity(to_hash.len() + 1);
+        for ((h, _), st) in to_hash.into_iter().zip(hashed) {
+            let state = st?;
             if state.uncacheable || !state.is_older_than(started) {
                 return None;
             }
@@ -1205,27 +1521,18 @@ impl CacheSession {
         stdout: &str,
         stderr: &str,
     ) -> Result<(), String> {
-        let mut entries = fs::read_to_string(mpath)
-            .ok()
-            .and_then(|t| json::from_str::<Json>(&t).ok())
-            .and_then(|j| j["entries"].as_array().cloned())
-            .unwrap_or_default();
-        entries.retain(|e| e["blob_key"].as_str() != Some(blob_key));
-        let hdr_json: Vec<Json> = result.headers.iter().map(|(p, h)| json!([p.clone(), h.clone()])).collect();
-        // A variable that isn't set has no value.
-        let env = result.env.iter().map(|(n, v)| match v {
-            Some(v) => json!([n.clone(), v.clone()]),
-            None => json!([n.clone()]),
+        let _guard = self.manifest_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut entries = self.load_manifest_entries(mpath).unwrap_or_default();
+        entries.retain(|e| e.blob_key != blob_key);
+        entries.push(ManifestEntry {
+            blob_key: blob_key.to_string(),
+            headers: result.headers.clone(),
+            env: result.env.clone(),
+            shadows: result.shadows.clone(),
+            compile_ms,
+            stdout: stdout.to_string(),
+            stderr: stderr.to_string(),
         });
-        entries.push(json!({
-            "blob_key": blob_key,
-            "headers": hdr_json,
-            "env": env.collect::<Vec<Json>>(),
-            "shadows": result.shadows.iter().map(|s| json!(s.clone())).collect::<Vec<Json>>(),
-            "compile_ms": compile_ms as i64,
-            "stdout": stdout,
-            "stderr": stderr,
-        }));
         if entries.len() > 16 {
             let drain = entries.len() - 16;
             entries.drain(0..drain);
@@ -1234,9 +1541,9 @@ impl CacheSession {
         if !parent.is_empty() {
             mkdir(parent)?;
         }
-        let tmp = format!("{mpath}.tmp.{}", std::process::id());
-        let body = json!({"version": 2, "entries": entries}).to_string();
-        fs::write(&tmp, body).map_err(|e| format!("manifest write: {e}"))?;
+        let tmp = temp_path(mpath);
+        let body = encode_kmf_manifest(&entries);
+        fs::write(&tmp, &body).map_err(|e| format!("manifest write: {e}"))?;
         let _ = fs::rename(&tmp, mpath);
         let _ = fs::remove_file(&tmp);
         Ok(())
@@ -1251,6 +1558,7 @@ impl CacheSession {
         if h == 0 && m == 0 {
             return;
         }
+        let _guard = self.manifest_lock.lock().unwrap_or_else(|e| e.into_inner());
         let spath = format!("{}/stats.json", self.dir);
         let prev = fs::read_to_string(&spath).ok().and_then(|t| json::from_str::<Json>(&t).ok());
         let get = |k: &str| prev.as_ref().and_then(|j| j[k].as_i64()).unwrap_or(0).max(0) as u64;
@@ -1261,12 +1569,18 @@ impl CacheSession {
             "time_saved_ms": (get("time_saved_ms") + saved) as i64,
         });
         let _ = mkdir(&self.dir);
-        let tmp = format!("{spath}.tmp.{}", std::process::id());
+        let tmp = temp_path(&spath);
         if fs::write(&tmp, format!("{next:#}\n")).is_ok() {
             let _ = fs::rename(&tmp, &spath);
             let _ = fs::remove_file(&tmp);
         }
     }
+}
+
+fn temp_path(dst: &str) -> String {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{dst}.tmp.{}.{seq}", std::process::id())
 }
 
 fn resolve_path(build_dir: &str, p: &str) -> String {
@@ -1380,7 +1694,7 @@ pub fn cache_cmd(args: &[String]) -> Result<u8, String> {
                 }
                 i += 1;
             }
-            let max_bytes = max_mb * 1024 * 1024;
+            let max_bytes = max_mb.saturating_mul(1024 * 1024);
             let mut all: Vec<(SystemTime, u64, String)> = Vec::new();
             let mut total = 0u64;
             let mut stack = vec![format!("{dir}/blobs")];
@@ -1476,9 +1790,150 @@ pub fn cache_cmd(args: &[String]) -> Result<u8, String> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Semantic Token-Normalized Cache Key & Adaptive Hot/Cold Unity Batching
+// ---------------------------------------------------------------------------
+
+/// Computes a formatting- and comment-invariant hash of C/C++ source code by stripping
+/// `//` and `/* ... */` comments and collapsing non-directive whitespace to single spaces.
+#[allow(dead_code)]
+pub fn semantic_token_hash(src: &str) -> u64 {
+    let b = src.as_bytes();
+    let mut norm = Vec::with_capacity(b.len());
+    let mut i = 0usize;
+    let mut pending_space = false;
+    let needs_space = |prev: u8, cur: u8| -> bool {
+        let is_id = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80;
+        let is_delim = |c: u8| matches!(c, b'(' | b')' | b'{' | b'}' | b'[' | b']' | b';' | b',' | b'\n');
+        if is_delim(prev) || is_delim(cur) {
+            return false;
+        }
+        (is_id(prev) && is_id(cur)) || (!is_id(prev) && !is_id(cur))
+    };
+    while i < b.len() {
+        // String / char literals: preserve verbatim
+        if b[i] == b'"' || b[i] == b'\'' {
+            if pending_space && let Some(&prev) = norm.last() && needs_space(prev, b[i]) {
+                norm.push(b' ');
+            }
+            pending_space = false;
+            let q = b[i];
+            norm.push(q);
+            i += 1;
+            while i < b.len() {
+                norm.push(b[i]);
+                if b[i] == b'\\' && i + 1 < b.len() {
+                    i += 1;
+                    norm.push(b[i]);
+                } else if b[i] == q {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Line comment `// ...`
+        if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' {
+            i += 2;
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            pending_space = true;
+            continue;
+        }
+        // Block comment `/* ... */`
+        if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(b.len());
+            pending_space = true;
+            continue;
+        }
+        // Preserve preprocessor directive boundaries with a newline marker
+        if b[i] == b'#' {
+            if !norm.is_empty() && norm.last() != Some(&b'\n') {
+                norm.push(b'\n');
+            }
+            pending_space = false;
+            while i < b.len() && b[i] != b'\n' {
+                if !b[i].is_ascii_whitespace() {
+                    norm.push(b[i]);
+                } else if norm.last().is_some_and(|&c| c != b' ' && c != b'#') {
+                    norm.push(b' ');
+                }
+                i += 1;
+            }
+            norm.push(b'\n');
+            continue;
+        }
+        if b[i].is_ascii_whitespace() {
+            pending_space = true;
+            i += 1;
+            continue;
+        }
+        if pending_space && let Some(&prev) = norm.last() && needs_space(prev, b[i]) {
+            norm.push(b' ');
+        }
+        pending_space = false;
+        norm.push(b[i]);
+        i += 1;
+    }
+    crate::cas::khash64(&norm)
+}
+
+/// Adaptive hot/cold unity (jumbo) batching planner: keeps frequently-edited `hot_files`
+/// isolated as standalone TUs for instant incremental rebuilds while grouping stable cold
+/// files into deterministic batches of `batch_size`.
+#[allow(dead_code)]
+pub fn plan_unity_batches(
+    sources: &[String],
+    hot_files: &[String],
+    batch_size: usize,
+) -> Vec<Vec<String>> {
+    let bs = batch_size.max(1);
+    let hot: std::collections::HashSet<String> = hot_files.iter().map(|s| slashes(s)).collect();
+    let mut batches = Vec::new();
+    let mut cold = Vec::new();
+    for s in sources {
+        let norm = slashes(s);
+        if hot.contains(&norm) {
+            batches.push(vec![norm]);
+        } else {
+            cold.push(norm);
+        }
+    }
+    cold.sort();
+    for chunk in cold.chunks(bs) {
+        batches.push(chunk.to_vec());
+    }
+    batches
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn semantic_token_hash_and_adaptive_unity_batching() {
+        let a = "int add(int x, int y) {\n  // sum\n  return x + y;\n}\n";
+        let b = "/* docs */ int   add(int x,\n  int y) { return x + y; }\n";
+        let c = "int add(int x, int y) { return x - y; }\n";
+        assert_eq!(semantic_token_hash(a), semantic_token_hash(b));
+        assert_ne!(semantic_token_hash(a), semantic_token_hash(c));
+
+        let srcs: Vec<String> = ["a.cpp", "b.cpp", "c.cpp", "d.cpp", "hot.cpp"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let batches = plan_unity_batches(&srcs, &["hot.cpp".into()], 2);
+        assert_eq!(batches.len(), 3);
+        assert_eq!(batches[0], vec!["hot.cpp"]);
+        assert_eq!(batches[1], vec!["a.cpp", "b.cpp"]);
+        assert_eq!(batches[2], vec!["c.cpp", "d.cpp"]);
+    }
 
     fn argv(cmd: &str) -> Vec<String> {
         cmd.split_whitespace().map(String::from).collect()
@@ -2022,5 +2477,66 @@ mod tests {
         header.set_modified(SystemTime::now()).unwrap();
         assert!(!l.run("p", CC));
         assert!(l.run("p", CC));
+    }
+
+    #[test]
+    fn kmf6_binary_manifest_sharded_l0_and_simd_scanners() {
+        // 1. KMF6 binary manifest encode/decode roundtrip + truncation safety
+        let entries = vec![ManifestEntry {
+            blob_key: "deadbeef12345678".into(),
+            headers: vec![("inc/a.h".into(), "code-1111-22".into()), ("inc/b.h".into(), "3333-44".into())],
+            env: vec![("FOO".into(), Some("bar".into())), ("UNSET".into(), None)],
+            shadows: vec!["alt/a.h".into()],
+            compile_ms: 420,
+            stdout: "ok\n".into(),
+            stderr: String::new(),
+        }];
+        let enc = encode_kmf_manifest(&entries);
+        assert_eq!(&enc[0..4], b"KMF6");
+        let dec = decode_kmf_manifest(&enc).expect("valid KMF6 decode");
+        assert_eq!(dec.len(), 1);
+        assert_eq!(dec[0].blob_key, "deadbeef12345678");
+        assert_eq!(dec[0].headers, entries[0].headers);
+        assert_eq!(dec[0].env, entries[0].env);
+        assert_eq!(dec[0].shadows, entries[0].shadows);
+        assert_eq!(dec[0].compile_ms, 420);
+        assert!(decode_kmf_manifest(&enc[..enc.len() / 2]).is_none());
+
+        // 2. Transparent legacy JSON manifest fallback
+        let dir = slashes(&std::env::temp_dir().join(format!("kaon-kmf6-{}", std::process::id())).to_string_lossy());
+        let _ = fs::remove_dir_all(&dir);
+        mkdir(&dir).unwrap();
+        let legacy_json = join(&dir, "abcd.json");
+        let kmf_path = join(&dir, "abcd.kmf");
+        fs::write(
+            &legacy_json,
+            r#"{"version":2,"entries":[{"blob_key":"bk1","headers":[["a.h","h1"]],"env":[["K","V"],["U"]],"shadows":["s.h"],"compile_ms":99,"stdout":"out","stderr":"err"}]}"#,
+        )
+        .unwrap();
+        let sess = CacheSession::new(Some(dir.clone()));
+        let loaded = sess.load_manifest_entries(&kmf_path).expect("fallback to legacy .json");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].blob_key, "bk1");
+        assert_eq!(loaded[0].env, vec![("K".into(), Some("V".into())), ("U".into(), None)]);
+
+        // 3. Parallel batch hashing + 64-shard L0 cache
+        let mut files = Vec::new();
+        for i in 0..24 {
+            let p = join(&dir, &format!("h_{i}.h"));
+            fs::write(&p, format!("// header {i}\nint v_{i} = {i};\n")).unwrap();
+            files.push(p);
+        }
+        let s1 = sess.file_states_batch(&files);
+        assert_eq!(s1.iter().filter(|x| x.is_some()).count(), 24);
+
+        // 4. SIMD reads_more_than_text & has_embed_token
+        let clean = vec![b'a'; 4096];
+        assert!(!reads_more_than_text(&clean));
+        assert!(!has_embed_token(&clean));
+        assert!(reads_more_than_text(b"const char *t = __TIMESTAMP__;"));
+        assert!(reads_more_than_text(b"asm(\".incbin \\\"foo.bin\\\"\");"));
+        assert!(has_embed_token(b"#embed \"data.bin\"\n"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,6 +1,6 @@
 //! Zero-dependency Polyglot LSP 3.18 Server + Single-Process Multi-Client Daemon.
 //!
-//! Serves BOTH C/C++/ObjC/Headers (replacing `clice`/`clangd`) AND `kaon.build`/`meson.build`:
+//! Serves BOTH C/C++/ObjC/Headers (replacing `clangd`) AND `kaon.build`:
 //! - **LSP 3.18**: `positionEncoding` negotiation (`utf-8`/`utf-16`/`utf-32`), incremental sync (`2`),
 //!   Pull Diagnostics (`textDocument/diagnostic` & `workspace/diagnostic` with `resultId` caching),
 //!   Semantic Tokens (`full` + `range`), Inlay Hints, Call Hierarchy, Type Hierarchy, Document
@@ -362,7 +362,7 @@ impl SharedHub {
         let ws = self.workspaces.get(&self.workspace_key_for(&path, &d.roots)).filter(|_| self.enable_compiler_diag);
         let clang = ws.and_then(|ws| crate::clang_sema::clang_cmd(ws, &path));
         Job {
-            modules: ws.filter(|_| clang.is_some()).and_then(|ws| crate::clice_cli::module_plan(ws, &path, open)),
+            modules: ws.filter(|_| clang.is_some()).and_then(|ws| crate::ide_cli::module_plan(ws, &path, open)),
             clang,
             gcc: ws.and_then(|ws| syntax_cmd(&path, ws)).filter(|c| c.is_gcc),
             edited,
@@ -418,14 +418,19 @@ impl SharedHub {
     }
 
     pub fn workspace_key_for(&self, file_path: &str, client_roots: &[String]) -> String {
-        let norm = normalize(&slashes(file_path));
+        let norm_k = path_key(file_path);
         // Longest matching root wins.
         let mut best: Option<&str> = None;
         for r in client_roots.iter().map(String::as_str).chain(self.workspaces.keys().map(String::as_str)) {
-            if !r.is_empty() && norm.starts_with(r) && self.workspaces.contains_key(r) {
-                if best.is_none_or(|b| r.len() > b.len()) {
-                    best = Some(r);
-                }
+            if r.is_empty() || !self.workspaces.contains_key(r) {
+                continue;
+            }
+            let rk = path_key(r);
+            let matches = norm_k == rk
+                || (rk.ends_with('/') && norm_k.starts_with(&rk))
+                || norm_k.strip_prefix(&rk).is_some_and(|rest| rest.starts_with('/'));
+            if matches && best.is_none_or(|b| r.len() > b.len()) {
+                best = Some(r);
             }
         }
         best.unwrap_or("").to_string()
@@ -675,11 +680,31 @@ pub fn run_cpp_diagnostics(file_path: &str, text: &str, cpp: &CppWorkspaceIndex)
 
 /// What the compiler says about `text`, or nothing if there is no compiler. That it couldn't check it is an error.
 pub fn check_syntax(file_path: &str, text: &str, cpp: &CppWorkspaceIndex) -> Result<Option<Vec<Json>>, String> {
+    check_syntax_with_overlay(file_path, text, cpp, &Open::new())
+}
+
+/// Same as [`check_syntax`], substituting any unsaved files in `open` via Clang's `-ivfsoverlay`
+/// so callers never need to mutate files on disk.
+pub fn check_syntax_with_overlay(
+    file_path: &str,
+    text: &str,
+    cpp: &CppWorkspaceIndex,
+    open: &Open,
+) -> Result<Option<Vec<Json>>, String> {
     let Some(mut cmd) = syntax_cmd(file_path, cpp) else { return Ok(None) };
     let compiler = cmd.compiler.clone();
     let stop = Stop::default();
-    if !cmd.is_gcc && let Some(p) = crate::clice_cli::module_plan(cpp, file_path, &Open::new()) {
+    if !cmd.is_gcc && let Some(p) = crate::ide_cli::module_plan(cpp, file_path, open) {
         cmd.add_modules(&p.build(None, &stop));
+    }
+    let files: Vec<OpenFile> = open.values().cloned().collect();
+    let ov = if !cmd.is_gcc && !files.is_empty() {
+        crate::live::overlay(&files)
+    } else {
+        None
+    };
+    if let Some(ref o) = ov {
+        cmd.add_copies(o);
     }
     let said = crate::live::messages(&cmd, text, &stop, false).map_err(|e| format!("can't run {compiler}: {e}"))?;
     let (success, stderr) = said.unwrap_or_default();
@@ -856,13 +881,13 @@ fn check_expr_paths(e: &Expr, dir: &str, diags: &mut Vec<Json>) {
         if name == "subdir" {
             if let Some(Expr { kind: ExprKind::Str(sub), line }) = args.pos.first() {
                 let sub_dir = join(dir, sub);
-                if !is_file(&join(&sub_dir, "kaon.build")) && !is_file(&join(&sub_dir, "meson.build")) {
+                if !is_file(&join(&sub_dir, "kaon.build")) {
                     let l = line.saturating_sub(1);
                     diags.push(json!({
                         "range": {"start": {"line": l, "character": 0}, "end": {"line": l, "character": 80}},
                         "severity": 2,
                         "source": "kaon-lsp",
-                        "message": format!("subdir `{sub}` has no kaon.build or meson.build")
+                        "message": format!("subdir `{sub}` has no kaon.build")
                     }));
                 }
             }
@@ -1538,7 +1563,11 @@ fn handle_in_bytes(
                             }
                         }
                         for imp in &fi.module_imports {
-                            if let Some(target) = ws.module_map.get(&imp.module_name) {
+                            if let Some(target) = imp
+                                .resolved
+                                .as_deref()
+                                .or_else(|| ws.module_map.get(&imp.module_name).map(String::as_str))
+                            {
                                 links.push(json!({
                                     "range": {
                                         "start": {"line": imp.line, "character": 0},
@@ -1554,7 +1583,7 @@ fn handle_in_bytes(
             }
             out.push(json!({"jsonrpc": "2.0", "id": id.clone(), "result": links}));
         }
-        // Switch Source / Header (clangd/clice compatible)
+        // Switch Source / Header (clangd compatible)
         "textDocument/switchSourceHeader" => {
             let uri = msg["params"]["uri"]
                 .as_str()
@@ -1571,8 +1600,8 @@ fn handle_in_bytes(
                 .unwrap_or(Json::Null);
             out.push(json!({"jsonrpc": "2.0", "id": id.clone(), "result": target}));
         }
-        // Switch Header Compilation Context (kaon/clice compatible)
-        "kaon/switchContext" | "clice/switchContext" => {
+        // Switch Header Compilation Context
+        "kaon/switchContext" => {
             let uri = msg["params"]["uri"]
                 .as_str()
                 .or_else(|| msg["params"]["textDocument"]["uri"].as_str())
@@ -1593,7 +1622,7 @@ fn handle_in_bytes(
                     .collect();
                 let active = ws
                     .active_header_context
-                    .get(&path)
+                    .get(&path_key(&path))
                     .map(|p| Json::from(path_to_uri(p)))
                     .unwrap_or(Json::Null);
                 json!({"active": active, "contexts": contexts})
@@ -1603,8 +1632,8 @@ fn handle_in_bytes(
             h.diag_cache.retain(|(p, _), _| p != &path);
             out.push(json!({"jsonrpc": "2.0", "id": id.clone(), "result": result}));
         }
-        // Switch Active compile_commands.json Build Config (kaon/clice compatible)
-        "kaon/switchConfig" | "clice/switchConfig" => {
+        // Switch Active compile_commands.json Build Config
+        "kaon/switchConfig" => {
             let config_name = msg["params"]["config"].as_str().or_else(|| msg["params"]["name"].as_str());
             let root_hint = msg["params"]["uri"].as_str().map(uri_to_path).unwrap_or_default();
             let mut h = hub.write().unwrap();
@@ -1688,6 +1717,53 @@ fn handle_in_bytes(
                                         None => sema_md,
                                     });
                                 }
+                            }
+                            // Append live Clang ABI record layout (sizeof, alignof, cache lines, padding, packing savings) on struct/class hover.
+                            let def_sym = ws.find_definitions(&w, &path).into_iter().next();
+                            if def_sym.as_ref().is_some_and(|s| matches!(s.kind, 5 | 23)) {
+                                let layouts = crate::clang_sema::query_record_layouts(ws, &path, t);
+                                if let Some(lay) = layouts.iter().find(|l| l.name == w) {
+                                    let lay_md = lay.format_hover();
+                                    md = Some(match md {
+                                        Some(existing) => format!("{existing}\n\n{lay_md}"),
+                                        None => lay_md,
+                                    });
+                                }
+                            }
+                            // Append transitive call-graph effects (`allocates` / `throws` / `locks`) on function hover.
+                            if def_sym.as_ref().is_some_and(|s| matches!(s.kind, 6 | 12)) {
+                                let effects = ws.analyze_effects(&path);
+                                if let Some(eff) = effects.iter().find(|e| e.name == w) {
+                                    let mut tags = Vec::new();
+                                    if eff.allocates { tags.push("allocates"); }
+                                    if eff.throws { tags.push("throws"); }
+                                    if eff.locks { tags.push("locks"); }
+                                    let eff_md = if tags.is_empty() {
+                                        "**Effects:** `pure / no-alloc / no-lock / no-throw`".to_string()
+                                    } else if eff.via.is_empty() {
+                                        format!("**Effects:** `{}`", tags.join("`, `"))
+                                    } else {
+                                        format!("**Effects:** `{}` *(via `{}`)*", tags.join("`, `"), eff.via.join("`, `"))
+                                    };
+                                    md = Some(match md {
+                                        Some(existing) => format!("{existing}\n\n{eff_md}"),
+                                        None => eff_md,
+                                    });
+                                }
+                            }
+                            // Append live LLVM SIMD vectorization / inlining remarks on the hovered line.
+                            let remarks = crate::clang_sema::query_opt_remarks(ws, &path, t);
+                            let line_remarks: Vec<String> = remarks
+                                .into_iter()
+                                .filter(|r| r.line == line)
+                                .map(|r| format!("- `[{} · {}]` {}", r.pass, r.kind, r.message))
+                                .collect();
+                            if !line_remarks.is_empty() {
+                                let rem_md = format!("**LLVM Remarks (`-O2`):**\n{}", line_remarks.join("\n"));
+                                md = Some(match md {
+                                    Some(existing) => format!("{existing}\n\n{rem_md}"),
+                                    None => rem_md,
+                                });
                             }
                         }
                         if md.is_some() {
@@ -1924,7 +2000,11 @@ fn handle_in_bytes(
                                 .module_imports
                                 .iter()
                                 .find(|imp| imp.line == line)
-                                .and_then(|imp| ws.module_map.get(&imp.module_name))
+                                .and_then(|imp| {
+                                    imp.resolved
+                                        .as_deref()
+                                        .or_else(|| ws.module_map.get(&imp.module_name).map(String::as_str))
+                                })
                             {
                                 return Some(json!({
                                     "uri": path_to_uri(target),
@@ -1975,8 +2055,6 @@ fn handle_in_bytes(
                         direct
                     } else if is_file(&join(&direct, "kaon.build")) {
                         join(&direct, "kaon.build")
-                    } else if is_file(&join(&direct, "meson.build")) {
-                        join(&direct, "meson.build")
                     } else {
                         return None;
                     };
@@ -2295,7 +2373,13 @@ fn handle_in_bytes(
                                 crate::clang_sema::run_clang_tidy(ws, &path, None)
                             };
                             if let Some(report) = report {
-                                for fix in report.fixes.into_iter().take(12) {
+                                let cur_key = path_key(&path);
+                                for fix in report
+                                    .fixes
+                                    .into_iter()
+                                    .filter(|f| f.file.is_empty() || path_key(&f.file) == cur_key)
+                                    .take(12)
+                                {
                                     let (sl, sc) = crate::clang_sema::byte_offset_to_line_col(t, fix.offset);
                                     let (el, ec) = crate::clang_sema::byte_offset_to_line_col(t, fix.offset + fix.length);
                                     let mut ch = json::Map::new();
@@ -2328,7 +2412,7 @@ fn handle_in_bytes(
             let path = uri_to_path(uri);
             let edits = session.docs.get(uri).and_then(|t| {
                 let formatted = if is_cpp_file(&path) {
-                    crate::fmt::format_cpp_with(t, crate::fmt::sorts_includes(&path))
+                    crate::fmt::format_cpp_for_file(&path, t)
                 } else {
                     format_source(t).ok()?
                 };

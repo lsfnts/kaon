@@ -29,7 +29,10 @@ fn eval(e: &Expr, consts: &HashMap<String, Value>) -> Result<Value, String> {
 
 fn text(v: &Value) -> String {
     match v {
-        Value::Array(a) => a.iter().map(|v| v.display(false)).collect::<Vec<_>>().join(","),
+        Value::Array(a) => {
+            let items: Vec<String> = a.iter().map(|v| v.display(false)).collect();
+            crate::options::encode_array_opt(&items)
+        }
         v => v.display(false),
     }
 }

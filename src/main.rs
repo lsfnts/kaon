@@ -1,13 +1,18 @@
 //! Kaon: configures projects with `kaon.build` or `meson.build` files, and builds them with Shuriken.
 
+#[macro_use]
+extern crate substrate_json;
+
 mod backend;
 mod cas;
 mod clang_sema;
-mod clice_cli;
+mod ide_cli;
 mod cpp_index;
 mod cpp_modules;
 mod exec;
 mod fmt;
+#[cfg(test)]
+mod fuzz;
 mod funcs;
 mod interp;
 mod introspect;
@@ -19,9 +24,12 @@ mod lsp;
 mod machine_file;
 mod options;
 mod parse;
+mod pgo;
 mod profile;
+mod progress;
 mod project;
 mod refactor;
+mod runtimes;
 mod runner;
 mod rustc;
 mod shadow;
@@ -29,8 +37,10 @@ mod simd;
 mod toolchain;
 mod util;
 mod value;
+mod versions;
 mod watch_os;
 mod worker;
+mod xclang;
 
 use interp::Interp;
 use json::Value as Json;
@@ -44,68 +54,85 @@ use util::*;
 const USAGE: &str = "\
 usage: kaon [OPTION=VALUE...] [profile=NAME] [-j N] [-v] [-c] [TARGET...]
 
-From the folder of a project, this builds it. The build folder is build/default, or one named after the options, and is
-set up when needed. Options are not remembered: keep those you always want in custom.ini, and sets of them in
-profiles/NAME.ini. The commands below that work on a build folder take OPTION=VALUE as well, to say which one.
+From a project folder, this configures (into build/default or an option-named folder) and builds in-process.
+Options are not remembered: keep defaults in custom.ini and named sets in profiles/NAME.ini. Build-folder
+commands below also accept OPTION=VALUE to select which build folder they operate on.
 
-  kaon                          build with the usual options
-  kaon profile=release          the same with a set of options, in a folder of its own
-  kaon unity=on                 with another option, also in its own folder
-  kaon -c profile=release       remove what that built
-  kaon test profile=sanitize    build it, and run its tests
-  kaon profiles                 list the profiles
-  kaon configure                list the options
+Quick start:
+  kaon                          build with default options
+  kaon profile=release          build with a named profile in its own folder
+  kaon unity=on                 build with an option override in its own folder
+  kaon -c profile=release       clean that build
+  kaon test profile=sanitize    build and run tests
+  kaon profiles                 list built-in and project profiles
+  kaon configure                list project and built-in options
 
-With build folders of your own:
-       kaon setup [options] BUILD_FOLDER [SOURCE_FOLDER]
-       kaon compile [-C BUILD_FOLDER] [-j N] [-v] [--cas] [--mem-limit MB] [--trace FILE] [-t TOOL] [TARGET...]
-       kaon test [-C BUILD_FOLDER] [--affected] [--since REF] [options] [TEST...]
-       kaon configure [BUILD_FOLDER] [-Doption=value...]
-       kaon introspect [-C BUILD_FOLDER] [--targets|--buildoptions|--tests|--benchmarks|--projectinfo|--dependencies|--compilers|--buildsystem-files|--all]
-       kaon graph [-C BUILD_FOLDER] [--format dot|mermaid|json] [--target NAME]
-       kaon analyze [-C BUILD_FOLDER] [--json]
-       kaon diff BUILD_A BUILD_B [--json]
-       kaon doctor [-C BUILD_FOLDER] [--strict] [--hygiene] [--repro] [--json]
-       kaon clean [-C BUILD_FOLDER] [--dry-run]
-       kaon watch [-C BUILD_FOLDER] [--test] [--affected] [--poll] [--interval MS] [--once]
-       kaon ide [-C BUILD_FOLDER]
-       kaon fmt [--check] [--build-only] [--no-sort-includes] [FILE_OR_DIR...]
-       kaon cache [stats [--json] | explain CMD... | gc | clear | -- CMD...]
-       kaon lsif [SOURCE_DIR] [-o dump.lsif | --stdout]
-       kaon lsp [--listen HOST:PORT | --connect HOST:PORT | --daemon [--port PORT]]
-       kaon index [SOURCE_DIR] [--stats] [--no-persist] [--json]
-       kaon query <symbols|defs|refs|includers|modules> [ARG] [SOURCE_DIR] [--json]
-       kaon refactor rename <OLD> <NEW> [SOURCE_DIR] [--apply]
-       kaon lint [FILE_OR_DIR...] [--json]
-       kaon modularize [SOURCE_DIR] [--json]
-       kaon inspect <FILE> [--json]
-       kaon command [FILE | --configs | --switch NAME] [SOURCE_DIR] [--json]
-       kaon scan [SOURCE_DIR] [--json]
+Compare across commits (e.g. benchmarks):
+  kaon --save before            build and copy outputs to build/saved/before (or any path with /)
+  kaon --rev HEAD~3             build another commit without touching your checkout
+  kaon test --rev HEAD~3        run tests from another commit
+
+Build, test & watch:
+  kaon setup [options] BUILD_FOLDER [SOURCE_FOLDER]
+  kaon compile [-C BUILD_FOLDER] [-j N] [-v] [--cas] [--retrain] [--mem-limit MB] [--trace FILE] [--save NAME] [-t TOOL] [TARGET...]
+  kaon test [-C BUILD_FOLDER] [--affected] [--since REF] [options] [TEST...]
+  kaon configure [BUILD_FOLDER] [-Doption=value...]
+  kaon clean [-C BUILD_FOLDER] [--dry-run]
+  kaon watch [-C BUILD_FOLDER] [--test] [--affected] [--poll] [--interval MS] [--once]
+  kaon ide [-C BUILD_FOLDER]    sync compile_commands.json & rust-project.json to project root
+
+Build graph & diagnostics:
+  kaon introspect [-C BUILD_FOLDER] [--targets|--buildoptions|--tests|--benchmarks|--projectinfo|--dependencies|--compilers|--buildsystem-files|--all]
+  kaon graph [-C BUILD_FOLDER] [--format dot|mermaid|json] [--target NAME]
+  kaon analyze [-C BUILD_FOLDER] [--json]
+  kaon diff BUILD_A BUILD_B [--json]
+  kaon doctor [-C BUILD_FOLDER] [--strict] [--hygiene] [--repro] [--json]
+
+C++ intelligence, architecture & refactoring:
+  kaon index [SOURCE_DIR] [--stats] [--no-persist] [--json]
+  kaon query <symbols|references|callgraph|includers|modules|search> [ARG] [SOURCE_DIR] [--json]
+  kaon inspect <KIND> [FILE|DIR] [LINE:COL] [--workspace DIR]
+      kinds: architecture, critical-path, hotpath, layout, includes, time, remarks, analyze,
+             sema, macros, tidy, p1689, hover, symbols, references, tokens, inlay, links, modules, api-diff
+  kaon refactor <rename OLD NEW | extract-var|extract-fn|inline-var|gen-def|pragma-once|implement-overrides|deducing-this|range-for> ... [--apply]
+  kaon lint [FILE_OR_DIR...] [--json]
+  kaon modularize HEADER [--module NAME] [--apply]
+  kaon command [FILE | --configs | --switch NAME] [SOURCE_DIR] [--json]
+  kaon scan [SOURCE_DIR] [--json]
+  kaon lsif [SOURCE_DIR] [-o dump.lsif | --stdout]
+  kaon lsp [--listen HOST:PORT | --connect HOST:PORT | --daemon [--port PORT]]
+
+Formatting, cache, benchmark & toolchains:
+  kaon fmt [--check] [--build-only] [--no-sort-includes] [FILE_OR_DIR...]
+  kaon cache [stats [--json] | explain CMD... | gc | clear | -- CMD...]
+  kaon bench [--json]           run live SIMD, FastCDC, KCAS v3, TrigramIndex & Tarjan SCC benchmarks
+  kaon toolchain <xclang --target TRIPLE [options] | info [--json]>
 
 setup options:
-  -Doption=value         set an option of the project, or a built-in one
-  --buildtype TYPE       the same as -Dbuildtype=TYPE
-  --profile NAME         a set of options, see `kaon profiles`. Those given with -D count more
+  -Doption=value         set a project or built-in option
+  --buildtype TYPE       same as -Dbuildtype=TYPE
+  --profile NAME         apply a profile (see `kaon profiles`; -D overrides it)
   --native-file FILE     compilers and options for this machine
   --cross-file FILE      compilers and options for another machine
-  --wipe                 forget the earlier options and results of checks
-  --clearcache           forget the earlier results of checks
+  -Db_target=TRIPLE      build for a target of xclang, without a cross file (see `kaon toolchain info`)
+  --wipe                 forget earlier options and probe results
+  --clearcache           forget earlier probe results
 
 test options:
-  --suite NAME           only tests of this suite (repeatable)
-  --no-suite NAME        no tests of this suite (repeatable)
+  --suite NAME           only tests in this suite (repeatable)
+  --no-suite NAME        exclude tests in this suite (repeatable)
   --setup NAME           apply a test setup registered with add_test_setup()
   --benchmark            run benchmarks instead of unit tests
-  --list                 list the tests instead of running them
+  --list                 list tests without running them
   --no-rebuild           don't build first
   --failfast, -x         stop on first failure
   --repeat N             run each test N times
   --junit FILE           write a JUnit XML test report
   --json                 print machine-readable JSON results
-  -j N                   how many tests run at the same time
-  -t FACTOR              multiply the time limits, 0 for no limit
-  -v                     show what the tests print
-  --print-errorlogs      show what failed tests print
+  -j N                   number of tests to run in parallel
+  -t FACTOR              multiply test timeouts (0 for no limit)
+  -v                     show test output
+  --print-errorlogs      show output of failed tests
 ";
 
 pub fn paint(s: &str, color: u8) -> String {
@@ -129,7 +156,7 @@ fn main() -> ExitCode {
 
 fn dispatch(args: &[String]) -> Result<u8, String> {
     // These don't work on a build folder that could be found here.
-    let others = ["setup", "diff", "fmt", "cache", "lsif", "lsp", "index", "query", "refactor", "lint", "modularize", "inspect", "command", "scan", "profiles", "regenerate", "exec", "copy", "--version", "-V", "--help", "-h", "help"];
+    let others = ["setup", "diff", "fmt", "cache", "bench", "lsif", "lsp", "index", "query", "refactor", "lint", "modularize", "inspect", "command", "scan", "toolchain", "profiles", "regenerate", "exec", "copy", "--version", "-V", "--help", "-h", "help"];
     if args.first().is_some_and(|a| others.contains(&a.as_str())) {
         return command(args);
     }
@@ -158,14 +185,16 @@ fn command(args: &[String]) -> Result<u8, String> {
         Some("cache") => lithify::cache_cmd(&args[1..]),
         Some("lsif") => lsif::lsif_cmd(&args[1..]),
         Some("lsp") => lsp::run_lsp_cmd(&args[1..]),
-        Some("index") => clice_cli::index_cmd(&args[1..]),
-        Some("query") => clice_cli::query_cmd(&args[1..]),
-        Some("refactor") => clice_cli::refactor_cmd(&args[1..]),
-        Some("lint") => clice_cli::lint_cmd(&args[1..]),
-        Some("modularize") => clice_cli::modularize_cmd(&args[1..]),
-        Some("inspect") => clice_cli::inspect_cmd(&args[1..]),
-        Some("command") => clice_cli::command_cmd(&args[1..]),
-        Some("scan") => clice_cli::scan_cmd(&args[1..]),
+        Some("index") => ide_cli::index_cmd(&args[1..]),
+        Some("query") => ide_cli::query_cmd(&args[1..]),
+        Some("refactor") => ide_cli::refactor_cmd(&args[1..]),
+        Some("lint") => ide_cli::lint_cmd(&args[1..]),
+        Some("modularize") => ide_cli::modularize_cmd(&args[1..]),
+        Some("inspect") => ide_cli::inspect_cmd(&args[1..]),
+        Some("command") => ide_cli::command_cmd(&args[1..]),
+        Some("scan") => ide_cli::scan_cmd(&args[1..]),
+        Some("bench") => ide_cli::bench_cmd(&args[1..]),
+        Some("toolchain") => xclang::toolchain_cmd(&args[1..]),
         Some("profiles") => profile::list(&args[1..]),
         Some("regenerate") if args.len() == 2 => {
             let build = absolute(&args[1]);
@@ -307,7 +336,7 @@ fn setup(args: &[String]) -> Result<u8, String> {
     let src = match &old {
         Some(o) if !has(&src) => o.src.clone(),
         _ if has(&src) => src,
-        _ => return Err(format!("{src} has no kaon.build or meson.build")),
+        _ => return Err(format!("{src} has no kaon.build")),
     };
     if build == src {
         return Err("the build folder can't be the source folder".into());
@@ -372,6 +401,18 @@ fn configure(args: &[String]) -> Result<u8, String> {
 fn compile(args: &[String]) -> Result<u8, String> {
     let mut build = absolute(".");
     let mut pass = Vec::new();
+    let mut args = args.to_vec();
+    let save = versions::take(&mut args, "--save")?;
+    let mut retrain = false;
+    args.retain(|a| {
+        if a == "--retrain" {
+            retrain = true;
+            false
+        } else {
+            true
+        }
+    });
+    let args = &args;
     let mut i = 0;
     while i < args.len() {
         if let Some(v) = value_of(args, &mut i, "-C")? {
@@ -383,7 +424,20 @@ fn compile(args: &[String]) -> Result<u8, String> {
         }
         i += 1;
     }
-    runner::shuriken(&build, &pass)
+    if !pass.iter().any(|a| a == "-t" || a == "--dry-run" || a == "clean") {
+        pgo::before_compile(&build, retrain)?;
+    }
+    let Some(save) = save else { return runner::shuriken(&build, &pass) };
+    let how = exec::parse_exec_args(&pass)?;
+    if how.subtool.is_some() || how.dry_run {
+        return Err("--save is only for building".into());
+    }
+    let to = versions::save_folder(&State::load(&build)?.src, &save);
+    let code = runner::shuriken(&build, &pass)?;
+    if code == 0 {
+        versions::save(&build, &to, &how.targets)?;
+    }
+    Ok(code)
 }
 
 /// Reads the project and writes the build files.
@@ -458,14 +512,23 @@ fn generate(state: &State, build: &str, clear: bool, by_hand: bool) -> Result<()
             ("LDFLAGS",&["c_link_args", "cpp_link_args", "objc_link_args", "objcpp_link_args"]),
         ] {
             let Ok(v) = std::env::var(var) else { continue };
+            let words: Vec<String> = v.split_whitespace().map(str::to_string).collect();
+            if words.is_empty() {
+                continue;
+            }
             for o in opts {
-                let e = i.opts.given.entry(o.to_string()).or_default();
-                for w in v.split_whitespace() {
-                    if !e.is_empty() {
-                        e.push(',');
-                    }
-                    e.push_str(w);
-                }
+                let mut items = i
+                    .opts
+                    .given
+                    .get(*o)
+                    .and_then(|existing| i.opts.all.get(*o).and_then(|opt| opt.parse(o, existing).ok()))
+                    .and_then(|val| match val {
+                        options::OptValue::Array(a) => Some(a),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                items.extend(words.iter().cloned());
+                i.opts.given.insert(o.to_string(), options::encode_array_opt(&items));
             }
         }
     }
@@ -482,10 +545,21 @@ fn generate(state: &State, build: &str, clear: bool, by_hand: bool) -> Result<()
             machine_file::load(&mut i, f, false)?;
         }
     }
+    let (native, for_native) = (i.binaries.clone(), i.opts.given.clone());
     for l in &layers {
         l.apply(&mut i)?;
     }
     i.opts.give(state.options.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+    let target = i.opts.given.get("b_target").cloned().unwrap_or_default();
+    if !target.is_empty() {
+        if !state.cross.is_empty() {
+            return Err("b_target takes the place of a cross file: use only one of them".into());
+        }
+        // The arguments of native files and of variables such as CFLAGS are for this machine.
+        let keep = |k: &String| k == "b_target" || state.options.contains_key(k);
+        i.opts.given.retain(|k, v| keep(k) || for_native.get(k) != Some(v));
+        xclang::apply_target(&mut i, &target, native)?;
+    }
 
     let result = i.run_file();
     cache.save();
@@ -496,6 +570,9 @@ fn generate(state: &State, build: &str, clear: bool, by_hand: bool) -> Result<()
     })?;
     if i.project_name.is_empty() {
         return Err(format!("{} doesn't call project()", build_file(&i.src).unwrap_or("kaon.build")));
+    }
+    if i.opts.text("b_target") != target {
+        return Err("a project can't set b_target for itself: give it on the command line, in custom.ini or in a profile".into());
     }
     for n in state.options.keys() {
         if !i.opts.all.contains_key(n) {

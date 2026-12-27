@@ -44,7 +44,7 @@ impl ClangToolchain {
 
     pub fn discover_uncached() -> ClangToolchain {
         let mut search_dirs: Vec<String> = Vec::new();
-        for env_key in ["KAON_LLVM_DIR", "LLVM_MINGW_DIR", "LLVM_DIR"] {
+        for env_key in ["KAON_LLVM_DIR", "XCLANG_ROOT", "LLVM_MINGW_DIR", "LLVM_DIR"] {
             if let Ok(v) = std::env::var(env_key) {
                 let p = normalize(&slashes(&v));
                 if !p.is_empty() {
@@ -76,6 +76,12 @@ impl ClangToolchain {
                 }
             }
         } else {
+            if let Ok(home) = std::env::var("HOME") {
+                let xclang = normalize(&slashes(&format!("{home}/.local/xclang/bin")));
+                if Path::new(&xclang).is_dir() {
+                    search_dirs.push(xclang);
+                }
+            }
             for cand in ["/usr/local/bin", "/usr/bin", "/opt/homebrew/opt/llvm/bin"] {
                 if Path::new(cand).is_dir() {
                     search_dirs.push(cand.to_string());
@@ -85,8 +91,8 @@ impl ClangToolchain {
 
         let find_tool = |name: &str| -> Option<String> {
             let exe = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
-            // Prefer explicit env/PATH first, then auto-discovered llvm-mingw / LLVM dirs.
-            if let Some(p) = which(name) {
+            // Prefer xclang, as builds do, then PATH, then auto-discovered llvm-mingw / LLVM dirs.
+            if let Some(p) = crate::xclang::tool(name).or_else(|| which(name)) {
                 return Some(normalize(&slashes(&p)));
             }
             for d in &search_dirs {
@@ -233,7 +239,7 @@ fn build_clang_args(ws: &CppWorkspaceIndex, file_path: &str) -> (String, Vec<Str
     (compiler, args, cwd, lang_flag)
 }
 
-/// How to check a file with Clang, if there is one. The modules that it imports come from `clice_cli::module_plan`.
+/// How to check a file with Clang, if there is one. The modules that it imports come from `ide_cli::module_plan`.
 pub fn clang_cmd(ws: &CppWorkspaceIndex, file_path: &str) -> Option<CheckCmd> {
     ClangToolchain::discover().clang_pp.as_ref()?;
     let (compiler, args, cwd, lang) = build_clang_args(ws, file_path);
@@ -371,7 +377,7 @@ pub fn query_sema_ast(ws: &CppWorkspaceIndex, file_path: &str, text: &str) -> Op
         }
     }
 
-    if let Some(p) = crate::clice_cli::module_plan(ws, file_path, &Default::default()) {
+    if let Some(p) = crate::ide_cli::module_plan(ws, file_path, &Default::default()) {
         cmd.add_modules(&p.build(None, &Stop::default()));
     }
     let symbols = crate::live::declarations(&cmd, text)?;
@@ -640,7 +646,11 @@ fn compute_inactive_branches(text: &str, defines: &HashMap<String, String>) -> V
                     f.reason = format!("condition `{}` is false", rest.trim());
                 }
             }
-        } else if d.starts_with("else") && d[4..].trim().is_empty() {
+        } else if d.strip_prefix("else").is_some_and(|r| {
+            let rt = r.trim_start();
+            (r.is_empty() || r.starts_with(char::is_whitespace) || r.starts_with("//") || r.starts_with("/*"))
+                && (rt.is_empty() || rt.starts_with("//") || rt.starts_with("/*"))
+        }) {
             if let Some(f) = stack.last_mut() {
                 if let Some(s) = f.inactive_start.take() {
                     if ln > s {
@@ -833,7 +843,7 @@ pub fn parse_tidy_yaml_fixes(yaml: &str) -> Vec<TidyFix> {
 
     let unquote = |s: &str| -> String {
         let t = s.trim();
-        if (t.starts_with('\'') && t.ends_with('\'')) || (t.starts_with('"') && t.ends_with('"')) {
+        if t.len() >= 2 && ((t.starts_with('\'') && t.ends_with('\'')) || (t.starts_with('"') && t.ends_with('"'))) {
             t[1..t.len() - 1].replace("''", "'").replace("\\n", "\n")
         } else {
             t.to_string()
@@ -889,9 +899,9 @@ pub fn apply_tidy_fixes(text: &str, fixes: &[TidyFix]) -> String {
 /// Converts a byte offset in `text` to 0-indexed `(line, col)`.
 pub fn byte_offset_to_line_col(text: &str, offset: usize) -> (usize, usize) {
     let clamped = offset.min(text.len());
-    let prefix = &text[..clamped];
-    let line = prefix.bytes().filter(|&b| b == b'\n').count();
-    let col = prefix.rfind('\n').map(|i| clamped - i - 1).unwrap_or(clamped);
+    let prefix = &text.as_bytes()[..clamped];
+    let line = crate::simd::count_byte(prefix, b'\n');
+    let col = prefix.iter().rposition(|&b| b == b'\n').map(|i| clamped - i - 1).unwrap_or(clamped);
     (line, col)
 }
 
@@ -1012,7 +1022,733 @@ fn parse_p1689_json(val: &Json, file_path: &str, from_cache: bool) -> P1689Rule 
     }
 }
 
+// ---------------------------------------------------------------------------
+// 5. ABI / Memory-Layout, Padding & Cache-Line Analyzer (`-fdump-record-layouts`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct FieldLayout {
+    pub offset: usize,
+    pub ty: String,
+    pub name: String,
+    pub size: usize,
+    pub align: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct RecordLayout {
+    pub name: String,
+    pub kind: String,
+    pub sizeof_bytes: usize,
+    pub alignof_bytes: usize,
+    pub fields: Vec<FieldLayout>,
+    pub padding_bytes: usize,
+    pub cache_lines: usize,
+    pub optimal_sizeof: usize,
+    pub savings_bytes: usize,
+    pub optimal_order: Vec<String>,
+    pub from_cache: bool,
+}
+
+impl RecordLayout {
+    pub fn format_hover(&self) -> String {
+        let mut s = format!(
+            "**ABI Layout:** `sizeof = {} B`, `alignof = {} B`, `{} cache line(s)`, `{} B padding`",
+            self.sizeof_bytes, self.alignof_bytes, self.cache_lines, self.padding_bytes
+        );
+        if self.savings_bytes > 0 {
+            s.push_str(&format!(
+                "\n\n**Optimal Packing:** Reordering fields saves **{} B** (`{} -> {} B`): `{}`",
+                self.savings_bytes,
+                self.sizeof_bytes,
+                self.optimal_sizeof,
+                self.optimal_order.join(", ")
+            ));
+        }
+        if !self.fields.is_empty() {
+            let summary: Vec<String> = self
+                .fields
+                .iter()
+                .take(12)
+                .map(|f| format!("+{} {}", f.offset, f.name))
+                .collect();
+            s.push_str(&format!("\n\n**Offsets:** `{}`", summary.join(", ")));
+        }
+        s
+    }
+}
+
+fn estimate_scalar_size_align(ty: &str, max_span: usize, record_align: usize) -> (usize, usize) {
+    let t = ty.trim();
+    if t.ends_with('*') || t.contains("(*") {
+        return (8, 8);
+    }
+    let (sz, al) = match t {
+        "bool" | "char" | "signed char" | "unsigned char" | "int8_t" | "uint8_t" | "std::byte" => (1, 1),
+        "short" | "unsigned short" | "int16_t" | "uint16_t" | "char16_t" => (2, 2),
+        "int" | "unsigned int" | "float" | "int32_t" | "uint32_t" | "char32_t" => (4, 4),
+        "long long" | "unsigned long long" | "double" | "int64_t" | "uint64_t" | "size_t" | "ptrdiff_t" => (8, 8),
+        "long" | "unsigned long" => {
+            let s = max_span.min(8);
+            if s >= 8 { (8, 8) } else { (4, 4) }
+        }
+        _ => {
+            let sz = max_span.max(1);
+            let al = if sz >= 16 && record_align >= 16 {
+                16
+            } else if sz >= 8 && record_align >= 8 {
+                8
+            } else if sz >= 4 && record_align >= 4 {
+                4
+            } else if sz >= 2 && record_align >= 2 {
+                2
+            } else {
+                1
+            };
+            (sz, al)
+        }
+    };
+    (sz.min(max_span.max(1)), al.min(record_align.max(1)))
+}
+
+fn collect_top_level_record_names(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut brace_depth = 0usize;
+    let mut prev_template = false;
+    for raw in text.lines() {
+        let t = raw.trim();
+        if t.starts_with("template") {
+            prev_template = true;
+        }
+        if brace_depth == 0
+            && !prev_template
+            && (t.starts_with("struct ") || t.starts_with("class "))
+            && t.contains('{')
+        {
+            let rest = t.split_once(' ').map(|x| x.1).unwrap_or("").trim();
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !name.is_empty() && !out.contains(&name) {
+                out.push(name);
+            }
+        }
+        if !t.starts_with("template") && !t.is_empty() && !t.starts_with("//") {
+            prev_template = false;
+        }
+        for b in t.bytes() {
+            if b == b'{' {
+                brace_depth += 1;
+            } else if b == b'}' {
+                brace_depth = brace_depth.saturating_sub(1);
+            }
+        }
+    }
+    out
+}
+
+/// Queries Clang's exact target-ABI record layouts (`-Xclang -fdump-record-layouts`) for all
+/// structs/classes in `file_path` (cached in KCAS v3).
+pub fn query_record_layouts(ws: &CppWorkspaceIndex, file_path: &str, text: &str) -> Vec<RecordLayout> {
+    let tc = ClangToolchain::discover();
+    let Some(clang_pp) = tc.clang_pp.as_ref() else {
+        return Vec::new();
+    };
+    let (_, args, cwd, _) = build_clang_args(ws, file_path);
+    let key = cache_key_for(ws, tc, file_path, text, &args, "layout-v1");
+    if let Some(cached) = sema_cache_get(&ws.root, "layout", key) {
+        return parse_clang_record_layouts(&cached, true);
+    }
+
+    let mut probed = text.to_string();
+    let names = collect_top_level_record_names(text);
+    if !names.is_empty() {
+        probed.push_str("\nnamespace __kaon_abi_probe {\n");
+        for (idx, n) in names.iter().enumerate() {
+            probed.push_str(&format!("constexpr unsigned long long _p_{idx} = sizeof({n});\n"));
+        }
+        probed.push_str("}\n");
+    }
+
+    let mut cmd = Command::new(clang_pp);
+    cmd.args(["-x", "c++", "-fsyntax-only", "-Xclang", "-fdump-record-layouts"]);
+    if !args.iter().any(|a| a.starts_with("-std=")) {
+        cmd.arg("-std=c++23");
+    }
+    for a in &args {
+        if !a.starts_with("-o") && a != "-c" && a != file_path {
+            cmd.arg(a);
+        }
+    }
+    let parent = dirname(file_path);
+    if !parent.is_empty() {
+        cmd.arg(format!("-I{parent}"));
+    }
+    cmd.arg("-");
+    if !cwd.is_empty() {
+        cmd.current_dir(&cwd);
+    }
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let Ok(mut child) = cmd.spawn() else { return Vec::new(); };
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write;
+        let _ = stdin.write_all(probed.as_bytes());
+    }
+    let Ok(out) = child.wait_with_output() else { return Vec::new(); };
+    let dump = String::from_utf8_lossy(&out.stdout).into_owned();
+    if !dump.contains("Dumping AST Record Layout") {
+        return Vec::new();
+    }
+    sema_cache_put(&ws.root, "layout", key, &dump);
+    parse_clang_record_layouts(&dump, false)
+}
+
+fn parse_clang_record_layouts(dump: &str, from_cache: bool) -> Vec<RecordLayout> {
+    let mut layouts = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let lines: Vec<&str> = dump.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        if !lines[i].contains("*** Dumping AST Record Layout") {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let Some(hdr_line) = lines.get(i) else { break };
+        let Some((_, rhs)) = hdr_line.split_once('|') else { i += 1; continue; };
+        let rhs_t = rhs.trim();
+        let (kind, name) = if let Some(n) = rhs_t.strip_prefix("struct ") {
+            ("struct", n.trim())
+        } else if let Some(n) = rhs_t.strip_prefix("class ") {
+            ("class", n.trim())
+        } else {
+            i += 1;
+            continue;
+        };
+        let short_name = name.rsplit("::").next().unwrap_or(name).to_string();
+        i += 1;
+
+        let mut raw_fields: Vec<(usize, String, String)> = Vec::new();
+        let mut sizeof_bytes = 0usize;
+        let mut alignof_bytes = 1usize;
+        while i < lines.len() && !lines[i].contains("*** Dumping AST Record Layout") {
+            let l = lines[i];
+            if let Some((lhs, rhs)) = l.split_once('|') {
+                let lt = lhs.trim();
+                let rt = rhs.trim();
+                if rt.starts_with("[sizeof=") {
+                    if let Some(sz) = rt
+                        .strip_prefix("[sizeof=")
+                        .and_then(|r| r.split(',').next())
+                        .and_then(|n| n.trim().parse::<usize>().ok())
+                    {
+                        sizeof_bytes = sz;
+                    }
+                    if let Some(al_part) = rt.split("align=").nth(1) {
+                        if let Some(al) = al_part
+                            .split([',', ']'])
+                            .next()
+                            .and_then(|n| n.trim().parse::<usize>().ok())
+                        {
+                            alignof_bytes = al.max(1);
+                        }
+                    }
+                } else if !lt.is_empty() && !lt.contains(':') && rhs.starts_with("   ") {
+                    if !rt.starts_with('(') && !rt.contains("(base)") && !rt.contains("(primary base)") {
+                        if let Ok(off) = lt.parse::<usize>() {
+                            if let Some((ty, fname)) = rt.rsplit_once(' ') {
+                                let clean_name = fname.trim_end_matches(';').to_string();
+                                if !clean_name.is_empty()
+                                    && clean_name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                                {
+                                    raw_fields.push((off, ty.trim().to_string(), clean_name));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        if sizeof_bytes == 0 || short_name.starts_with("__") || !seen.insert(short_name.clone()) {
+            continue;
+        }
+
+        let mut fields = Vec::with_capacity(raw_fields.len());
+        for idx in 0..raw_fields.len() {
+            let (off, ref ty, ref fname) = raw_fields[idx];
+            let next_off = raw_fields.get(idx + 1).map(|x| x.0).unwrap_or(sizeof_bytes);
+            let max_span = next_off.saturating_sub(off);
+            let (size, align) = estimate_scalar_size_align(ty, max_span, alignof_bytes);
+            fields.push(FieldLayout {
+                offset: off,
+                ty: ty.clone(),
+                name: fname.clone(),
+                size,
+                align,
+            });
+        }
+        let payload: usize = fields.iter().map(|f| f.size).sum();
+        let padding_bytes = sizeof_bytes.saturating_sub(payload);
+        let cache_lines = sizeof_bytes.div_ceil(64);
+
+        let mut packed = fields.clone();
+        packed.sort_by(|a, b| b.align.cmp(&a.align).then_with(|| b.size.cmp(&a.size)));
+        let mut cur_off = 0usize;
+        for f in &packed {
+            let a = f.align.max(1);
+            cur_off = cur_off.div_ceil(a) * a;
+            cur_off += f.size;
+        }
+        let optimal_sizeof = if packed.is_empty() {
+            sizeof_bytes
+        } else {
+            let a = alignof_bytes.max(1);
+            (cur_off.div_ceil(a) * a).max(1)
+        };
+        let savings_bytes = sizeof_bytes.saturating_sub(optimal_sizeof);
+        let optimal_order = packed.into_iter().map(|f| f.name).collect();
+
+        layouts.push(RecordLayout {
+            name: short_name,
+            kind: kind.to_string(),
+            sizeof_bytes,
+            alignof_bytes,
+            fields,
+            padding_bytes,
+            cache_lines,
+            optimal_sizeof,
+            savings_bytes,
+            optimal_order,
+            from_cache,
+        });
+    }
+    layouts
+}
+
+// ---------------------------------------------------------------------------
+// 6. Transitive `#include` Bloat & Fanout Analyzer (`clang++ -H`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct IncludeBloatEntry {
+    pub header: String,
+    pub transitive_count: usize,
+    pub max_depth: usize,
+}
+
+/// Runs `clang++ -H -fsyntax-only -std=c++23` (cached in KCAS v3) to rank every direct `#include`
+/// by its exact transitive header fanout and depth.
+pub fn query_include_bloat(ws: &CppWorkspaceIndex, file_path: &str) -> Vec<IncludeBloatEntry> {
+    let tc = ClangToolchain::discover();
+    let Some(clang_pp) = tc.clang_pp.as_ref() else {
+        return Vec::new();
+    };
+    let Ok(text) = fs::read_to_string(file_path) else { return Vec::new(); };
+    let (_, args, cwd, _) = build_clang_args(ws, file_path);
+    let key = cache_key_for(ws, tc, file_path, &text, &args, "inc-bloat-v1");
+    if let Some(cached) = sema_cache_get(&ws.root, "incbloat", key) {
+        return parse_clang_h_output(&cached);
+    }
+
+    let mut cmd = Command::new(clang_pp);
+    cmd.args(["-H", "-fsyntax-only"]);
+    if !args.iter().any(|a| a.starts_with("-std=")) {
+        cmd.arg("-std=c++23");
+    }
+    for a in &args {
+        if !a.starts_with("-o") && a != "-c" && a != file_path {
+            cmd.arg(a);
+        }
+    }
+    cmd.arg(file_path);
+    if !cwd.is_empty() {
+        cmd.current_dir(&cwd);
+    }
+    let Ok(out) = cmd.output() else { return Vec::new(); };
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    sema_cache_put(&ws.root, "incbloat", key, &stderr);
+    parse_clang_h_output(&stderr)
+}
+
+fn parse_clang_h_output(stderr: &str) -> Vec<IncludeBloatEntry> {
+    let mut entries: Vec<IncludeBloatEntry> = Vec::new();
+    for line in stderr.lines() {
+        let dots = line.bytes().take_while(|&b| b == b'.').count();
+        if dots == 0 || !line[dots..].starts_with(' ') {
+            continue;
+        }
+        let hdr = normalize(&slashes(line[dots..].trim()));
+        if dots == 1 {
+            entries.push(IncludeBloatEntry {
+                header: hdr,
+                transitive_count: 0,
+                max_depth: 1,
+            });
+        } else if let Some(cur) = entries.last_mut() {
+            cur.transitive_count += 1;
+            if dots > cur.max_depth {
+                cur.max_depth = dots;
+            }
+        }
+    }
+    entries.sort_by(|a, b| b.transitive_count.cmp(&a.transitive_count).then_with(|| a.header.cmp(&b.header)));
+    entries
+}
+
 /// Summary of discovered Clang/LLVM-MinGW tools as a `BTreeMap` for `kaon inspect toolchain` / JSON.
+// ---------------------------------------------------------------------------
+// 7. Live LLVM Optimization Remarks (SIMD Vectorization & Inlining)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct OptRemark {
+    pub line: usize, // 0-based
+    pub col: usize,  // 0-based
+    pub pass: String,
+    pub kind: String, // "passed" | "missed"
+    pub message: String,
+}
+
+/// Runs `clang++ -S -emit-llvm -O2 -Rpass=loop-vectorize|inline -Rpass-missed=loop-vectorize|inline`
+/// (cached in KCAS v3) to surface real LLVM SIMD vectorization and inlining remarks for every loop
+/// and callsite in `file_path`.
+pub fn query_opt_remarks(ws: &CppWorkspaceIndex, file_path: &str, text: &str) -> Vec<OptRemark> {
+    let tc = ClangToolchain::discover();
+    let Some(clang_pp) = tc.clang_pp.as_ref() else {
+        return Vec::new();
+    };
+    let (_, args, cwd, _) = build_clang_args(ws, file_path);
+    let same_as_disk = fs::read_to_string(file_path).ok().as_deref() == Some(text);
+    let ov = if same_as_disk {
+        None
+    } else {
+        crate::live::overlay(&[crate::cpp_index::OpenFile::new(file_path, &std::sync::Arc::from(text))])
+    };
+    if !same_as_disk && ov.is_none() {
+        return Vec::new();
+    }
+    let key = cache_key_for(ws, tc, file_path, text, &args, "opt-remarks-v1");
+    if let Some(cached) = sema_cache_get(&ws.root, "optremarks", key) {
+        return parse_opt_remarks(&cached, file_path);
+    }
+
+    let null_out = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let mut check = CheckCmd { compiler: clang_pp.clone(), cwd, ..Default::default() };
+    if let Some(ref o) = ov {
+        check.add_copies(o);
+    }
+    let mut cmd = check.command();
+    cmd.args([
+        "-S",
+        "-emit-llvm",
+        "-O2",
+        "-Rpass=loop-vectorize|inline",
+        "-Rpass-missed=loop-vectorize|inline",
+        "-o",
+        null_out,
+    ]);
+    if !args.iter().any(|a| a.starts_with("-std=")) {
+        cmd.arg("-std=c++23");
+    }
+    for a in &args {
+        if !a.starts_with("-o") && a != "-c" && a != file_path && !a.starts_with("-O") {
+            cmd.arg(a);
+        }
+    }
+    cmd.arg(file_path);
+    let Ok(out) = cmd.output() else { return Vec::new(); };
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    sema_cache_put(&ws.root, "optremarks", key, &stderr);
+    parse_opt_remarks(&stderr, file_path)
+}
+
+fn parse_opt_remarks(stderr: &str, file_path: &str) -> Vec<OptRemark> {
+    let target_name = slashes(file_path).rsplit('/').next().unwrap_or(file_path).to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for line in stderr.lines() {
+        let Some(rem_idx) = line.find(": remark: ") else { continue };
+        let loc = &line[..rem_idx];
+        let rest = &line[rem_idx + ": remark: ".len()..];
+        let (msg, pass, kind) = if let Some(b_start) = rest.rfind(" [-Rpass") {
+            let tag = rest[b_start + 2..].trim_end_matches(']');
+            let kind = if tag.starts_with("-Rpass-missed") { "missed" } else { "passed" };
+            let pass = tag.split_once('=').map(|(_, p)| p).unwrap_or(tag).to_string();
+            (rest[..b_start].trim().to_string(), pass, kind.to_string())
+        } else {
+            (rest.trim().to_string(), "opt".to_string(), "passed".to_string())
+        };
+        // Parse `path:line:col` from `loc` (handling Windows `C:\...` drive letters).
+        let mut parts = loc.rsplitn(3, ':');
+        let Some(col_s) = parts.next() else { continue };
+        let Some(line_s) = parts.next() else { continue };
+        let Some(file_s) = parts.next() else { continue };
+        let Ok(ln) = line_s.trim().parse::<usize>() else { continue };
+        let col = col_s.trim().parse::<usize>().unwrap_or(1);
+        let fbase = slashes(file_s).rsplit('/').next().unwrap_or(file_s).to_ascii_lowercase();
+        if !target_name.is_empty() && fbase != target_name {
+            continue;
+        }
+        let ln0 = ln.saturating_sub(1);
+        let col0 = col.saturating_sub(1);
+        if seen.insert((ln0, pass.clone(), msg.clone())) {
+            out.push(OptRemark { line: ln0, col: col0, pass, kind, message: msg });
+        }
+    }
+    out.sort_by_key(|r| (r.line, r.col));
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 8. Per-TU Compile-Time Flamegraph (`clang++ -ftime-trace`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct TimeTraceHotspot {
+    pub category: String, // "header" | "template" | "frontend"
+    pub name: String,
+    pub total_us: u64,
+    pub count: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TimeTraceReport {
+    pub total_us: u64,
+    pub frontend_us: u64,
+    pub top_headers: Vec<TimeTraceHotspot>,
+    pub top_templates: Vec<TimeTraceHotspot>,
+    pub from_cache: bool,
+}
+
+/// Runs `clang++ -fsyntax-only -ftime-trace=<tmp.json>` (cached in KCAS v3) and aggregates
+/// compile-time microseconds by `#include` header (`Source`) and template instantiation.
+pub fn query_time_trace(ws: &CppWorkspaceIndex, file_path: &str) -> Option<TimeTraceReport> {
+    let tc = ClangToolchain::discover();
+    let clang_pp = tc.clang_pp.as_ref()?;
+    let text = fs::read_to_string(file_path).ok()?;
+    let (_, args, cwd, _) = build_clang_args(ws, file_path);
+    let key = cache_key_for(ws, tc, file_path, &text, &args, "time-trace-v1");
+    if let Some(cached) = sema_cache_get(&ws.root, "timetrace", key) {
+        let mut rep = parse_time_trace_json(&cached)?;
+        rep.from_cache = true;
+        return Some(rep);
+    }
+
+    let tmp_dir = normalize(&slashes(&format!(
+        "{}/kaon_ttrace_{}_{}",
+        std::env::temp_dir().display(),
+        std::process::id(),
+        key
+    )));
+    let _ = mkdir(&tmp_dir);
+    let trace_path = join(&tmp_dir, "trace.json");
+
+    let null_out = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let mut cmd = Command::new(clang_pp);
+    cmd.args([
+        "-S",
+        "-emit-llvm",
+        "-o",
+        null_out,
+        &format!("-ftime-trace={trace_path}"),
+        "-ftime-trace-granularity=100",
+    ]);
+    if !args.iter().any(|a| a.starts_with("-std=")) {
+        cmd.arg("-std=c++23");
+    }
+    for a in &args {
+        if !a.starts_with("-o") && a != "-c" && a != file_path {
+            cmd.arg(a);
+        }
+    }
+    cmd.arg(file_path);
+    if !cwd.is_empty() {
+        cmd.current_dir(&cwd);
+    }
+    let _ = cmd.output();
+    let raw = fs::read_to_string(&trace_path).ok();
+    let _ = fs::remove_dir_all(&tmp_dir);
+    let raw = raw?;
+    sema_cache_put(&ws.root, "timetrace", key, &raw);
+    parse_time_trace_json(&raw)
+}
+
+fn parse_time_trace_json(raw: &str) -> Option<TimeTraceReport> {
+    let root: Json = json::from_str(raw).ok()?;
+    let events = root.get("traceEvents")?.as_array()?;
+    let mut rep = TimeTraceReport::default();
+    let mut hdrs: HashMap<String, (u64, usize)> = HashMap::new();
+    let mut tmpls: HashMap<String, (u64, usize)> = HashMap::new();
+
+    for ev in events {
+        let Some(name) = ev.get("name").and_then(|v| v.as_str()) else { continue };
+        let dur = ev.get("dur").and_then(|v| v.as_i64()).unwrap_or(0).max(0) as u64;
+        if dur == 0 {
+            continue;
+        }
+        let detail = ev
+            .get("args")
+            .and_then(|a| a.get("detail"))
+            .and_then(|d| d.as_str())
+            .unwrap_or("");
+        match name {
+            "ExecuteCompiler" => rep.total_us = rep.total_us.max(dur),
+            "Frontend" => rep.frontend_us = rep.frontend_us.max(dur),
+            "Source" if !detail.is_empty() => {
+                let norm = normalize(&slashes(detail));
+                let e = hdrs.entry(norm).or_insert((0, 0));
+                e.0 += dur;
+                e.1 += 1;
+            }
+            "InstantiateClass" | "InstantiateFunction" | "ParseTemplate" if !detail.is_empty() => {
+                let e = tmpls.entry(detail.to_string()).or_insert((0, 0));
+                e.0 += dur;
+                e.1 += 1;
+            }
+            _ => {}
+        }
+    }
+    if rep.total_us == 0 {
+        rep.total_us = rep.frontend_us;
+    }
+
+    let mut top_h: Vec<TimeTraceHotspot> = hdrs
+        .into_iter()
+        .map(|(name, (total_us, count))| TimeTraceHotspot {
+            category: "header".into(),
+            name,
+            total_us,
+            count,
+        })
+        .collect();
+    top_h.sort_by(|a, b| b.total_us.cmp(&a.total_us).then_with(|| a.name.cmp(&b.name)));
+    top_h.truncate(20);
+    rep.top_headers = top_h;
+
+    let mut top_t: Vec<TimeTraceHotspot> = tmpls
+        .into_iter()
+        .map(|(name, (total_us, count))| TimeTraceHotspot {
+            category: "template".into(),
+            name,
+            total_us,
+            count,
+        })
+        .collect();
+    top_t.sort_by(|a, b| b.total_us.cmp(&a.total_us).then_with(|| a.name.cmp(&b.name)));
+    top_t.truncate(20);
+    rep.top_templates = top_t;
+
+    Some(rep)
+}
+
+// ---------------------------------------------------------------------------
+// 9. Path-Sensitive Clang Static Analyzer (`--analyze`) (KCAS-Cached)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct StaticFinding {
+    pub line: usize, // 0-based
+    pub col: usize,  // 0-based
+    pub checker: String,
+    pub message: String,
+    pub notes: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct StaticAnalysisReport {
+    pub findings: Vec<StaticFinding>,
+    pub from_cache: bool,
+}
+
+/// Runs Clang's path-sensitive symbolic execution engine (`clang++ --analyze -Xanalyzer -analyzer-output=text`)
+/// cached in KCAS v3 to detect null dereferences, use-after-free, memory leaks, division by zero, and UB.
+pub fn query_static_analysis(ws: &CppWorkspaceIndex, file_path: &str, text: &str) -> Option<StaticAnalysisReport> {
+    let tc = ClangToolchain::discover();
+    let clang_pp = tc.clang_pp.as_ref()?;
+    let (_, args, cwd, _) = build_clang_args(ws, file_path);
+    let same_as_disk = fs::read_to_string(file_path).ok().as_deref() == Some(text);
+    let ov = if same_as_disk {
+        None
+    } else {
+        crate::live::overlay(&[crate::cpp_index::OpenFile::new(file_path, &std::sync::Arc::from(text))])
+    };
+    if !same_as_disk && ov.is_none() {
+        return None;
+    }
+    let key = cache_key_for(ws, tc, file_path, text, &args, "static-analysis-v1");
+    if let Some(cached) = sema_cache_get(&ws.root, "static", key) {
+        return Some(StaticAnalysisReport {
+            findings: parse_static_analysis(&cached, file_path),
+            from_cache: true,
+        });
+    }
+
+    let null_out = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let mut check = CheckCmd { compiler: clang_pp.clone(), cwd, ..Default::default() };
+    if let Some(ref o) = ov {
+        check.add_copies(o);
+    }
+    let mut cmd = check.command();
+    cmd.args(["--analyze", "-Xanalyzer", "-analyzer-output=text", "-o", null_out]);
+    if !args.iter().any(|a| a.starts_with("-std=")) {
+        cmd.arg("-std=c++23");
+    }
+    for a in &args {
+        if !a.starts_with("-o") && a != "-c" && a != file_path {
+            cmd.arg(a);
+        }
+    }
+    cmd.arg(file_path);
+    let out = cmd.output().ok()?;
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    sema_cache_put(&ws.root, "static", key, &stderr);
+    Some(StaticAnalysisReport {
+        findings: parse_static_analysis(&stderr, file_path),
+        from_cache: false,
+    })
+}
+
+fn parse_static_analysis(stderr: &str, file_path: &str) -> Vec<StaticFinding> {
+    let target_name = slashes(file_path).rsplit('/').next().unwrap_or(file_path).to_ascii_lowercase();
+    let mut findings: Vec<StaticFinding> = Vec::new();
+    for line in stderr.lines() {
+        if let Some(wi) = line.find(": warning: ") {
+            let loc = &line[..wi];
+            let rest = &line[wi + ": warning: ".len()..];
+            let (msg, checker) = if let Some(bi) = rest.rfind(" [") {
+                let chk = rest[bi + 2..].trim_end_matches(']').to_string();
+                (rest[..bi].trim().to_string(), chk)
+            } else {
+                (rest.trim().to_string(), "clang-analyzer".to_string())
+            };
+            let mut parts = loc.rsplitn(3, ':');
+            let Some(col_s) = parts.next() else { continue };
+            let Some(line_s) = parts.next() else { continue };
+            let Some(file_s) = parts.next() else { continue };
+            let Ok(ln) = line_s.trim().parse::<usize>() else { continue };
+            let col = col_s.trim().parse::<usize>().unwrap_or(1);
+            let fbase = slashes(file_s).rsplit('/').next().unwrap_or(file_s).to_ascii_lowercase();
+            if !target_name.is_empty() && fbase != target_name {
+                continue;
+            }
+            findings.push(StaticFinding {
+                line: ln.saturating_sub(1),
+                col: col.saturating_sub(1),
+                checker,
+                message: msg,
+                notes: Vec::new(),
+            });
+        } else if let Some(ni) = line.find(": note: ") {
+            if let Some(last) = findings.last_mut() {
+                last.notes.push(line[ni + ": note: ".len()..].trim().to_string());
+            }
+        }
+    }
+    findings
+}
+
 pub fn toolchain_summary() -> BTreeMap<String, String> {
     let tc = ClangToolchain::discover();
     let mut m = BTreeMap::new();
@@ -1101,6 +1837,66 @@ int main() {
             let rule = run_clang_scan_deps(&ws, &mod_path).expect("clang-scan-deps P1689");
             assert!(rule.provides.iter().any(|m| m == "kaon.math"), "provides: {:?}", rule.provides);
         }
+
+        // 5. Clang ABI record layout, padding, cache-line & optimal packing analyzer
+        let abi_path = join(&dir, "packet.hpp");
+        let abi_src = "struct Packet { unsigned char tag; unsigned long long id; unsigned char flags; int count; };\n";
+        fs::write(&abi_path, abi_src).unwrap();
+        let layouts = query_record_layouts(&ws, &abi_path, abi_src);
+        let pkt = layouts.iter().find(|l| l.name == "Packet").expect("Packet ABI layout");
+        assert_eq!(pkt.sizeof_bytes, 24);
+        assert_eq!(pkt.alignof_bytes, 8);
+        assert_eq!(pkt.optimal_sizeof, 16);
+        assert_eq!(pkt.savings_bytes, 8);
+        assert_eq!(pkt.cache_lines, 1);
+
+        // 6. Transitive `#include` bloat analyzer (`clang++ -H`)
+        let inc_path = join(&dir, "inc_test.cpp");
+        let inc_hdr = join(&dir, "leaf.hpp");
+        fs::write(&inc_hdr, "inline int leaf_val() { return 7; }\n").unwrap();
+        fs::write(&inc_path, "#include \"leaf.hpp\"\nint main() { return leaf_val(); }\n").unwrap();
+        let bloat = query_include_bloat(&ws, &inc_path);
+        assert!(bloat.iter().any(|e| e.header.ends_with("leaf.hpp")), "bloat: {:?}", bloat);
+
+        // 7. Live LLVM optimization remarks (SIMD vectorization + inlining)
+        let simd_path = join(&dir, "simd_test.cpp");
+        let simd_src = "\
+static inline int add1(int x) { return x + 1; }
+void saxpy(float* __restrict a, const float* __restrict b, int n) {
+  for (int i = 0; i < n; ++i) {
+    a[i] = a[i] * 2.0f + b[i];
+  }
+}
+int call_add(int v) { return add1(v); }
+";
+        fs::write(&simd_path, simd_src).unwrap();
+        let remarks = query_opt_remarks(&ws, &simd_path, simd_src);
+        assert!(
+            remarks.iter().any(|r| r.pass.contains("loop-vectorize") || r.pass.contains("inline")),
+            "expected LLVM vectorize/inline remarks, got: {:?}",
+            remarks
+        );
+
+        // 8. Per-TU compile-time flamegraph (`-ftime-trace`)
+        let trace1 = query_time_trace(&ws, &inc_path).expect("clang++ -ftime-trace");
+        assert!(trace1.total_us > 0, "expected positive compile time");
+        assert!(!trace1.from_cache);
+        let trace2 = query_time_trace(&ws, &inc_path).expect("cached -ftime-trace");
+        assert!(trace2.from_cache);
+
+        // 9. Path-sensitive Clang Static Analyzer (`--analyze`) + KCAS cache
+        let sa_path = join(&dir, "null_bug.cpp");
+        let sa_src = "int crash(bool flag) {\n  int* p = nullptr;\n  if (flag) {\n    return *p;\n  }\n  return 0;\n}\n";
+        fs::write(&sa_path, sa_src).unwrap();
+        let sa1 = query_static_analysis(&ws, &sa_path, sa_src).expect("clang++ --analyze");
+        assert!(!sa1.from_cache);
+        assert!(
+            sa1.findings.iter().any(|f| f.message.to_ascii_lowercase().contains("null")),
+            "expected null dereference finding, got: {:?}",
+            sa1.findings
+        );
+        let sa2 = query_static_analysis(&ws, &sa_path, sa_src).expect("cached --analyze");
+        assert!(sa2.from_cache);
 
         let _ = fs::remove_dir_all(&dir);
     }

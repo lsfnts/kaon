@@ -6,14 +6,30 @@
 //! compiler's own folders, and those that `__has_include` asked for in vain.
 
 use crate::util::{WINDOWS, dirname, is_abs, join, normalize, slashes};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-/// What is in folders, each listed once.
+/// What is in folders, each listed once. So one isn't for longer than what belongs together: files may be added after.
 #[derive(Default)]
 pub struct Folders {
-    lists: HashMap<String, HashMap<String, bool>>,
-    /// What was found for a header, by the folders that were searched: most sources of a target have the same ones.
-    known: HashMap<Vec<(String, String)>, HashMap<String, Vec<String>>>,
+    lists: HashMap<String, List>,
+    /// Which of the listed folders have a name, and whether it is a folder there. Few have any one name.
+    holders: HashMap<String, Vec<(usize, bool)>>,
+    headers: HashMap<String, Header>,
+}
+
+struct Header {
+    /// Its full path.
+    own: String,
+    /// How it may have been written: where each end of the path starts, and the first part of that.
+    ends: Vec<(usize, String)>,
+    /// Whether another file is meant by an end (by its index) in a folder (by its number).
+    known: HashMap<(usize, usize), bool>,
+}
+
+struct List {
+    number: usize,
+    /// Whether a name is a folder.
+    names: HashMap<String, bool>,
 }
 
 fn key(name: &str) -> String {
@@ -25,18 +41,28 @@ fn full(base: &str, p: &str) -> String {
 }
 
 impl Folders {
-    /// Whether a name is in the folder, and is a folder itself.
-    fn find(&mut self, dir: &str, name: &str) -> Option<bool> {
+    /// The number of a folder.
+    fn list(&mut self, dir: &str) -> usize {
         if !self.lists.contains_key(dir) {
             let entries = std::fs::read_dir(if dir.is_empty() { "." } else { dir }).into_iter().flatten().flatten();
             let is_dir = |e: &std::fs::DirEntry| match e.file_type() {
                 Ok(t) if t.is_symlink() => e.path().is_dir(),
                 t => t.is_ok_and(|t| t.is_dir()),
             };
-            let list = entries.map(|e| (key(&e.file_name().to_string_lossy()), is_dir(&e))).collect();
-            self.lists.insert(dir.to_string(), list);
+            let names: HashMap<_, _> = entries.map(|e| (key(&e.file_name().to_string_lossy()), is_dir(&e))).collect();
+            let number = self.lists.len();
+            for (name, is_dir) in &names {
+                self.holders.entry(name.clone()).or_default().push((number, *is_dir));
+            }
+            self.lists.insert(dir.to_string(), List { number, names });
         }
-        self.lists[dir].get(&key(name)).copied()
+        self.lists[dir].number
+    }
+
+    /// Whether a name is in the folder, and is a folder itself.
+    fn find(&mut self, dir: &str, name: &str) -> Option<bool> {
+        self.list(dir);
+        self.lists[dir].names.get(&key(name)).copied()
     }
 
     /// Whether `dir` has the file `name`, which may have folders in it.
@@ -54,28 +80,41 @@ impl Folders {
         self.find(dirname(&there), crate::util::basename(&there)) == Some(false)
     }
 
-    /// The files that could be meant by the same `#include` as `p`, in folders by their full path and as written.
-    fn instead_of(&mut self, base: &str, dirs: &[(String, String)], p: &str) -> Vec<String> {
-        let own = key(&full(base, p));
-        let mut found = Vec::new();
-        // How it was written is one of the ends of the path.
-        let starts = p.rmatch_indices('/').map(|(i, _)| i + 1).chain((!p.contains('/')).then_some(0)).take(5);
-        for name in starts.map(|i| &p[i..]) {
-            let first = name.split('/').next().unwrap_or(name);
-            for (dir, written) in dirs {
-                let Some(is_dir) = self.find(dir, first) else { continue };
-                let there = join(dir, name);
-                let is_file = if first == name {
-                    !is_dir
-                } else {
-                    is_dir && self.find(dirname(&there), crate::util::basename(&there)) == Some(false)
-                };
-                if is_file && key(&there) != own {
-                    found.push(normalize(&join(written, name)));
+    /// The files that could be meant by the same `#include` as `p`. `dirs` has the full paths of folders by their number,
+    /// and how each is written.
+    fn instead_of(&mut self, base: &str, dirs: &[Option<(&str, Vec<&str>)>], p: &str, found: &mut Vec<String>) {
+        let mut header = self.headers.remove(p).unwrap_or_else(|| {
+            // How it was written is one of the ends of the path.
+            let starts = p.rmatch_indices('/').map(|(i, _)| i + 1).chain((!is_abs(p)).then_some(0)).take(5);
+            let ends = starts.map(|i| (i, key(p[i..].split('/').next().unwrap_or_default()))).collect();
+            Header { own: key(&full(base, p)), ends, known: HashMap::new() }
+        });
+        let mut unknown = Vec::new();
+        for (end, (start, first)) in header.ends.iter().enumerate() {
+            let name = &p[*start..];
+            for &(number, is_dir) in self.holders.get(first).into_iter().flatten() {
+                let Some((dir, written)) = dirs.get(number).and_then(Option::as_ref) else { continue };
+                match header.known.get(&(end, number)) {
+                    Some(true) => found.extend(written.iter().map(|w| normalize(&join(w, name)))),
+                    Some(false) => {}
+                    None => unknown.push((end, number, is_dir, *dir, written, name)),
                 }
             }
         }
-        found
+        for (end, number, is_dir, dir, written, name) in unknown {
+            let there = join(dir, name);
+            let is_file = if name.contains('/') {
+                is_dir && self.find(dirname(&there), crate::util::basename(&there)) == Some(false)
+            } else {
+                !is_dir
+            };
+            let other = is_file && key(&there) != header.own;
+            header.known.insert((end, number), other);
+            if other {
+                found.extend(written.iter().map(|w| normalize(&join(w, name))));
+            }
+        }
+        self.headers.insert(p.to_string(), header);
     }
 }
 
@@ -109,23 +148,23 @@ pub fn candidates(
         !matches!(ext, "rs" | "pcm" | "pch" | "gch" | "rlib" | "rmeta") && !sources.contains(p)
     };
     // Quotes also search next to the file that has the `#include`. The folders of the system have absolute paths.
-    let mut dirs: Vec<String> = include_dirs.to_vec();
-    for p in read.iter().chain(sources).filter(|p| !is_abs(p) || include_dirs.iter().any(|d| is_abs(d) && p.starts_with(d.as_str()))) {
-        let dir = dirname(p);
-        if !dirs.iter().any(|d| d == dir) {
-            dirs.push(dir.to_string());
+    let mut dirs: HashSet<&str> = include_dirs.iter().map(String::as_str).collect();
+    let absolute: Vec<&String> = include_dirs.iter().filter(|d| is_abs(d)).collect();
+    let is_searched = |p: &&String| !is_abs(p) || absolute.iter().any(|d| p.starts_with(d.as_str()));
+    dirs.extend(read.iter().chain(sources).filter(is_searched).map(|p| dirname(p)));
+    let dirs: Vec<(String, &str)> = dirs.into_iter().map(|d| (full(base, d), d)).collect();
+    let mut by_number: Vec<Option<(&str, Vec<&str>)>> = Vec::new();
+    for (dir, written) in &dirs {
+        let n = folders.list(dir);
+        if by_number.len() <= n {
+            by_number.resize(n + 1, None);
         }
+        by_number[n].get_or_insert_with(|| (dir, Vec::new())).1.push(written);
     }
-    let dirs: Vec<(String, String)> = dirs.into_iter().map(|d| (full(base, &d), d)).collect();
-    let mut known = folders.known.remove(&dirs).unwrap_or_default();
     let mut found = Vec::new();
     for p in read.iter().filter(is_header) {
-        if !known.contains_key(p) {
-            known.insert(p.clone(), folders.instead_of(base, &dirs, p));
-        }
-        found.extend(known[p].iter().cloned());
+        folders.instead_of(base, &by_number, p, &mut found);
     }
-    folders.known.insert(dirs, known);
     found.sort();
     found.dedup();
     found

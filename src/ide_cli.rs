@@ -17,7 +17,6 @@ use crate::cpp_index::{
     SYM_STRUCT, file_hash, path_key,
 };
 use crate::cpp_modules;
-use crate::json;
 use crate::json::Value as Json;
 use crate::live::{self, CheckCmd, Overlay, Stop};
 use crate::paint;
@@ -30,8 +29,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-/// Finds workspace root by walking upward for `kaon.toml`, `clice.toml`, `kaon.build`,
-/// `meson.build`, `compile_commands.json`, or `.git`.
+/// Finds workspace root by walking upward for `kaon.toml`, `kaon.build`,
+/// `compile_commands.json`, or `.git`.
 pub fn detect_workspace(explicit: Option<&str>) -> String {
     if let Some(w) = explicit {
         return normalize(&slashes(&absolute(w)));
@@ -42,7 +41,7 @@ pub fn detect_workspace(explicit: Option<&str>) -> String {
     let mut cur = Path::new(&cwd);
     loop {
         let s = normalize(&slashes(&cur.to_string_lossy()));
-        for marker in ["kaon.toml", "clice.toml", "kaon.build", "meson.build", "compile_commands.json", ".git"] {
+        for marker in ["kaon.toml", "kaon.build", "compile_commands.json", ".git"] {
             if Path::new(&join(&s, marker)).exists() {
                 return s;
             }
@@ -286,7 +285,7 @@ pub fn index_cmd(args: &[String]) -> Result<u8, String> {
 
 pub fn query_cmd(args: &[String]) -> Result<u8, String> {
     let op = args.first().map(String::as_str).ok_or(
-        "usage: kaon query <symbols|references|callgraph|includers|modules> [NAME] [--workspace DIR] [--json]",
+        "usage: kaon query <symbols|references|callgraph|includers|modules|search> [NAME|TEXT] [--workspace DIR] [--json]",
     )?;
     let mut target: Option<String> = None;
     let mut workspace_arg: Option<String> = None;
@@ -413,7 +412,24 @@ pub fn query_cmd(args: &[String]) -> Result<u8, String> {
             }
             Ok(0)
         }
-        other => Err(format!("unknown query operation `{other}` (expected symbols|references|callgraph|includers|modules)")),
+        "search" => {
+            let needle = target.as_deref().ok_or("query search needs a text pattern")?;
+            let hits = ws.search_text_trigram(needle, 200);
+            if as_json {
+                let arr: Vec<Json> = hits
+                    .iter()
+                    .map(|h| json!({"file": h.file, "line": h.line, "col": h.col, "preview": h.preview}))
+                    .collect();
+                println!("{:#}", Json::Array(arr));
+            } else {
+                for h in &hits {
+                    println!("{}:{}:{}: {}", h.file, h.line, h.col, h.preview);
+                }
+                println!("{} {} trigram-indexed match(es) for `{needle}`", paint("OK:", 32), hits.len());
+            }
+            Ok(0)
+        }
+        other => Err(format!("unknown query operation `{other}` (expected symbols|references|callgraph|includers|modules|search)")),
     }
 }
 
@@ -433,11 +449,13 @@ pub fn refactor_cmd(args: &[String]) -> Result<u8, String> {
             | "implement-overrides"
             | "deducing-this"
             | "range-for"
+            | "pack-struct"
+            | "prune-includes"
     ) {
         return refactor_ast_cmd(op, &args[1..]);
     }
     if op != "rename" || args.len() < 3 {
-        return Err("usage: kaon refactor <rename OLD NEW [SOURCE_DIR] | extract-var FILE SL:SC-EL:EC [--name X] | extract-fn FILE SL:SC-EL:EC [--name F] | inline-var FILE LINE:COL | gen-def FILE LINE | pragma-once FILE | implement-overrides FILE LINE | deducing-this FILE LINE | range-for FILE LINE> [--workspace DIR] [--verify] [--apply|--dry-run] [--json]".into());
+        return Err("usage: kaon refactor <rename OLD NEW [SOURCE_DIR] | extract-var FILE SL:SC-EL:EC [--name X] | extract-fn FILE SL:SC-EL:EC [--name F] | inline-var FILE LINE:COL | gen-def FILE LINE | pragma-once FILE | prune-includes FILE | implement-overrides FILE LINE | deducing-this FILE LINE | range-for FILE LINE | pack-struct FILE LINE> [--workspace DIR] [--verify] [--apply|--dry-run] [--json]".into());
     }
     let old_name = &args[1];
     let new_name = &args[2];
@@ -539,7 +557,7 @@ fn parse_pos_pair(s: &str) -> Result<(usize, usize), String> {
 }
 
 fn refactor_ast_cmd(op: &str, args: &[String]) -> Result<u8, String> {
-    let needs_pos = op != "pragma-once";
+    let needs_pos = !matches!(op, "pragma-once" | "prune-includes");
     if args.is_empty() || (needs_pos && args.len() < 2) {
         let pos_hint = if needs_pos { " <RANGE_OR_POS>" } else { "" };
         return Err(format!(
@@ -614,6 +632,11 @@ fn refactor_ast_cmd(op: &str, args: &[String]) -> Result<u8, String> {
             let (ln, _) = parse_pos_pair(pos_arg)?;
             crate::refactor::modernize_range_for(&file, &text, ln)
         }
+        "pack-struct" => {
+            let (ln, _) = parse_pos_pair(pos_arg)?;
+            crate::refactor::pack_struct_fields(&ws, &file, &text, ln)
+        }
+        "prune-includes" => crate::refactor::prune_unused_includes(&ws, &file, &text),
         _ => None,
     }
     .ok_or_else(|| format!("refactoring `{op}` is not applicable at `{pos_arg}`"))?;
@@ -623,14 +646,14 @@ fn refactor_ast_cmd(op: &str, args: &[String]) -> Result<u8, String> {
         by_file.entry(e.file.clone()).or_default().push(e.clone());
     }
 
-    // Speculative Clang zero-regression verification before writing.
+    // Speculative cross-TU Clang zero-regression verification before writing.
     let mut verify_passed = true;
     let mut verify_reports = Vec::new();
     if verify {
         for (f, edits) in &by_file {
             let cur = fs::read_to_string(f).unwrap_or_default();
             let updated = crate::refactor::apply_text_edits(&cur, edits);
-            let vr = crate::refactor::verify_refactor_with_clang(&ws, f, &cur, &updated);
+            let vr = crate::refactor::verify_refactor_cross_tu(&ws, f, &cur, &updated);
             if !vr.passed {
                 verify_passed = false;
             }
@@ -752,11 +775,20 @@ pub fn lint_cmd(args: &[String]) -> Result<u8, String> {
                     total_diags += 1;
                 }
                 if fix && !report.fixes.is_empty() {
-                    if let Ok(src) = fs::read_to_string(f) {
-                        let updated = crate::clang_sema::apply_tidy_fixes(&src, &report.fixes);
-                        if updated != src {
-                            let _ = fs::write(f, updated);
-                            total_fixes += report.fixes.len();
+                    let cur_key = path_key(f);
+                    let file_fixes: Vec<_> = report
+                        .fixes
+                        .iter()
+                        .filter(|fx| fx.file.is_empty() || path_key(&fx.file) == cur_key)
+                        .cloned()
+                        .collect();
+                    if !file_fixes.is_empty() {
+                        if let Ok(src) = fs::read_to_string(f) {
+                            let updated = crate::clang_sema::apply_tidy_fixes(&src, &file_fixes);
+                            if updated != src {
+                                let _ = fs::write(f, updated);
+                                total_fixes += file_fixes.len();
+                            }
                         }
                     }
                 }
@@ -912,11 +944,92 @@ pub fn modularize_cmd(args: &[String]) -> Result<u8, String> {
 // ---------------------------------------------------------------------------
 
 pub fn inspect_cmd(args: &[String]) -> Result<u8, String> {
-    if args.len() < 2 {
+    if args.is_empty() {
         return Err(
-            "usage: kaon inspect <hover|symbols|references|tokens|inlay|links|modules> <FILE> [LINE:COL] [--workspace DIR]"
+            "usage: kaon inspect <hover|symbols|references|tokens|inlay|links|modules|module-plan|sema|macros|tidy|analyze|layout|includes|remarks|time|effects|hotpath|api-diff|architecture|critical-path|toolchain> [FILE|DIR] [FILE2|LINE:COL] [--workspace DIR]"
                 .into(),
         );
+    }
+    if args[0] == "architecture" {
+        let mut ws_arg: Option<String> = None;
+        let mut i = 1;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--workspace" | "-C" => {
+                    i += 1;
+                    ws_arg = Some(args.get(i).ok_or("--workspace needs a path")?.clone());
+                }
+                a if !a.starts_with('-') && ws_arg.is_none() => ws_arg = Some(a.to_string()),
+                other => return Err(format!("unknown inspect architecture option `{other}`")),
+            }
+            i += 1;
+        }
+        let root = detect_workspace(ws_arg.as_deref());
+        let (ws, _) = load_workspace(&root, false);
+        let rep = ws.analyze_include_architecture();
+        let j = json!({
+            "total_files": rep.total_files,
+            "total_edges": rep.total_edges,
+            "cycle_count": rep.cycles.len(),
+            "cycles": rep.cycles,
+            "top_bottlenecks": rep.top_bottlenecks.iter().map(|h| json!({
+                "file": h.file,
+                "direct_includes": h.direct_includes,
+                "direct_includers": h.direct_includers,
+                "transitive_deps": h.transitive_deps,
+                "transitive_includers": h.transitive_includers,
+                "blast_score": h.blast_score
+            })).collect::<Vec<_>>()
+        });
+        println!("{j:#}");
+        return Ok(0);
+    }
+    if args[0] == "critical-path" {
+        let build_dir = args.get(1).ok_or("usage: kaon inspect critical-path <BUILD_DIR>")?;
+        let graph = crate::exec::load_graph(build_dir)?;
+        let timings = crate::exec::TimingStore::load(build_dir);
+        let rep = graph.compute_critical_path(&timings);
+        let zero_slack_nodes = rep.nodes.iter().filter(|n| n.on_critical_path).count();
+        let max_slack_ms = rep.nodes.iter().map(|n| n.slack_ms).max().unwrap_or(0);
+        let j = json!({
+            "total_edges": rep.total_edges,
+            "makespan_ms": rep.makespan_ms,
+            "total_cpu_ms": rep.total_cpu_ms,
+            "max_parallelism": (rep.max_parallelism * 100.0).round() / 100.0,
+            "zero_slack_nodes": zero_slack_nodes,
+            "max_slack_ms": max_slack_ms,
+            "critical_chain": rep.critical_chain.iter().map(|n| json!({
+                "output": n.output,
+                "duration_ms": n.duration_ms,
+                "earliest_start_ms": n.earliest_start_ms,
+                "earliest_finish_ms": n.earliest_finish_ms,
+                "slack_ms": n.slack_ms
+            })).collect::<Vec<_>>()
+        });
+        println!("{j:#}");
+        return Ok(0);
+    }
+    if args.len() < 2 {
+        return Err(
+            "usage: kaon inspect <hover|symbols|references|tokens|inlay|links|modules|module-plan|sema|macros|tidy|analyze|layout|includes|remarks|time|effects|hotpath|api-diff|architecture|critical-path|toolchain> <FILE> [FILE2|LINE:COL] [--workspace DIR]"
+                .into(),
+        );
+    }
+    if args[0] == "api-diff" {
+        if args.len() < 3 {
+            return Err("usage: kaon inspect api-diff <OLD_FILE> <NEW_FILE>".into());
+        }
+        let old_src = fs::read_to_string(&args[1]).map_err(|e| format!("read {}: {e}", args[1]))?;
+        let new_src = fs::read_to_string(&args[2]).map_err(|e| format!("read {}: {e}", args[2]))?;
+        let d = crate::cpp_index::diff_cpp_api_surface(&old_src, &new_src);
+        let j = json!({
+            "breaking": d.breaking,
+            "added": d.added,
+            "removed": d.removed,
+            "changed": d.changed.iter().map(|c| json!({"symbol": c.symbol, "old": c.old_sig, "new": c.new_sig})).collect::<Vec<_>>()
+        });
+        println!("{j:#}");
+        return Ok(0);
     }
     let op = args[0].as_str();
     let file = normalize(&slashes(&absolute(&args[1])));
@@ -1032,6 +1145,107 @@ pub fn inspect_cmd(args: &[String]) -> Result<u8, String> {
             }),
             None => json!({"error": "clang++ unavailable"}),
         },
+        "layout" => {
+            let layouts = crate::clang_sema::query_record_layouts(&ws, &file, &text);
+            Json::Array(
+                layouts
+                    .into_iter()
+                    .map(|l| {
+                        json!({
+                            "name": l.name,
+                            "kind": l.kind,
+                            "sizeof": l.sizeof_bytes,
+                            "alignof": l.alignof_bytes,
+                            "padding_bytes": l.padding_bytes,
+                            "cache_lines": l.cache_lines,
+                            "optimal_sizeof": l.optimal_sizeof,
+                            "savings_bytes": l.savings_bytes,
+                            "optimal_order": l.optimal_order,
+                            "from_cache": l.from_cache,
+                            "fields": l.fields.iter().map(|f| json!({"offset": f.offset, "type": f.ty, "name": f.name, "size": f.size, "align": f.align})).collect::<Vec<_>>()
+                        })
+                    })
+                    .collect(),
+            )
+        }
+        "includes" => {
+            let bloat = crate::clang_sema::query_include_bloat(&ws, &file);
+            Json::Array(
+                bloat
+                    .into_iter()
+                    .map(|e| json!({"header": e.header, "transitive_count": e.transitive_count, "max_depth": e.max_depth}))
+                    .collect(),
+            )
+        }
+        "remarks" => {
+            let remarks = crate::clang_sema::query_opt_remarks(&ws, &file, &text);
+            Json::Array(
+                remarks
+                    .into_iter()
+                    .map(|r| json!({"line": r.line + 1, "col": r.col + 1, "pass": r.pass, "kind": r.kind, "message": r.message}))
+                    .collect(),
+            )
+        }
+        "time" => match crate::clang_sema::query_time_trace(&ws, &file) {
+            Some(rep) => json!({
+                "total_ms": (rep.total_us as f64) / 1000.0,
+                "frontend_ms": (rep.frontend_us as f64) / 1000.0,
+                "from_cache": rep.from_cache,
+                "top_headers": rep.top_headers.iter().map(|h| json!({"category": h.category, "header": h.name, "ms": (h.total_us as f64) / 1000.0, "count": h.count})).collect::<Vec<_>>(),
+                "top_templates": rep.top_templates.iter().map(|t| json!({"category": t.category, "template": t.name, "ms": (t.total_us as f64) / 1000.0, "count": t.count})).collect::<Vec<_>>()
+            }),
+            None => json!({"error": "clang++ -ftime-trace unavailable"}),
+        },
+        "effects" => {
+            let effects = ws.analyze_effects(&file);
+            Json::Array(
+                effects
+                    .into_iter()
+                    .map(|e| json!({"name": e.name, "qualified": e.qualified, "line": e.line + 1, "allocates": e.allocates, "throws": e.throws, "locks": e.locks, "via": e.via}))
+                    .collect(),
+            )
+        }
+        "hotpath" => {
+            let findings = crate::refactor::audit_hotpath(&ws, &file, &text);
+            Json::Array(
+                findings
+                    .into_iter()
+                    .map(|f| json!({"category": f.category, "line": f.line + 1, "symbol": f.symbol, "message": f.message}))
+                    .collect(),
+            )
+        }
+        "analyze" => match crate::clang_sema::query_static_analysis(&ws, &file, &text) {
+            Some(rep) => json!({
+                "from_cache": rep.from_cache,
+                "findings": rep.findings.iter().map(|f| json!({
+                    "line": f.line + 1, "col": f.col + 1, "checker": f.checker, "message": f.message, "notes": f.notes
+                })).collect::<Vec<_>>()
+            }),
+            None => json!({"error": "clang++ --analyze unavailable"}),
+        },
+        "module-plan" => {
+            let srcs: Vec<(String, String)> = ws
+                .files
+                .keys()
+                .filter(|f| cpp_modules::is_module_interface_ext(f) || ws.files.get(*f).is_some_and(|fi| fi.module_name.is_some()))
+                .map(|f| (f.clone(), f.clone()))
+                .collect();
+            match cpp_modules::analyze_target_modules(&srcs) {
+                Ok(mg) => {
+                    let waves = mg.plan_waves(&join(&root, ".kaon/pcm"));
+                    json!({
+                        "wave_count": waves.len(),
+                        "waves": waves.iter().enumerate().map(|(wi, w)| json!({
+                            "wave": wi,
+                            "modules": w.iter().map(|m| json!({
+                                "module": m.module, "source": m.source, "pcm": m.pcm, "requires": m.requires, "command": m.command
+                            })).collect::<Vec<_>>()
+                        })).collect::<Vec<_>>()
+                    })
+                }
+                Err(e) => json!({"error": e}),
+            }
+        }
         "tidy" => match crate::clang_sema::run_clang_tidy(&ws, &file, None) {
             Some(r) => json!({
                 "from_cache": r.from_cache,
@@ -1061,6 +1275,9 @@ fn extract_word(line: &str, col: usize) -> String {
         return String::new();
     }
     let c = col.min(b.len().saturating_sub(1));
+    if !line.is_char_boundary(c) {
+        return String::new();
+    }
     let mut s = c;
     while s > 0 && (b[s - 1].is_ascii_alphanumeric() || b[s - 1] == b'_') {
         s -= 1;
@@ -1068,6 +1285,9 @@ fn extract_word(line: &str, col: usize) -> String {
     let mut e = c;
     while e < b.len() && (b[e].is_ascii_alphanumeric() || b[e] == b'_') {
         e += 1;
+    }
+    if !line.is_char_boundary(s) || !line.is_char_boundary(e) {
+        return String::new();
     }
     line[s..e].to_string()
 }
@@ -1115,7 +1335,7 @@ pub fn command_cmd(args: &[String]) -> Result<u8, String> {
                 "file": file,
                 "active_config": ws.active_config,
                 "header_contexts": contexts,
-                "compiler": which("clang++").or_else(|| which("g++")).unwrap_or_else(|| "clang++".into()),
+                "compiler": crate::xclang::tool("clang++").or_else(|| which("clang++")).or_else(|| which("g++")).unwrap_or_else(|| "clang++".into()),
                 "std": "-std=c++23",
                 "args": ["-std=c++23"]
             }),
@@ -1205,6 +1425,155 @@ pub fn scan_cmd(args: &[String]) -> Result<u8, String> {
     Ok(0)
 }
 
+/// Live hardware microbenchmark suite measuring active SIMD ISA, KCAS v3 Fast/Deep codecs,
+/// 4x-unrolled FastCDC chunking, 24-bit TrigramIndex, Tarjan SCC, and CPM critical-path solver.
+pub fn bench_cmd(args: &[String]) -> Result<u8, String> {
+    let as_json = args.iter().any(|a| a == "--json");
+    let isa = crate::simd::active_isa_tier();
+
+    // 1. Prepare a realistic 2 MiB mixed structured + C++ text payload
+    let mut payload = Vec::with_capacity(2 * 1024 * 1024);
+    let mut i = 0u64;
+    while payload.len() < 2 * 1024 * 1024 {
+        let s = format!(
+            "namespace core_{:02} {{ inline double step_{:04}(double dt) noexcept {{ return dt * 0.0166667 + {}; }} }}\n",
+            i % 32,
+            i % 1024,
+            i.wrapping_mul(2654435761) & 0xFFFF
+        );
+        payload.extend_from_slice(s.as_bytes());
+        i += 1;
+    }
+    payload.truncate(2 * 1024 * 1024);
+    let mb = (payload.len() as f64) / (1024.0 * 1024.0);
+
+    // 2. SIMD find_byte & match_len_simd throughput (16 passes = 32 MiB)
+    let t0 = Instant::now();
+    let mut acc = 0usize;
+    for _ in 0..16 {
+        acc = acc.wrapping_add(crate::simd::find_byte(&payload, 0xFF));
+    }
+    let find_gibs = (16.0 * mb / 1024.0) / t0.elapsed().as_secs_f64().max(1e-9);
+
+    let mut payload_b = payload.clone();
+    if let Some(last) = payload_b.last_mut() {
+        *last ^= 1;
+    }
+    let t0 = Instant::now();
+    for _ in 0..16 {
+        acc = acc.wrapping_add(crate::simd::match_len_simd(&payload, &payload_b));
+    }
+    let match_gibs = (16.0 * mb / 1024.0) / t0.elapsed().as_secs_f64().max(1e-9);
+
+    // 3. FastCDC 4x-unrolled Gear chunking throughput (8 passes = 16 MiB)
+    let t0 = Instant::now();
+    let mut cdc_chunks = 0usize;
+    for _ in 0..8 {
+        cdc_chunks = crate::cas::fastcdc_chunk(&payload).len();
+    }
+    let cdc_mibs = (8.0 * mb) / t0.elapsed().as_secs_f64().max(1e-9);
+
+    // 4. KCAS v3 Fast (LZ77) encode & decode (8 passes = 16 MiB steady-state)
+    let enc_fast = crate::cas::encode_kcas_profile(&payload, crate::cas::CompressionProfile::Fast);
+    let t0 = Instant::now();
+    for _ in 0..8 {
+        let e = crate::cas::encode_kcas_profile(&payload, crate::cas::CompressionProfile::Fast);
+        acc = acc.wrapping_add(e.len());
+    }
+    let fast_enc_mibs = (8.0 * mb) / t0.elapsed().as_secs_f64().max(1e-9);
+    let t0 = Instant::now();
+    for _ in 0..8 {
+        let dec_fast = crate::cas::decode_kcas(&enc_fast)?;
+        if dec_fast.len() != payload.len() {
+            return Err("KCAS Fast benchmark verification failed".into());
+        }
+        acc = acc.wrapping_add(dec_fast.len());
+    }
+    let fast_dec_mibs = (8.0 * mb) / t0.elapsed().as_secs_f64().max(1e-9);
+    let fast_ratio = (payload.len() as f64) / (enc_fast.len().max(1) as f64);
+
+    // 5. KCAS v3 Deep (LZ77 + 8-way rANS) encode & decode (4 passes = 8 MiB steady-state)
+    let enc_deep = crate::cas::encode_kcas_profile(&payload, crate::cas::CompressionProfile::Deep);
+    let t0 = Instant::now();
+    for _ in 0..4 {
+        let e = crate::cas::encode_kcas_profile(&payload, crate::cas::CompressionProfile::Deep);
+        acc = acc.wrapping_add(e.len());
+    }
+    let deep_enc_mibs = (4.0 * mb) / t0.elapsed().as_secs_f64().max(1e-9);
+    let t0 = Instant::now();
+    for _ in 0..4 {
+        let dec_deep = crate::cas::decode_kcas(&enc_deep)?;
+        if dec_deep.len() != payload.len() {
+            return Err("KCAS Deep benchmark verification failed".into());
+        }
+        acc = acc.wrapping_add(dec_deep.len());
+    }
+    let deep_dec_mibs = (4.0 * mb) / t0.elapsed().as_secs_f64().max(1e-9);
+    let deep_ratio = (payload.len() as f64) / (enc_deep.len().max(1) as f64);
+
+    // 6. Parallel TrigramIndex build + galloping query + Tarjan SCC (200 synthetic files)
+    let docs: Vec<(String, String)> = (0..200)
+        .map(|k| {
+            (
+                format!("src/unit_{k:03}.cpp"),
+                format!("namespace mod_{k} {{ void compute_kernel_{k}(int x) {{ /* target_symbol_{} */ }} }}\n", k % 10),
+            )
+        })
+        .collect();
+    let t0 = Instant::now();
+    let tri = crate::cpp_index::TrigramIndex::build_parallel(&docs);
+    let tri_build_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+    let t0 = Instant::now();
+    let mut hits = 0usize;
+    for _ in 0..100 {
+        hits = tri.candidate_files("target_symbol_7").len();
+    }
+    let tri_query_us = (t0.elapsed().as_secs_f64() * 1_000_000.0) / 100.0;
+
+    let mut edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for k in 0..200usize {
+        edges.insert(format!("h{k}.hpp"), vec![format!("h{}.hpp", (k + 1) % 200), format!("h{}.hpp", (k + 7) % 200)]);
+    }
+    let t0 = Instant::now();
+    let arch = crate::cpp_index::analyze_include_architecture_edges(&edges);
+    let tarjan_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+
+    if as_json {
+        println!(
+            "{:#}",
+            json!({
+                "isa": isa,
+                "simd_find_byte_gibs": (find_gibs * 100.0).round() / 100.0,
+                "simd_match_len_gibs": (match_gibs * 100.0).round() / 100.0,
+                "fastcdc_mibs": (cdc_mibs * 10.0).round() / 10.0,
+                "fastcdc_chunks": cdc_chunks,
+                "kcas_fast_enc_mibs": (fast_enc_mibs * 10.0).round() / 10.0,
+                "kcas_fast_dec_mibs": (fast_dec_mibs * 10.0).round() / 10.0,
+                "kcas_fast_ratio": (fast_ratio * 100.0).round() / 100.0,
+                "kcas_deep_enc_mibs": (deep_enc_mibs * 10.0).round() / 10.0,
+                "kcas_deep_dec_mibs": (deep_dec_mibs * 10.0).round() / 10.0,
+                "kcas_deep_ratio": (deep_ratio * 100.0).round() / 100.0,
+                "trigram_build_200_us": (tri_build_us * 10.0).round() / 10.0,
+                "trigram_query_us": (tri_query_us * 10.0).round() / 10.0,
+                "trigram_hits": hits,
+                "tarjan_scc_200_us": (tarjan_us * 10.0).round() / 10.0,
+                "tarjan_cycles": arch.cycles.len(),
+                "checksum": acc
+            })
+        );
+    } else {
+        println!("{} Kaon Hardware Benchmark (active SIMD ISA: {isa})", paint("BENCH:", 36));
+        println!("  SIMD find_byte      : {find_gibs:6.2} GiB/s");
+        println!("  SIMD match_len      : {match_gibs:6.2} GiB/s");
+        println!("  FastCDC 4x-unrolled : {cdc_mibs:6.1} MiB/s ({cdc_chunks} chunks / 2 MiB)");
+        println!("  KCAS v3 Fast (LZ77) : enc {fast_enc_mibs:6.1} MiB/s | dec {fast_dec_mibs:6.1} MiB/s | ratio {fast_ratio:.2}x");
+        println!("  KCAS v3 Deep (rANS8): enc {deep_enc_mibs:6.1} MiB/s | dec {deep_dec_mibs:6.1} MiB/s | ratio {deep_ratio:.2}x");
+        println!("  TrigramIndex (200f) : build {tri_build_us:6.1} us | query {tri_query_us:5.2} us ({hits} hits)");
+        println!("  Tarjan SCC (200f)   : {tarjan_us:6.1} us ({} cycle(s)) [chk={acc}]", arch.cycles.len());
+    }
+    Ok(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1212,7 +1581,7 @@ mod tests {
     #[test]
     fn resumable_kidx_cpp23_modules_concepts_deducing_this_and_header_contexts() {
         let dir = normalize(&slashes(&format!(
-            "{}/kaon_clice_parity_{}",
+            "{}/kaon_ide_parity_{}",
             std::env::temp_dir().display(),
             std::process::id()
         )));

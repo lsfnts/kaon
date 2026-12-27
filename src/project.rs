@@ -2,7 +2,7 @@
 //! from what is on the command line, so that nobody has to name it, and nothing typed earlier is remembered.
 
 use crate::util::*;
-use crate::{State, generate, profile};
+use crate::{State, generate, profile, versions};
 
 /// Options and compilers of the person who builds, for all their builds of a project.
 const PERSONAL: &str = "custom.ini";
@@ -92,12 +92,20 @@ pub fn resolve(args: &[String]) -> Result<Meaning, String> {
     let named = args.first().filter(|a| COMMANDS.contains(&a.as_str()));
     let mut rest = args[usize::from(named.is_some())..].to_vec();
     let mut command = named.map_or("compile", |s| s.as_str());
-    if rest.iter().any(|a| a == "-C" || a.starts_with("-C=")) {
+    let rev = if command == "compile" || command == "test" { versions::take(&mut rest, "--rev")? } else { None };
+    let own_folder = rest.iter().any(|a| a == "-C" || a.starts_with("-C="));
+    if rev.is_some() && (own_folder || is_build_folder(".")) {
+        return Err("--rev has build folders of its own: use it from the project's folder, without -C".into());
+    }
+    if own_folder {
         return Ok(Meaning::AsWritten);
     }
     // As with `scons -c`.
     if command == "compile" && rest.iter().any(|a| a == "-c" || a == "--clean") {
         rest.retain(|a| a != "-c" && a != "--clean");
+        if rev.is_some() {
+            return Err("--rev can't be cleaned: remove its folder in build/commits instead".into());
+        }
         command = "clean";
     }
     let run = |build: String, rest: Vec<String>| {
@@ -115,7 +123,7 @@ pub fn resolve(args: &[String]) -> Result<Meaning, String> {
     if command != "compile" && command != "test" && rest.iter().any(|a| is_build_folder(a)) {
         return Ok(Meaning::AsWritten);
     }
-    let Some(src) = find_project() else { return Ok(Meaning::AsWritten) };
+    let Some(mut src) = find_project() else { return Ok(Meaning::AsWritten) };
     if command == "configure" && rest.iter().any(|a| a.starts_with("-D")) {
         return Err(format!(
             "which build folder? From the project's folder, options are given to each build (kaon name=value), or kept in {PERSONAL}"
@@ -124,16 +132,37 @@ pub fn resolve(args: &[String]) -> Result<Meaning, String> {
 
     let mut want = State { src: src.clone(), ..State::default() };
     let mut kept = Vec::new();
+    let mut after_dash = false;
     for a in rest {
-        match option(&a) {
-            Some(("profile", v)) => want.profile = Some(v.to_string()),
-            Some((k, v)) => drop(want.options.insert(k.into(), v.into())),
-            None => kept.push(a),
+        if !after_dash && a == "--" {
+            after_dash = true;
+            kept.push(a);
+            continue;
         }
+        if !after_dash
+            && let Some((k, v)) = option(&a)
+        {
+            match k {
+                "profile" => want.profile = Some(v.to_string()),
+                _ => drop(want.options.insert(k.into(), v.into())),
+            }
+            continue;
+        }
+        kept.push(a);
     }
     let personal = join(&src, PERSONAL);
     if is_file(&personal) {
         want.native.push(personal);
+    }
+    if let Some(rev) = rev {
+        let commit = versions::check_out(&src, &rev)?;
+        if command == "compile" {
+            // Before the targets, which may come after `--`.
+            let name = versions::take(&mut kept, "--save")?.unwrap_or(commit.short);
+            kept.splice(0..0, ["--save".to_string(), versions::save_folder(&src, &name)]);
+        }
+        src = commit.src;
+        want.src = src.clone();
     }
     if let Some(p) = &want.profile {
         want.layers = profile::layers(&src, p)?.iter().map(|l| l.name().to_string()).collect();

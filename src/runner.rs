@@ -129,6 +129,9 @@ fn run_test(
     let start = Instant::now();
     let mut full_cmd: Vec<&str> = wrapper.iter().map(String::as_str).collect();
     full_cmd.extend(t.cmd.iter().map(String::as_str));
+    if full_cmd.is_empty() {
+        return (Outcome::Fail, -1, "empty test command".into(), start.elapsed());
+    }
     let mut c = Command::new(program_path(full_cmd[0]));
     c.args(&full_cmd[1..]).current_dir(&t.workdir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     c.envs(env.iter().chain(&t.env).map(|(k, v)| (k, v)));
@@ -210,14 +213,18 @@ pub fn test(args: &[String]) -> Result<u8, String> {
             since_ref = Some(v);
         } else if let Some(v) = value_of(args, &mut i, "--repeat")? {
             repeat = v.parse().ok().filter(|n| *n > 0).ok_or_else(|| format!("--repeat {v}: not a positive number"))?;
-        } else if let Some(v) =
-            value_of(args, &mut i, "-j")?.or(value_of(args, &mut i, "--num-processes")?)
-        {
+        } else if let Some(v) = value_of(args, &mut i, "-j")? {
             jobs = v.parse().ok().filter(|n| *n > 0).ok_or_else(|| format!("-j {v}: not a number of tests"))?;
-        } else if let Some(v) =
-            value_of(args, &mut i, "-t")?.or(value_of(args, &mut i, "--timeout-multiplier")?)
-        {
+        } else if let Some(v) = value_of(args, &mut i, "--num-processes")? {
+            jobs = v
+                .parse()
+                .ok()
+                .filter(|n| *n > 0)
+                .ok_or_else(|| format!("--num-processes {v}: not a number of tests"))?;
+        } else if let Some(v) = value_of(args, &mut i, "-t")? {
             factor = Some(v.parse().map_err(|_| format!("-t {v}: not a number"))?);
+        } else if let Some(v) = value_of(args, &mut i, "--timeout-multiplier")? {
+            factor = Some(v.parse().map_err(|_| format!("--timeout-multiplier {v}: not a number"))?);
         } else {
             match args[i].as_str() {
                 "--list" => list = true,
@@ -323,8 +330,12 @@ pub fn test(args: &[String]) -> Result<u8, String> {
             tests.retain(|t| {
                 t.cmd.iter().any(|arg| {
                     let norm = normalize(&slashes(arg));
-                    impacted.contains(&norm)
-                        || impacted.iter().any(|out| norm.ends_with(out) || out.ends_with(&norm))
+                    !norm.is_empty()
+                        && (impacted.contains(&norm)
+                            || impacted.iter().any(|out| {
+                                !out.is_empty()
+                                    && (norm.ends_with(&format!("/{out}")) || out.ends_with(&format!("/{norm}")))
+                            }))
                 })
             });
         } else {
@@ -351,12 +362,15 @@ pub fn test(args: &[String]) -> Result<u8, String> {
     let log = Mutex::new(String::new());
     let records: Mutex<Vec<(String, Outcome, i32, f64, String)>> = Mutex::new(Vec::new());
     let run_start = Instant::now();
+    let progress = crate::progress::ProgressTracker::new(total, std::io::IsTerminal::is_terminal(&std::io::stdout()) && !verbose && !as_json);
 
     let one = |t: &TestCase| {
         if failfast && stop.load(Ordering::Relaxed) {
             return;
         }
+        progress.inc_active();
         let (outcome, code, out, time) = run_test(t, &env, &wrapper, effective_factor);
+        progress.dec_active();
         let (text, color) = match outcome {
             Outcome::Ok => ("OK", 32),
             Outcome::Fail => ("FAIL", 31),
@@ -374,11 +388,17 @@ pub fn test(args: &[String]) -> Result<u8, String> {
         records.lock().unwrap().push((t.name.clone(), outcome, code, time.as_secs_f64(), out.clone()));
         let mut log = log.lock().unwrap();
         *log += &format!("{line}\n$ {}\n{out}\n", t.cmd.join(" "));
+        progress.record(false, false, bad);
         if !as_json {
-            println!("{}", line.replacen(text, &paint(text, color), 1));
-            if verbose || errors && bad {
-                print!("{out}");
-                let _ = std::io::stdout().flush();
+            if progress.is_enabled() && !bad && !verbose {
+                progress.maybe_paint(&t.name);
+            } else {
+                progress.clear_line();
+                println!("{}", line.replacen(text, &paint(text, color), 1));
+                if verbose || errors && bad {
+                    print!("{out}");
+                    let _ = std::io::stdout().flush();
+                }
             }
         }
         if bad {
@@ -410,6 +430,7 @@ pub fn test(args: &[String]) -> Result<u8, String> {
             one(t);
         }
     }
+    progress.finish();
 
     let log_file = join(&build, "kaon-private/testlog.txt");
     std::fs::write(&log_file, log.into_inner().unwrap()).map_err(|e| format!("can't write {log_file}: {e}"))?;
@@ -663,14 +684,34 @@ pub fn watch(args: &[String]) -> Result<u8, String> {
     let mut snap_bs = snapshot(&buildsys);
     let mut snap_src = snapshot(&sources);
     let me = std::env::current_exe().map_err(|e| format!("can't locate kaon executable: {e}"))?;
+    let mut watcher = if use_native { crate::watch_os::OsWatcher::new(&state.src).ok() } else { None };
+    let build_norm = normalize(&slashes(&build)).trim_end_matches('/').to_string();
+    let build_prefix = format!("{build_norm}/");
+    let in_build = |p: &str| {
+        if cfg!(windows) {
+            let pl = p.to_ascii_lowercase();
+            let bn = build_norm.to_ascii_lowercase();
+            let bp = build_prefix.to_ascii_lowercase();
+            pl == bn || pl.starts_with(&bp)
+        } else {
+            p == build_norm || p.starts_with(&build_prefix)
+        }
+    };
+    let in_git = |p: &str| {
+        if cfg!(windows) {
+            p.to_ascii_lowercase().contains("/.git/")
+        } else {
+            p.contains("/.git/")
+        }
+    };
 
     loop {
-        let (bs_changed, src_changed) = if use_native {
-            match crate::watch_os::wait_for_change(&state.src, 80) {
+        let (bs_changed, src_changed) = if let Some(w) = watcher.as_mut() {
+            match w.wait_for_change(80) {
                 Ok(events) => {
                     let relevant: Vec<&String> = events
                         .iter()
-                        .filter(|p| !p.starts_with(&build) && !p.contains("/.git/"))
+                        .filter(|p| p.as_str() == "*" || (!in_build(p) && !in_git(p)))
                         .collect();
                     if relevant.is_empty() {
                         continue;
@@ -678,9 +719,7 @@ pub fn watch(args: &[String]) -> Result<u8, String> {
                     let bs = relevant.iter().any(|p| {
                         buildsys.iter().any(|b| b == *p)
                             || p.ends_with("kaon.build")
-                            || p.ends_with("meson.build")
                             || p.ends_with("kaon.options")
-                            || p.ends_with("meson.options")
                     });
                     (bs, !bs)
                 }
@@ -716,6 +755,8 @@ pub fn watch(args: &[String]) -> Result<u8, String> {
             if let Ok((new_bs, new_src)) = collect_files(&build) {
                 buildsys = new_bs;
                 sources = new_src;
+                snap_bs = snapshot(&buildsys);
+                snap_src = snapshot(&sources);
             }
         } else {
             println!("\n{} source change detected, rebuilding in-process...", paint("[watch]", 36));

@@ -73,6 +73,11 @@ pub fn write_metadata(i: &Interp, objects: &HashMap<*const Target, Rc<Vec<String
                 let link_with: Vec<String> = t.link_with.iter().map(|l| l.output()).collect();
                 let link_whole: Vec<String> = t.link_whole.iter().map(|l| l.output()).collect();
                 let extracted_from: Vec<String> = t.extracted.iter().map(|(o, _)| o.output()).collect();
+                let sources: Vec<String> = t
+                    .sources
+                    .iter()
+                    .map(|f| normalize(&join(if f.built { &i.build } else { &i.src }, &f.path)))
+                    .collect();
                 let mut inc_count = 0usize;
                 for inc in &t.include_dirs {
                     inc_count += inc.dirs.len();
@@ -82,6 +87,7 @@ pub fn write_metadata(i: &Interp, objects: &HashMap<*const Target, Rc<Vec<String
                     "id": id,
                     "type": kind_str(t.kind),
                     "filename": [join(&i.build, &t.output())],
+                    "sources": sources,
                     "subdir": t.subdir,
                     "subproject": t.subproject,
                     "build_by_default": t.build_by_default,
@@ -216,10 +222,36 @@ pub fn write_metadata(i: &Interp, objects: &HashMap<*const Target, Rc<Vec<String
     Ok(())
 }
 
-fn load_introspect(build: &str) -> Result<Json, String> {
+pub fn load_introspect(build: &str) -> Result<Json, String> {
     let p = join(build, "kaon-private/introspect.json");
     let text = read(&p).map_err(|_| format!("{build} isn't a configured Kaon build folder"))?;
     json::from_str(&text).map_err(|e| format!("{p}: {e}"))
+}
+
+/// Whether someone can mean this target with `wanted`: its first output, its name in the build file, or that with the
+/// folder of the build file in front.
+pub fn is_named(target: &Json, wanted: &str) -> bool {
+    let s = |k: &str| target[k].as_str().unwrap_or_default();
+    wanted == s("id") || wanted == s("name") || !s("subdir").is_empty() && wanted == join(s("subdir"), s("name"))
+}
+
+/// The first output of the target called `wanted`. Several can have the same name, as a library that is built both ways.
+pub fn output_named(build: &str, wanted: &str) -> Result<String, String> {
+    let unknown = || format!("unknown target `{wanted}`");
+    let meta = load_introspect(build).map_err(|_| unknown())?;
+    let mut found: Vec<&str> = ["targets", "custom_targets"]
+        .iter()
+        .flat_map(|k| meta[*k].as_array().into_iter().flatten())
+        .filter(|t| is_named(t, wanted))
+        .filter_map(|t| t["id"].as_str())
+        .collect();
+    found.sort_unstable();
+    found.dedup();
+    match found[..] {
+        [] => Err(unknown()),
+        [one] => Ok(one.to_string()),
+        _ => Err(format!("`{wanted}` can be several targets: {}", found.join(", "))),
+    }
 }
 
 fn load_options(build: &str) -> Json {
@@ -703,7 +735,11 @@ fn critical_path_depth(meta: &Json) -> usize {
     let mut nodes: Vec<String> = Vec::new();
     for t in meta["targets"].as_array().into_iter().flatten() {
         let id = t["id"].as_str().unwrap_or_default().to_string();
-        let mut deps: Vec<String> = t["depends"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect();
+        let mut deps: Vec<String> = ["link_with", "link_whole", "extracted_from", "generated_from"]
+            .into_iter()
+            .flat_map(|key| t[key].as_array().into_iter().flatten())
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect();
         deps.sort();
         deps.dedup();
         adj.insert(id.clone(), deps);
@@ -711,7 +747,8 @@ fn critical_path_depth(meta: &Json) -> usize {
     }
     for c in meta["custom_targets"].as_array().into_iter().flatten() {
         let id = c["id"].as_str().unwrap_or_default().to_string();
-        let mut deps: Vec<String> = c["depends"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect();
+        let mut deps: Vec<String> =
+            c["depends_on"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect();
         deps.sort();
         deps.dedup();
         adj.insert(id.clone(), deps);
@@ -807,7 +844,11 @@ pub fn diff(args: &[String]) -> Result<u8, String> {
                 let name = t["name"].as_str().unwrap_or_default().to_string();
                 let kind = t["type"].as_str().unwrap_or_default().to_string();
                 let sources = t["sources"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect();
-                let depends = t["depends"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect();
+                let depends = ["link_with", "link_whole", "extracted_from", "generated_from"]
+                    .into_iter()
+                    .flat_map(|key| t[key].as_array().into_iter().flatten())
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect();
                 let objects = t["object_count"].as_u64().unwrap_or(0);
                 (name, TgtSnap { kind, sources, depends, objects })
             })
@@ -1193,8 +1234,12 @@ pub fn clean(args: &[String]) -> Result<u8, String> {
         }
     }
     for c in meta["custom_targets"].as_array().into_iter().flatten() {
-        for f in c["filename"].as_array().into_iter().flatten().filter_map(|v| v.as_str()) {
-            remove_path(f)?;
+        if c["run_only"] == true {
+            continue;
+        }
+        for f in c["outputs"].as_array().into_iter().flatten().filter_map(|v| v.as_str()) {
+            let full = if is_abs(f) { f.to_string() } else { join(&build, f) };
+            remove_path(&full)?;
         }
     }
     let verb = if dry_run { "Would remove" } else { "Cleaned" };
