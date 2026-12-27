@@ -10,10 +10,13 @@ use std::collections::HashSet;
 use std::time::Instant;
 
 use crate::cas::{
-    CompressionProfile, bcj_x86_decode, bcj_x86_encode, decode_kcas, decompress_deep, decompress_lz, encode_kcas_profile,
-    khash64, rans8_decode, rans8_encode, shuffle4_decode, shuffle4_delta_decode, shuffle4_delta_encode, shuffle4_encode,
+    CompressionProfile, FASTCDC_MAX, FASTCDC_MIN, bcj_x86_decode, bcj_x86_encode, decode_kcas, decompress_deep,
+    decompress_lz, encode_kcas_profile, fastcdc_chunk, khash64, rans8_decode, rans8_encode, shuffle4_decode,
+    shuffle4_delta_decode, shuffle4_delta_encode, shuffle4_encode,
 };
-use crate::cpp_index::{CppWorkspaceIndex, diff_cpp_api_surface, index_cpp_text};
+use crate::cpp_index::{
+    CppWorkspaceIndex, TrigramIndex, analyze_include_architecture_edges, diff_cpp_api_surface, index_cpp_text,
+};
 use crate::cpp_modules::{analyze_target_modules, scan_cpp_module};
 use crate::exec::{abi_interface_hash, parse_gcc_depfile};
 use crate::fmt::{format_cpp_with, format_source};
@@ -21,7 +24,7 @@ use crate::json::{self, Value};
 use crate::lithify::semantic_token_hash;
 use crate::parse;
 use crate::refactor::{audit_hotpath, extract_variable, inline_variable};
-use crate::simd::{ByteSet, byte_tiers, count_byte, find_byte, tiers};
+use crate::simd::{ByteSet, byte_tiers, count_byte, find_byte, find_icase_simd, match_len_simd, match_len_tiers, tiers};
 
 // ---------------------------------------------------------------------------
 // Deterministic XorShift64* PRNG + Grey-Box Evolutionary Corpus
@@ -264,6 +267,19 @@ fn fuzz_bucket_cas(rng: &mut Rng, iters: usize) -> (usize, usize) {
             }
         }
 
+        // FastCDC chunk coverage & boundary invariants
+        let chunks = fastcdc_chunk(&raw);
+        let mut cursor = 0usize;
+        for (ci, c) in chunks.iter().enumerate() {
+            assert_eq!(c.offset, cursor, "FastCDC gap/overlap");
+            assert!(c.len > 0 && c.len <= FASTCDC_MAX, "FastCDC chunk size out of bounds");
+            if ci + 1 < chunks.len() {
+                assert!(c.len >= FASTCDC_MIN, "FastCDC non-final chunk below min");
+            }
+            cursor += c.len;
+        }
+        assert_eq!(cursor, raw.len(), "FastCDC must cover entire input");
+
         // 1b. Adversarial havoc corruption against all decoders (zero panics / zero OOMs)
         let mutated = havoc_mutate(rng, &corpus, dict, 4096);
         let r_kcas = decode_kcas(&mutated);
@@ -289,6 +305,7 @@ fn fuzz_bucket_cas(rng: &mut Rng, iters: usize) -> (usize, usize) {
 fn fuzz_bucket_simd(rng: &mut Rng, iters: usize) -> (usize, usize) {
     let set_tiers = tiers();
     let b_tiers = byte_tiers();
+    let m_tiers = match_len_tiers();
     let mut paths = HashSet::new();
 
     for i in 0..iters {
@@ -325,6 +342,26 @@ fn fuzz_bucket_simd(rng: &mut Rng, iters: usize) -> (usize, usize) {
         }
         assert_eq!(set.find(&text), ref_sfind);
         assert_eq!(set.skip(&text), ref_sskip);
+
+        // Prefix-match SIMD differential across all hardware tiers (AVX-512 / AVX2 / SSE4.2 / NEON / SWAR)
+        let mut b_buf = text.clone();
+        if !b_buf.is_empty() && rng.usize(4) != 0 {
+            let diff_pos = rng.usize(b_buf.len());
+            b_buf[diff_pos] ^= 1 + (rng.u8() & 0x7F);
+        }
+        let ref_mlen = text.iter().zip(b_buf.iter()).take_while(|(x, y)| x == y).count();
+        for &(name, mf) in &m_tiers {
+            assert_eq!(mf(&text, &b_buf), ref_mlen, "match_len tier {name} mismatch (len={len})");
+        }
+        assert_eq!(match_len_simd(&text, &b_buf), ref_mlen);
+
+        // Zero-allocation SIMD case-insensitive substring search differential
+        let ascii_hay: String = text.iter().take(192).map(|&b| (b'A' + (b % 58)) as char).collect();
+        let nlen = 1 + rng.usize(8);
+        let ascii_ndl: String = (0..nlen).map(|_| (b'a' + (rng.u8() % 26)) as char).collect();
+        let ref_icase = ascii_hay.to_ascii_lowercase().find(&ascii_ndl);
+        assert_eq!(find_icase_simd(ascii_hay.as_bytes(), ascii_ndl.as_bytes()), ref_icase, "find_icase_simd mismatch");
+
         paths.insert(((ref_find == len) as u64) | ((ref_count.min(7) as u64) << 1) | ((len % 64) as u64) << 4);
     }
     (iters, paths.len())
@@ -537,6 +574,30 @@ fn fuzz_bucket_index_and_modules(rng: &mut Rng, iters: usize) -> (usize, usize) 
         assert!(!d_same.breaking && d_same.added.is_empty() && d_same.removed.is_empty() && d_same.changed.is_empty(), "metamorphic API diff false positive: {d_same:?}");
         let d_break = diff_cpp_api_surface(&v1, &v2_break);
         assert!(d_break.breaking, "metamorphic API diff missed breaking change: {d_break:?}");
+
+        // TrigramIndex 100% recall invariant + Tarjan SCC include-cycle invariant
+        if i % 4 == 0 {
+            let mut tri = TrigramIndex::new();
+            let needle = format!("sym_{}", i % 17);
+            let doc_a = format!("int {needle}(int x) {{ return x + 1; }}");
+            let doc_b = format!("void other_{i}() {{}}");
+            tri.add_document("a.hpp", &doc_a);
+            tri.add_document("b.hpp", &doc_b);
+            let cands = tri.candidate_files(&needle.to_ascii_uppercase());
+            assert!(cands.contains(&"a.hpp"), "TrigramIndex missed true positive for {needle}");
+
+            let n_nodes = 3 + rng.usize(6);
+            let mut edges: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
+            for u in 0..n_nodes {
+                let mut vs = Vec::new();
+                for _ in 0..rng.usize(3) {
+                    vs.push(format!("h{}.hpp", rng.usize(n_nodes)));
+                }
+                edges.insert(format!("h{u}.hpp"), vs);
+            }
+            let arch = analyze_include_architecture_edges(&edges);
+            assert!(arch.total_files <= n_nodes);
+        }
 
         // Havoc fuzzing of indexer + module scanner + wave planner
         let mutated = havoc_mutate(rng, &corpus, dict, 1536);

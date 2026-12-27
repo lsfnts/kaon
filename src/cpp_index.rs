@@ -2551,9 +2551,529 @@ pub fn diff_cpp_api_surface(old_src: &str, new_src: &str) -> ApiDiff {
     diff
 }
 
+// ---------------------------------------------------------------------------
+// 24-bit Trigram Inverted Index (Sub-Millisecond Workspace Text Search)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default)]
+pub struct TrigramIndex {
+    pub docs: Vec<String>,
+    postings: HashMap<u32, Vec<u32>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrigramHit {
+    pub file: String,
+    pub line: usize,
+    pub col: usize,
+    pub preview: String,
+}
+
+#[inline]
+fn trigram_key(a: u8, b: u8, c: u8) -> u32 {
+    ((a.to_ascii_lowercase() as u32) << 16)
+        | ((b.to_ascii_lowercase() as u32) << 8)
+        | (c.to_ascii_lowercase() as u32)
+}
+
+fn extract_unique_trigrams(bytes: &[u8]) -> Vec<u32> {
+    if bytes.len() < 3 {
+        return Vec::new();
+    }
+    let mut tris = Vec::with_capacity(bytes.len().min(4096));
+    for w in bytes.windows(3) {
+        tris.push(trigram_key(w[0], w[1], w[2]));
+    }
+    tris.sort_unstable();
+    tris.dedup();
+    tris
+}
+
+/// Galloping intersection of two strictly ascending `u32` posting lists.
+fn intersect_sorted_u32(a: &[u32], b: &[u32]) -> Vec<u32> {
+    let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    let mut out = Vec::with_capacity(small.len());
+    if small.is_empty() || large.is_empty() {
+        return out;
+    }
+    // Use galloping binary search when size ratio is skewed (> 8x), otherwise two-pointer merge.
+    if large.len() >= small.len().saturating_mul(8) {
+        let mut lo = 0usize;
+        for &target in small {
+            if lo >= large.len() {
+                break;
+            }
+            if large[lo] == target {
+                out.push(target);
+                lo += 1;
+                continue;
+            }
+            if large[lo] > target {
+                continue;
+            }
+            // Exponential gallop
+            let mut step = 1usize;
+            while lo + step < large.len() && large[lo + step] < target {
+                lo += step;
+                step <<= 1;
+            }
+            let hi = (lo + step + 1).min(large.len());
+            match large[lo..hi].binary_search(&target) {
+                Ok(idx) => {
+                    out.push(target);
+                    lo = lo + idx + 1;
+                }
+                Err(idx) => {
+                    lo += idx;
+                }
+            }
+        }
+    } else {
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < small.len() && j < large.len() {
+            match small[i].cmp(&large[j]) {
+                std::cmp::Ordering::Equal => {
+                    out.push(small[i]);
+                    i += 1;
+                    j += 1;
+                }
+                std::cmp::Ordering::Less => i += 1,
+                std::cmp::Ordering::Greater => j += 1,
+            }
+        }
+    }
+    out
+}
+
+impl TrigramIndex {
+    #[allow(dead_code)]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Indexes a document's UTF-8 text into the inverted trigram posting lists.
+    #[allow(dead_code)]
+    pub fn add_document(&mut self, path: &str, text: &str) {
+        let doc_id = self.docs.len() as u32;
+        self.docs.push(path.to_string());
+        for tri in extract_unique_trigrams(text.as_bytes()) {
+            self.postings.entry(tri).or_default().push(doc_id);
+        }
+    }
+
+    /// Builds a trigram index over `(path, text)` pairs in parallel using bounded work-stealing.
+    pub fn build_parallel(items: &[(String, String)]) -> Self {
+        let per_doc = if items.len() >= 16 {
+            crate::cas::parallel_map_bounded(items, |(_, txt)| extract_unique_trigrams(txt.as_bytes()))
+        } else {
+            items.iter().map(|(_, txt)| extract_unique_trigrams(txt.as_bytes())).collect()
+        };
+        let mut idx = TrigramIndex {
+            docs: items.iter().map(|(p, _)| p.clone()).collect(),
+            postings: HashMap::with_capacity(per_doc.len().saturating_mul(64).min(262_144)),
+        };
+        for (doc_id, tris) in per_doc.into_iter().enumerate() {
+            let id = doc_id as u32;
+            for tri in tris {
+                idx.postings.entry(tri).or_default().push(id);
+            }
+        }
+        idx
+    }
+
+    /// Persists the trigram index using delta-varint posting lists compressed with KCAS v3 Deep.
+    pub fn save_kcas(&self, path: &str) -> Result<usize, String> {
+        let mut p = Packer(Vec::with_capacity(self.docs.len() * 48 + self.postings.len() * 12));
+        p.0.extend_from_slice(b"KTRI1\0\0\0");
+        p.number(self.docs.len());
+        for d in &self.docs {
+            p.text(d);
+        }
+        p.number(self.postings.len());
+        for (&tri, list) in &self.postings {
+            p.0.extend_from_slice(&tri.to_le_bytes()[..3]);
+            p.number(list.len());
+            let mut prev = 0u32;
+            for &doc_id in list {
+                let delta = doc_id.saturating_sub(prev);
+                p.number(delta as usize);
+                prev = doc_id;
+            }
+        }
+        save_packed(path, &p.0)
+    }
+
+    /// Loads a delta-varint KCAS v3 persisted trigram index.
+    pub fn load_kcas(path: &str) -> Option<Self> {
+        let enc = fs::read(path).ok()?;
+        let raw = decode_kcas(&enc).ok()?;
+        if raw.len() < 8 || &raw[0..8] != b"KTRI1\0\0\0" {
+            return None;
+        }
+        let mut pos = 8usize;
+        let read_num = |buf: &[u8], pos: &mut usize| -> Option<usize> {
+            let mut val = 0usize;
+            let mut shift = 0u32;
+            loop {
+                let b = *buf.get(*pos)?;
+                *pos += 1;
+                val |= ((b & 0x7f) as usize) << shift;
+                if b & 0x80 == 0 {
+                    return Some(val);
+                }
+                shift += 7;
+                if shift > 56 {
+                    return None;
+                }
+            }
+        };
+        let n_docs = read_num(&raw, &mut pos)?;
+        let mut docs = Vec::with_capacity(n_docs.min(65536));
+        for _ in 0..n_docs {
+            let slen = read_num(&raw, &mut pos)?;
+            let end = pos.checked_add(slen)?;
+            let s = std::str::from_utf8(raw.get(pos..end)?).ok()?.to_string();
+            pos = end;
+            docs.push(s);
+        }
+        let n_post = read_num(&raw, &mut pos)?;
+        let mut postings = HashMap::with_capacity(n_post.min(262_144));
+        for _ in 0..n_post {
+            if pos + 3 > raw.len() {
+                return None;
+            }
+            let tri = (raw[pos] as u32) | ((raw[pos + 1] as u32) << 8) | ((raw[pos + 2] as u32) << 16);
+            pos += 3;
+            let plen = read_num(&raw, &mut pos)?;
+            let mut list = Vec::with_capacity(plen.min(65536));
+            let mut cur = 0u32;
+            for _ in 0..plen {
+                let delta = read_num(&raw, &mut pos)? as u32;
+                cur = cur.saturating_add(delta);
+                list.push(cur);
+            }
+            postings.insert(tri, list);
+        }
+        Some(TrigramIndex { docs, postings })
+    }
+
+    /// Returns candidate document paths that contain every trigram of `query`.
+    /// For queries shorter than 3 bytes, returns all indexed documents.
+    pub fn candidate_files(&self, query: &str) -> Vec<&str> {
+        let q_tris = extract_unique_trigrams(query.as_bytes());
+        if q_tris.is_empty() {
+            return self.docs.iter().map(String::as_str).collect();
+        }
+        let mut lists: Vec<&[u32]> = Vec::with_capacity(q_tris.len());
+        for tri in q_tris {
+            match self.postings.get(&tri) {
+                Some(p) if !p.is_empty() => lists.push(p.as_slice()),
+                _ => return Vec::new(),
+            }
+        }
+        lists.sort_by_key(|l| l.len());
+        let mut acc = lists[0].to_vec();
+        for l in &lists[1..] {
+            acc = intersect_sorted_u32(&acc, l);
+            if acc.is_empty() {
+                return Vec::new();
+            }
+        }
+        acc.into_iter().filter_map(|id| self.docs.get(id as usize).map(String::as_str)).collect()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tarjan SCC Include-Cycle Detector & Header Blast-Radius Analyzer
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeaderCoupling {
+    pub file: String,
+    pub direct_includes: usize,
+    pub direct_includers: usize,
+    pub transitive_deps: usize,
+    pub transitive_includers: usize,
+    pub blast_score: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IncludeArchReport {
+    pub total_files: usize,
+    pub total_edges: usize,
+    /// Strongly connected components of size >= 2 (or self-include cycles), sorted deterministically.
+    pub cycles: Vec<Vec<String>>,
+    /// Top headers ranked by `blast_score = transitive_includers * max(1, transitive_deps)`.
+    pub top_bottlenecks: Vec<HeaderCoupling>,
+}
+
+/// Runs Tarjan's Strongly Connected Components algorithm and transitive forward/backward
+/// reachability over an arbitrary `#include` dependency adjacency map.
+pub fn analyze_include_architecture_edges(edges: &BTreeMap<String, Vec<String>>) -> IncludeArchReport {
+    let mut node_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut total_edges = 0usize;
+    for (u, vs) in edges {
+        node_set.insert(u.clone());
+        for v in vs {
+            node_set.insert(v.clone());
+            total_edges += 1;
+        }
+    }
+    let nodes: Vec<String> = node_set.into_iter().collect();
+    let n = nodes.len();
+    let id_of: HashMap<&str, usize> = nodes.iter().enumerate().map(|(i, s)| (s.as_str(), i)).collect();
+
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut rev: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut self_loops: Vec<usize> = Vec::new();
+    for (u, vs) in edges {
+        let ui = id_of[u.as_str()];
+        for v in vs {
+            let vi = id_of[v.as_str()];
+            if ui == vi {
+                self_loops.push(ui);
+            }
+            adj[ui].push(vi);
+            rev[vi].push(ui);
+        }
+    }
+    for list in &mut adj {
+        list.sort_unstable();
+        list.dedup();
+    }
+    for list in &mut rev {
+        list.sort_unstable();
+        list.dedup();
+    }
+
+    // Iterative Tarjan SCC to prevent stack overflow on deep include graphs.
+    let mut index_counter = 0usize;
+    let mut indices: Vec<Option<usize>> = vec![None; n];
+    let mut lowlink: Vec<usize> = vec![0; n];
+    let mut on_stack: Vec<bool> = vec![false; n];
+    let mut tarjan_stack: Vec<usize> = Vec::new();
+    let mut call_stack: Vec<(usize, usize)> = Vec::new();
+    let mut cycles: Vec<Vec<String>> = Vec::new();
+
+    for start in 0..n {
+        if indices[start].is_some() {
+            continue;
+        }
+        indices[start] = Some(index_counter);
+        lowlink[start] = index_counter;
+        index_counter += 1;
+        tarjan_stack.push(start);
+        on_stack[start] = true;
+        call_stack.push((start, 0));
+
+        while let Some((v, next_i)) = call_stack.last_mut() {
+            let v = *v;
+            if *next_i < adj[v].len() {
+                let w = adj[v][*next_i];
+                *next_i += 1;
+                if indices[w].is_none() {
+                    indices[w] = Some(index_counter);
+                    lowlink[w] = index_counter;
+                    index_counter += 1;
+                    tarjan_stack.push(w);
+                    on_stack[w] = true;
+                    call_stack.push((w, 0));
+                } else if on_stack[w] {
+                    lowlink[v] = lowlink[v].min(indices[w].unwrap());
+                }
+            } else {
+                call_stack.pop();
+                if let Some((parent, _)) = call_stack.last() {
+                    lowlink[*parent] = lowlink[*parent].min(lowlink[v]);
+                }
+                if lowlink[v] == indices[v].unwrap() {
+                    let mut scc = Vec::new();
+                    while let Some(w) = tarjan_stack.pop() {
+                        on_stack[w] = false;
+                        scc.push(w);
+                        if w == v {
+                            break;
+                        }
+                    }
+                    if scc.len() >= 2 {
+                        let mut names: Vec<String> = scc.into_iter().map(|id| nodes[id].clone()).collect();
+                        names.sort();
+                        cycles.push(names);
+                    }
+                }
+            }
+        }
+    }
+    self_loops.sort_unstable();
+    self_loops.dedup();
+    for sl in self_loops {
+        let name = nodes[sl].clone();
+        if !cycles.iter().any(|c| c.contains(&name)) {
+            cycles.push(vec![name]);
+        }
+    }
+    cycles.sort();
+
+    // Compute transitive forward & backward reachability counts per node.
+    let bfs_count = |graph: &[Vec<usize>], start: usize| -> usize {
+        let mut seen = vec![false; n];
+        let mut q = std::collections::VecDeque::new();
+        seen[start] = true;
+        q.push_back(start);
+        let mut count = 0usize;
+        while let Some(u) = q.pop_front() {
+            for &w in &graph[u] {
+                if !seen[w] {
+                    seen[w] = true;
+                    count += 1;
+                    q.push_back(w);
+                }
+            }
+        }
+        count
+    };
+
+    let mut bottlenecks: Vec<HeaderCoupling> = (0..n)
+        .map(|i| {
+            let td = bfs_count(&adj, i);
+            let ti = bfs_count(&rev, i);
+            HeaderCoupling {
+                file: nodes[i].clone(),
+                direct_includes: adj[i].len(),
+                direct_includers: rev[i].len(),
+                transitive_deps: td,
+                transitive_includers: ti,
+                blast_score: ti.saturating_mul(td.max(1)),
+            }
+        })
+        .filter(|h| h.direct_includers > 0 || h.direct_includes > 0)
+        .collect();
+
+    bottlenecks.sort_by(|a, b| {
+        b.blast_score
+            .cmp(&a.blast_score)
+            .then_with(|| b.transitive_includers.cmp(&a.transitive_includers))
+            .then_with(|| a.file.cmp(&b.file))
+    });
+    bottlenecks.truncate(25);
+
+    IncludeArchReport {
+        total_files: n,
+        total_edges,
+        cycles,
+        top_bottlenecks: bottlenecks,
+    }
+}
+
+impl CppWorkspaceIndex {
+    /// Performs workspace-wide case-insensitive text search accelerated by a parallel-built
+    /// KCAS-v3-cached 24-bit Trigram inverted index + galloping intersection + zero-alloc SIMD verification.
+    pub fn search_text_trigram(&self, query: &str, max_matches: usize) -> Vec<TrigramHit> {
+        if query.is_empty() || max_matches == 0 {
+            return Vec::new();
+        }
+        let mut paths: Vec<String> = self.files.keys().cloned().collect();
+        paths.sort();
+        let mut fp = String::new();
+        for p in &paths {
+            let h = self.files.get(p).map_or(0, |f| f.content_hash);
+            fp.push_str(&format!("{p}:{h:016x}\n"));
+        }
+        let cache_key = khash64(fp.as_bytes());
+        let cache_path = join(&join(&self.root, ".kaon"), &format!("trigrams_{cache_key:016x}.kidx"));
+        let tri = if let Some(cached) = TrigramIndex::load_kcas(&cache_path) {
+            cached
+        } else {
+            let loaded: Vec<(String, String)> = if paths.len() >= 16 {
+                crate::cas::parallel_map_bounded(&paths, |p| fs::read_to_string(p).ok().map(|t| (p.clone(), t)))
+                    .into_iter()
+                    .flatten()
+                    .collect()
+            } else {
+                paths.iter().filter_map(|p| fs::read_to_string(p).ok().map(|t| (p.clone(), t))).collect()
+            };
+            let built = TrigramIndex::build_parallel(&loaded);
+            if !self.root.is_empty() && Path::new(&self.root).is_dir() {
+                let _ = built.save_kcas(&cache_path);
+            }
+            built
+        };
+        let needle_lower = query.to_ascii_lowercase();
+        let needle_bytes = needle_lower.as_bytes();
+        let mut hits = Vec::new();
+        for cand in tri.candidate_files(query) {
+            let Ok(txt) = fs::read_to_string(cand) else { continue };
+            for (li, line) in txt.lines().enumerate() {
+                if let Some(col) = crate::simd::find_icase_simd(line.as_bytes(), needle_bytes) {
+                    hits.push(TrigramHit {
+                        file: cand.to_string(),
+                        line: li + 1,
+                        col: col + 1,
+                        preview: line.trim().chars().take(160).collect(),
+                    });
+                    if hits.len() >= max_matches {
+                        return hits;
+                    }
+                }
+            }
+        }
+        hits
+    }
+
+    /// Analyzes the workspace's resolved `#include` graph with Tarjan's SCC cycle detector
+    /// and transitive header blast-radius ranking.
+    pub fn analyze_include_architecture(&self) -> IncludeArchReport {
+        let mut edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (file, fi) in &self.files {
+            let targets: Vec<String> = fi
+                .includes
+                .iter()
+                .filter_map(|inc| inc.resolved.clone())
+                .collect();
+            edges.insert(file.clone(), targets);
+        }
+        analyze_include_architecture_edges(&edges)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trigram_index_and_tarjan_include_architecture() {
+        let docs = vec![
+            ("src/math.hpp".to_string(), "inline float fast_inv_sqrt(float x) { return x; }".to_string()),
+            ("src/render.cpp".to_string(), "void draw_frame() { fast_inv_sqrt(4.0f); }".to_string()),
+            ("src/audio.cpp".to_string(), "void mix_channels() {}".to_string()),
+        ];
+        let tri = TrigramIndex::build_parallel(&docs);
+        let cands = tri.candidate_files("FAST_INV_SQRT");
+        assert_eq!(cands, vec!["src/math.hpp", "src/render.cpp"]);
+        assert!(tri.candidate_files("nonexistent_symbol").is_empty());
+
+        // Verify KCAS v3 delta-varint disk persistence roundtrip
+        let tmp_idx = slashes(&std::env::temp_dir().join(format!("kaon-ktri-{}.kidx", std::process::id())).to_string_lossy());
+        let bytes_written = tri.save_kcas(&tmp_idx).unwrap();
+        assert!(bytes_written > 0);
+        let reloaded = TrigramIndex::load_kcas(&tmp_idx).unwrap();
+        assert_eq!(reloaded.candidate_files("FAST_INV_SQRT"), vec!["src/math.hpp", "src/render.cpp"]);
+        let _ = fs::remove_file(&tmp_idx);
+
+        let mut edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        edges.insert("a.hpp".into(), vec!["b.hpp".into()]);
+        edges.insert("b.hpp".into(), vec!["c.hpp".into()]);
+        edges.insert("c.hpp".into(), vec!["a.hpp".into(), "base.hpp".into()]);
+        edges.insert("main.cpp".into(), vec!["a.hpp".into(), "base.hpp".into()]);
+        edges.insert("base.hpp".into(), vec![]);
+
+        let rep = analyze_include_architecture_edges(&edges);
+        assert_eq!(rep.cycles, vec![vec!["a.hpp".to_string(), "b.hpp".to_string(), "c.hpp".to_string()]]);
+        assert!(!rep.top_bottlenecks.is_empty());
+        // base.hpp is transitively included by main.cpp, a.hpp, b.hpp, c.hpp (4 includers)
+        let base = rep.top_bottlenecks.iter().find(|h| h.file == "base.hpp").unwrap();
+        assert_eq!(base.transitive_includers, 4);
+    }
 
     #[test]
     fn indexes_cpp_namespaces_classes_inheritance_params_and_includes() {

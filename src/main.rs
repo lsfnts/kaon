@@ -177,6 +177,7 @@ fn command(args: &[String]) -> Result<u8, String> {
         Some("inspect") => ide_cli::inspect_cmd(&args[1..]),
         Some("command") => ide_cli::command_cmd(&args[1..]),
         Some("scan") => ide_cli::scan_cmd(&args[1..]),
+        Some("bench") => ide_cli::bench_cmd(&args[1..]),
         Some("toolchain") => xclang::toolchain_cmd(&args[1..]),
         Some("profiles") => profile::list(&args[1..]),
         Some("regenerate") if args.len() == 2 => {

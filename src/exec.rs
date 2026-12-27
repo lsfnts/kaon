@@ -1094,28 +1094,17 @@ fn parse_msvc_includes(stdout: &str) -> (Vec<String>, String) {
 // Parallel Batch Pre-Stat & OS Memory Pressure Check
 // ---------------------------------------------------------------------------
 
-fn stat_batch(build_dir: &str, paths: &[String]) -> HashMap<String, Option<u64>> {
-    if paths.len() < 64 {
+pub fn parallel_prestat(build_dir: &str, paths: &[String]) -> HashMap<String, Option<u64>> {
+    if paths.len() < 32 {
         return paths.iter().map(|p| (p.clone(), stat_mtime(build_dir, p))).collect();
     }
-    let threads = std::thread::available_parallelism().map_or(4, |p| p.get()).min(8);
-    let chunk_size = paths.len().div_ceil(threads);
-    let results: Vec<Vec<(String, Option<u64>)>> = std::thread::scope(|s| {
-        let mut handles = Vec::new();
-        for chunk in paths.chunks(chunk_size) {
-            handles.push(s.spawn(move || {
-                chunk.iter().map(|p| (p.clone(), stat_mtime(build_dir, p))).collect::<Vec<_>>()
-            }));
-        }
-        handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
-    });
-    let mut map = HashMap::with_capacity(paths.len());
-    for part in results {
-        for (k, v) in part {
-            map.insert(k, v);
-        }
-    }
-    map
+    crate::cas::parallel_map_bounded(paths, |p| (p.clone(), stat_mtime(build_dir, p)))
+        .into_iter()
+        .collect()
+}
+
+fn stat_batch(build_dir: &str, paths: &[String]) -> HashMap<String, Option<u64>> {
+    parallel_prestat(build_dir, paths)
 }
 
 #[cfg(windows)]
@@ -2641,9 +2630,242 @@ impl TimingStore {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Exact Forward/Backward CPM Critical Path & Slack Analyzer
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CriticalPathNode {
+    pub output: String,
+    pub duration_ms: u64,
+    pub earliest_start_ms: u64,
+    pub earliest_finish_ms: u64,
+    pub latest_start_ms: u64,
+    pub slack_ms: u64,
+    pub on_critical_path: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CriticalPathReport {
+    pub total_edges: usize,
+    pub makespan_ms: u64,
+    pub total_cpu_ms: u64,
+    pub max_parallelism: f64,
+    pub critical_chain: Vec<CriticalPathNode>,
+    pub nodes: Vec<CriticalPathNode>,
+}
+
+impl BuildGraph {
+    /// Runs exact Forward/Backward Critical Path Method (CPM) analysis over the build DAG
+    /// using historical timings from `timings` (defaulting to 10 ms for unmeasured edges).
+    /// Computes makespan, total CPU time, theoretical max parallelism, per-node slack,
+    /// and the ordered zero-slack critical path chain.
+    pub fn compute_critical_path(&self, timings: &TimingStore) -> CriticalPathReport {
+        let n = self.edges.len();
+        if n == 0 {
+            return CriticalPathReport::default();
+        }
+        let mut dur = vec![10u64; n];
+        let mut labels = Vec::with_capacity(n);
+        for (i, e) in self.edges.iter().enumerate() {
+            let out = e.outputs.first().cloned().unwrap_or_else(|| format!("edge#{i}"));
+            if let Some(t) = timings.entries.get(&out) {
+                dur[i] = t.duration_ms.max(1);
+            }
+            labels.push(out);
+        }
+
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut indeg = vec![0usize; n];
+
+        for (i, e) in self.edges.iter().enumerate() {
+            for inp in e.all_inputs() {
+                if let Some(&p) = self.out_to_edge.get(inp) {
+                    if p != i && !preds[i].contains(&p) {
+                        preds[i].push(p);
+                        succs[p].push(i);
+                        indeg[i] += 1;
+                    }
+                }
+            }
+        }
+
+        // Kahn's topological sort
+        let mut q = std::collections::VecDeque::new();
+        for (i, &d) in indeg.iter().enumerate() {
+            if d == 0 {
+                q.push_back(i);
+            }
+        }
+        let mut topo = Vec::with_capacity(n);
+        while let Some(u) = q.pop_front() {
+            topo.push(u);
+            for &v in &succs[u] {
+                indeg[v] -= 1;
+                if indeg[v] == 0 {
+                    q.push_back(v);
+                }
+            }
+        }
+        // Fallback for any cyclic edges (should not occur in valid DAGs)
+        if topo.len() < n {
+            for i in 0..n {
+                if !topo.contains(&i) {
+                    topo.push(i);
+                }
+            }
+        }
+
+        // Forward pass: Earliest Start (ES) and Earliest Finish (EF)
+        let mut es = vec![0u64; n];
+        let mut ef = vec![0u64; n];
+        let mut best_pred: Vec<Option<usize>> = vec![None; n];
+        for &u in &topo {
+            let mut max_ef = 0u64;
+            let mut bp = None;
+            for &p in &preds[u] {
+                if ef[p] > max_ef || (ef[p] == max_ef && bp.is_none()) {
+                    max_ef = ef[p];
+                    bp = Some(p);
+                }
+            }
+            es[u] = max_ef;
+            ef[u] = max_ef.saturating_add(dur[u]);
+            best_pred[u] = bp;
+        }
+
+        let makespan_ms = ef.iter().copied().max().unwrap_or(0);
+        let total_cpu_ms: u64 = dur.iter().copied().sum();
+        let max_parallelism = if makespan_ms == 0 {
+            0.0
+        } else {
+            (total_cpu_ms as f64) / (makespan_ms as f64)
+        };
+
+        // Backward pass: Latest Finish (LF) and Latest Start (LS)
+        let mut lf = vec![makespan_ms; n];
+        let mut ls = vec![0u64; n];
+        for &u in topo.iter().rev() {
+            let min_ls = succs[u]
+                .iter()
+                .map(|&s| ls[s])
+                .min()
+                .unwrap_or(makespan_ms);
+            lf[u] = min_ls;
+            ls[u] = min_ls.saturating_sub(dur[u]);
+        }
+
+        let nodes: Vec<CriticalPathNode> = (0..n)
+            .map(|i| {
+                let slack = ls[i].saturating_sub(es[i]);
+                CriticalPathNode {
+                    output: labels[i].clone(),
+                    duration_ms: dur[i],
+                    earliest_start_ms: es[i],
+                    earliest_finish_ms: ef[i],
+                    latest_start_ms: ls[i],
+                    slack_ms: slack,
+                    on_critical_path: slack == 0,
+                }
+            })
+            .collect();
+
+        // Reconstruct one exact longest path from root to a makespan sink.
+        let mut critical_chain = Vec::new();
+        if let Some((sink, _)) = ef.iter().enumerate().max_by_key(|&(_, &v)| v) {
+            let mut cur = Some(sink);
+            let mut guard = 0usize;
+            while let Some(u) = cur {
+                critical_chain.push(nodes[u].clone());
+                cur = best_pred[u];
+                guard += 1;
+                if guard > n {
+                    break;
+                }
+            }
+            critical_chain.reverse();
+        }
+
+        CriticalPathReport {
+            total_edges: n,
+            makespan_ms,
+            total_cpu_ms,
+            max_parallelism,
+            critical_chain,
+            nodes,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parallel_prestat_and_exact_cpm_critical_path() {
+        let mut g = BuildGraph::default();
+        let mk_edge = |id: usize, out: &str, ins: &[&str]| Edge {
+            id,
+            rule: "cc".into(),
+            outputs: vec![out.to_string()],
+            implicit_outputs: Vec::new(),
+            inputs: ins.iter().map(|s| s.to_string()).collect(),
+            implicit_inputs: Vec::new(),
+            order_only: Vec::new(),
+            command: "clang++".into(),
+            description: out.into(),
+            depfile: String::new(),
+            deps_kind: String::new(),
+            rspfile: String::new(),
+            rspfile_content: String::new(),
+            restat: false,
+            generator: false,
+            pool: String::new(),
+            dyndep: String::new(),
+            env_deps: Vec::new(),
+            cmd_hash: id as u64,
+        };
+        // Graph: a.o (100ms) -> lib.a (50ms) -> app (20ms)  [critical = 170ms]
+        //        b.o (30ms)  -> app (20ms)                  [slack = 120ms]
+        g.edges.push(mk_edge(0, "a.o", &[]));
+        g.edges.push(mk_edge(1, "b.o", &[]));
+        g.edges.push(mk_edge(2, "lib.a", &["a.o"]));
+        g.edges.push(mk_edge(3, "app", &["lib.a", "b.o"]));
+        for (i, e) in g.edges.iter().enumerate() {
+            g.out_to_edge.insert(e.outputs[0].clone(), i);
+        }
+
+        let mut ts = TimingStore::default();
+        ts.record("a.o", 100, 10);
+        ts.record("b.o", 30, 10);
+        ts.record("lib.a", 50, 10);
+        ts.record("app", 20, 10);
+
+        let rep = g.compute_critical_path(&ts);
+        assert_eq!(rep.makespan_ms, 170);
+        assert_eq!(rep.total_cpu_ms, 200);
+        let chain_names: Vec<&str> = rep.critical_chain.iter().map(|n| n.output.as_str()).collect();
+        assert_eq!(chain_names, vec!["a.o", "lib.a", "app"]);
+        let b_node = rep.nodes.iter().find(|n| n.output == "b.o").unwrap();
+        assert_eq!(b_node.slack_ms, 120);
+        assert!(!b_node.on_critical_path);
+
+        // Parallel prestat sanity check on temp files
+        let dir = slashes(&std::env::temp_dir().join(format!("kaon-prestat-{}", std::process::id())).to_string_lossy());
+        let _ = fs::remove_dir_all(&dir);
+        mkdir(&dir).unwrap();
+        let mut paths = Vec::new();
+        for i in 0..40 {
+            let p = join(&dir, &format!("f_{i}.txt"));
+            fs::write(&p, "x").unwrap();
+            paths.push(p);
+        }
+        paths.push(join(&dir, "does_not_exist.txt"));
+        let stats = parallel_prestat("", &paths);
+        assert_eq!(stats.values().filter(|v| v.is_some()).count(), 40);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn abi_interface_hash_and_timing_store_critical_path() {

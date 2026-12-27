@@ -169,6 +169,10 @@ impl zed::Extension for KaonExtension {
                 "Kaon Real-Time Hot-Path & ABI Audit".to_string(),
                 vec!["inspect".to_string(), "hotpath".to_string(), file_arg()?, "--workspace".to_string(), root],
             ),
+            "kaon-arch" => (
+                "Kaon #include Architecture & Cycle Analysis".to_string(),
+                vec!["inspect".to_string(), "architecture".to_string(), "--workspace".to_string(), root],
+            ),
             other => return Err(format!("unknown slash command `{other}`")),
         };
 

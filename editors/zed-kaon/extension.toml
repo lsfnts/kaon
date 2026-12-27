@@ -1,9 +1,9 @@
 id = "kaon"
 name = "Kaon C/C++23 & Build"
-version = "0.5.0"
+version = "0.6.0"
 schema_version = 1
 authors = ["lsfnts <lsfnts96@gmail.com>"]
-description = "Zero-dependency C/C++23 & Kaon build LSP 3.18 extension backed by Kaon's resident multi-client daemon, KCAS v3 index, Clang Sema AST + constexpr + ABI layout + SIMD remarks + time-trace + path-sensitive static analyzer, clang-tidy quick-fixes, cross-TU speculative Clang-verified refactorings, real-time hot-path & ABI auditor, and Zed Assistant slash commands."
+description = "Zero-dependency C/C++23 & Kaon build LSP 3.18 extension backed by Kaon's resident multi-client daemon, KCAS v3 + FastCDC index, 24-bit trigram search, Tarjan SCC include-architecture & CPM critical-path analyzers, Clang Sema AST + constexpr + ABI layout + SIMD remarks + time-trace + path-sensitive static analyzer, real-time hot-path & ABI auditor, and Zed Assistant slash commands."
 repository = "https://github.com/lsfnts/kaon"
 
 [language_servers.kaon-lsp]
@@ -51,3 +51,7 @@ requires_argument = true
 [slash_commands.kaon-hotpath]
 description = "Audit a C++23 file for real-time / noexcept hot-path allocations, locks, throws, and ABI padding"
 requires_argument = true
+
+[slash_commands.kaon-arch]
+description = "Detect #include dependency cycles (Tarjan SCC) and rank top rebuild-bottleneck headers across the workspace"
+requires_argument = false
