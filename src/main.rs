@@ -52,7 +52,10 @@ use toolchain::{Cache, Machine};
 use util::*;
 
 const USAGE: &str = "\
-usage: kaon [OPTION=VALUE...] [profile=NAME] [-j N] [-v] [-c] [TARGET...]
+usage: kaon [--agent] [OPTION=VALUE...] [profile=NAME] [-j N] [-v] [-c] [TARGET...]
+
+Global flags:
+  --agent                       token-minimal, ANSI-free structured JSON output for LLM agents (or KAON_AGENT=1)
 
 From a project folder, this configures (into build/default or an option-named folder) and builds in-process.
 Options are not remembered: keep defaults in custom.ini and named sets in profiles/NAME.ini. Build-folder
@@ -135,19 +138,126 @@ test options:
   --print-errorlogs      show output of failed tests
 ";
 
+static AGENT_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Returns true when `--agent` or `KAON_AGENT=1` is active (token-minimal, ANSI-free JSON output).
+#[inline]
+pub fn is_agent_mode() -> bool {
+    AGENT_MODE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Strips ANSI CSI and OSC escape sequences so compiler/tool diagnostics stay clean for agents.
+pub fn strip_ansi(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == 0x1b && i + 1 < b.len() {
+            match b[i + 1] {
+                b'[' => {
+                    i += 2;
+                    while i < b.len() && !(0x40..=0x7e).contains(&b[i]) {
+                        i += 1;
+                    }
+                    if i < b.len() {
+                        i += 1;
+                    }
+                    continue;
+                }
+                b']' => {
+                    i += 2;
+                    while i < b.len() && b[i] != 0x07 {
+                        if b[i] == 0x1b && i + 1 < b.len() && b[i + 1] == b'\\' {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    if i < b.len() && b[i] == 0x07 {
+                        i += 1;
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Keeps the tail of a long diagnostic/log within `max_bytes` on a UTF-8 char boundary.
+pub fn tail_compact(s: &str, max_bytes: usize) -> String {
+    let clean = strip_ansi(s);
+    let trimmed = clean.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed.to_string();
+    }
+    let mut start = trimmed.len() - max_bytes;
+    while !trimmed.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("...[truncated {} bytes]...\n{}", start, &trimmed[start..])
+}
+
 pub fn paint(s: &str, color: u8) -> String {
+    if is_agent_mode() {
+        return s.to_string();
+    }
     let on = std::io::stdout().is_terminal() || std::env::var("CLICOLOR_FORCE").is_ok_and(|v| v != "0");
     if on && std::env::var("NO_COLOR").is_err() { format!("\x1b[{color}m{s}\x1b[0m") } else { s.to_string() }
 }
 
+fn strip_agent_flag(raw: Vec<String>) -> (Vec<String>, bool) {
+    let env_on = std::env::var("KAON_AGENT").is_ok_and(|v| !v.is_empty() && v != "0");
+    let mut found = env_on;
+    let mut out = Vec::with_capacity(raw.len());
+    let mut after_dd = false;
+    for a in raw {
+        if !after_dd && a == "--" {
+            after_dd = true;
+            out.push(a);
+        } else if !after_dd && a == "--agent" {
+            found = true;
+        } else {
+            out.push(a);
+        }
+    }
+    (out, found)
+}
+
+fn maybe_inject_json(args: &mut Vec<String>) {
+    if !is_agent_mode() || args.iter().any(|a| a == "--json" || a == "--help" || a == "-h") {
+        return;
+    }
+    let auto_json = match args.first().map(String::as_str) {
+        Some("bench" | "analyze" | "doctor" | "diff" | "index" | "query" | "lint" | "command" | "scan") => true,
+        Some("cache") => args.get(1).map(String::as_str) == Some("stats"),
+        Some("toolchain") => args.get(1).map(String::as_str) == Some("info"),
+        _ => false,
+    };
+    if auto_json {
+        args.push("--json".to_string());
+    }
+}
+
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (mut args, agent) = strip_agent_flag(std::env::args().skip(1).collect());
+    if agent {
+        AGENT_MODE.store(true, std::sync::atomic::Ordering::Relaxed);
+        maybe_inject_json(&mut args);
+    }
     // Reading nested expressions takes more stack than Windows gives the main thread.
     let job = std::thread::Builder::new().stack_size(64 << 20).spawn(move || dispatch(&args));
     match job.expect("can't start a thread").join() {
         Ok(Ok(code)) => ExitCode::from(code),
         Ok(Err(e)) => {
-            eprintln!("{} {e}", paint("ERROR:", 31));
+            if is_agent_mode() {
+                eprintln!("{}", json!({"kaon": "error", "message": strip_ansi(&e)}));
+            } else {
+                eprintln!("{} {e}", paint("ERROR:", 31));
+            }
             ExitCode::from(1)
         }
         Err(_) => ExitCode::from(2),
@@ -495,10 +605,12 @@ fn generate(state: &State, build: &str, clear: bool, by_hand: bool) -> Result<()
         warned_install: false,
         verbose: std::env::var("KAON_DEBUG").is_ok(),
     };
-    println!("{}", paint(&format!("Kaon {}", env!("CARGO_PKG_VERSION")), 1));
-    println!("Source folder: {}\nBuild folder: {build}", i.src);
-    if let Some(p) = &state.profile {
-        println!("Profile: {p}");
+    if !is_agent_mode() {
+        println!("{}", paint(&format!("Kaon {}", env!("CARGO_PKG_VERSION")), 1));
+        println!("Source folder: {}\nBuild folder: {build}", i.src);
+        if let Some(p) = &state.profile {
+            println!("Profile: {p}");
+        }
     }
     // Options of variables such as CFLAGS come first, then machine files, then the profile, then the command line.
     if !i.cross {
@@ -615,22 +727,64 @@ fn generate(state: &State, build: &str, clear: bool, by_hand: bool) -> Result<()
         runner::shuriken_quiet(build, &["-t", "cleandead"]);
     }
 
-    for (section, rows) in &i.summary {
-        println!("\n  {}", paint(section, 1));
-        let width = rows.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
-        for (k, v) in rows {
-            println!("    {k:<width$}: {}", v.replace('\n', &format!("\n{}", " ".repeat(width + 6))));
-        }
-    }
     let count = |build: bool| i.targets.iter().filter(|t| matches!(t, value::AnyTarget::Build(_)) == build).count();
     let (hits, runs) = *cache.hits.borrow();
-    println!(
-        "\n{} targets, {} custom targets, {} tests. {hits} of {} checks from the cache. Done in {:.1} s.",
-        count(true),
-        count(false),
-        i.tests.len(),
-        hits + runs,
-        start.elapsed().as_secs_f32()
-    );
+    if is_agent_mode() {
+        println!(
+            "{}",
+            json!({
+                "kaon": "configure",
+                "build": build,
+                "targets": count(true) as i64,
+                "custom_targets": count(false) as i64,
+                "tests": i.tests.len() as i64,
+                "cache_hits": hits as i64,
+                "checks": (hits + runs) as i64,
+                "elapsed_s": (start.elapsed().as_secs_f64() * 1000.0).round() / 1000.0,
+            })
+        );
+    } else {
+        for (section, rows) in &i.summary {
+            println!("\n  {}", paint(section, 1));
+            let width = rows.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+            for (k, v) in rows {
+                println!("    {k:<width$}: {}", v.replace('\n', &format!("\n{}", " ".repeat(width + 6))));
+            }
+        }
+        println!(
+            "\n{} targets, {} custom targets, {} tests. {hits} of {} checks from the cache. Done in {:.1} s.",
+            count(true),
+            count(false),
+            i.tests.len(),
+            hits + runs,
+            start.elapsed().as_secs_f32()
+        );
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod agent_tests {
+    use super::*;
+
+    #[test]
+    fn strip_agent_flag_preserves_args_after_double_dash() {
+        let raw: Vec<String> = ["compile", "--agent", "-j", "8", "--", "--agent"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let (clean, found) = strip_agent_flag(raw);
+        assert!(found);
+        assert_eq!(clean, vec!["compile", "-j", "8", "--", "--agent"]);
+    }
+
+    #[test]
+    fn strip_ansi_and_tail_compact_remove_csi_osc_and_truncate_safely() {
+        let noisy = "\x1b[?2026h\x1b]9;4;1;50\x07\x1b[31merror:\x1b[0m λ failed\x1b[?2026l";
+        assert_eq!(strip_ansi(noisy), "error: λ failed");
+        let long = format!("{}{}", "a".repeat(50), "λ".repeat(20));
+        let compact = tail_compact(&long, 25);
+        assert!(compact.starts_with("...[truncated "));
+        assert!(compact.ends_with("λ"));
+    }
 }

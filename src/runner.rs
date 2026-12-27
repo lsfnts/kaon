@@ -389,7 +389,7 @@ pub fn test(args: &[String]) -> Result<u8, String> {
         let mut log = log.lock().unwrap();
         *log += &format!("{line}\n$ {}\n{out}\n", t.cmd.join(" "));
         progress.record(false, false, bad);
-        if !as_json {
+        if !as_json && !crate::is_agent_mode() {
             if progress.is_enabled() && !bad && !verbose {
                 progress.maybe_paint(&t.name);
             } else {
@@ -463,6 +463,54 @@ pub fn test(args: &[String]) -> Result<u8, String> {
         }
         xml.push_str("</testsuite>\n");
         std::fs::write(jp, xml).map_err(|e| format!("can't write {jp}: {e}"))?;
+    }
+
+    if crate::is_agent_mode() && !as_json {
+        let dur = (run_start.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
+        let fail_items: Vec<Json> = records
+            .iter()
+            .filter(|(_, outcome, _, _, _)| matches!(outcome, Outcome::Fail | Outcome::Timeout))
+            .map(|(name, outcome, code, secs, out)| {
+                let status = if *outcome == Outcome::Timeout { "timeout" } else { "fail" };
+                json!({
+                    "name": name,
+                    "status": status,
+                    "exit_code": *code as i64,
+                    "duration_s": (secs * 1000.0).round() / 1000.0,
+                    "output": crate::tail_compact(out, 4096),
+                })
+            })
+            .collect();
+        if fail_items.is_empty() {
+            println!(
+                "{}",
+                json!({
+                    "kaon": "test",
+                    "project": project,
+                    "ok": ok as i64,
+                    "failed": fail as i64,
+                    "skipped": skip as i64,
+                    "timeout": timeout as i64,
+                    "duration_s": dur,
+                })
+            );
+        } else {
+            println!(
+                "{}",
+                json!({
+                    "kaon": "test",
+                    "project": project,
+                    "ok": ok as i64,
+                    "failed": fail as i64,
+                    "skipped": skip as i64,
+                    "timeout": timeout as i64,
+                    "duration_s": dur,
+                    "log": log_file,
+                    "failures": fail_items,
+                })
+            );
+        }
+        return Ok(u8::from(!failed.is_empty()));
     }
 
     if as_json {

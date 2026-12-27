@@ -97,7 +97,7 @@ impl ProgressTracker {
     /// every method is a zero-syscall, zero-allocation fast-path no-op.
     pub fn new(total: usize, enabled: bool) -> Self {
         let env_disabled = std::env::var("KAON_NO_PROGRESS").is_ok_and(|v| v != "0" && !v.is_empty());
-        let on = enabled && total > 0 && !env_disabled;
+        let on = enabled && total > 0 && !env_disabled && !crate::is_agent_mode();
         let ascii_only = std::env::var("NO_COLOR").is_ok();
         let osc_enabled = on && !ascii_only;
         Self {

@@ -2134,7 +2134,11 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
 
     let runnable_total = dirty.iter().filter(|&&eid| !graph.edges[eid].is_phony()).count();
     if runnable_total == 0 {
-        println!("kaon: no work to do.");
+        if crate::is_agent_mode() {
+            println!("{}", json!({"kaon": "build", "ok": true, "steps": 0, "up_to_date": true}));
+        } else {
+            println!("kaon: no work to do.");
+        }
         return Ok(0);
     }
 
@@ -2220,6 +2224,7 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
         deps_db: HashMap<String, DepsEntry>,
         journal: Option<Journal>,
         traces: Vec<TraceEvent>,
+        agent_failures: Vec<crate::json::Value>,
     }
 
     impl Shared {
@@ -2270,6 +2275,7 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
             deps_db,
             journal,
             traces: Vec::new(),
+            agent_failures: Vec::new(),
         }),
         Condvar::new(),
     ));
@@ -2572,6 +2578,23 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
 
                     if code != 0 {
                         st.failures += 1;
+                        if crate::is_agent_mode() {
+                            let mut diag = String::new();
+                            if !clean_stdout.is_empty() {
+                                diag.push_str(&clean_stdout);
+                            }
+                            if !stderr.is_empty() {
+                                if !diag.is_empty() && !diag.ends_with('\n') {
+                                    diag.push('\n');
+                                }
+                                diag.push_str(&stderr);
+                            }
+                            st.agent_failures.push(json!({
+                                "outputs": edge.outputs,
+                                "exit_code": code as i64,
+                                "diagnostic": crate::tail_compact(&diag, 4096),
+                            }));
+                        }
                         if opt.keep_going > 0 && st.failures >= opt.keep_going {
                             stop_flag.store(true, AtomOrd::Relaxed);
                         }
@@ -2593,7 +2616,15 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
                     // All progress and terminal I/O happens OUTSIDE the scheduler mutex.
                     progress.dec_active();
                     progress.record(cas_hit, lithify_hit, code != 0);
-                    if is_tty && clean_stdout.is_empty() && stderr.is_empty() && code == 0 && !opt.verbose {
+                    if crate::is_agent_mode() {
+                        // Token-minimal agent output: silent on clean passes; emit ANSI-stripped warnings only.
+                        if code == 0 && (!clean_stdout.is_empty() || !stderr.is_empty()) {
+                            let warn = crate::tail_compact(&format!("{clean_stdout}{stderr}"), 2048);
+                            if !warn.is_empty() {
+                                eprintln!("[warn] {}: {warn}", edge.outputs.join(" "));
+                            }
+                        }
+                    } else if is_tty && clean_stdout.is_empty() && stderr.is_empty() && code == 0 && !opt.verbose {
                         progress.maybe_paint(label);
                     } else {
                         progress.clear_line();
@@ -2633,7 +2664,39 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
     if let Some(ref trace_path) = opt.trace_file {
         write_perfetto_trace(trace_path, &st.traces)?;
     }
-    if st.cas_hits > 0 || st.lithify_hits > 0 || st.cutoff_pruned > 0 {
+    if crate::is_agent_mode() {
+        let elapsed_s = (build_start.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
+        if st.agent_failures.is_empty() {
+            println!(
+                "{}",
+                json!({
+                    "kaon": "build",
+                    "ok": st.failures == 0,
+                    "steps": st.completed as i64,
+                    "failed": st.failures as i64,
+                    "cache_hits": st.lithify_hits as i64,
+                    "cas_hits": st.cas_hits as i64,
+                    "cutoff_pruned": st.cutoff_pruned as i64,
+                    "elapsed_s": elapsed_s,
+                })
+            );
+        } else {
+            println!(
+                "{}",
+                json!({
+                    "kaon": "build",
+                    "ok": false,
+                    "steps": st.completed as i64,
+                    "failed": st.failures as i64,
+                    "cache_hits": st.lithify_hits as i64,
+                    "cas_hits": st.cas_hits as i64,
+                    "cutoff_pruned": st.cutoff_pruned as i64,
+                    "elapsed_s": elapsed_s,
+                    "failures": st.agent_failures,
+                })
+            );
+        }
+    } else if st.cas_hits > 0 || st.lithify_hits > 0 || st.cutoff_pruned > 0 {
         println!(
             "kaon: built {} step(s) in {:.2}s (cache hits: {}, CAS hits: {}, early-cutoff pruned: {})",
             st.completed,
