@@ -6,6 +6,7 @@ extern crate substrate_json;
 mod backend;
 mod cas;
 mod clang_sema;
+mod cmake_front;
 mod ide_cli;
 mod cpp_index;
 mod cpp_modules;
@@ -673,22 +674,36 @@ fn generate(state: &State, build: &str, clear: bool, by_hand: bool) -> Result<()
         xclang::apply_target(&mut i, &target, native)?;
     }
 
-    let result = i.run_file();
-    cache.save();
-    result.map_err(|e| match e.at {
-        Some((file, 0)) => format!("{file}: {}", e.msg),
-        Some((file, line)) => format!("{file}:{line}: {}", e.msg),
-        None => e.msg,
-    })?;
+    let is_cmake = build_file(&i.src) == Some("CMakeLists.txt");
+    if is_cmake {
+        let outcome = cmake_front::run_native(&mut i);
+        cache.save();
+        match outcome? {
+            cmake_front::CmakeOutcome::NativeOk => {}
+            cmake_front::CmakeOutcome::NeedsBridge(reason) => {
+                return cmake_front::run_bridge(state, build, &i, &reason);
+            }
+        }
+    } else {
+        let result = i.run_file();
+        cache.save();
+        result.map_err(|e| match e.at {
+            Some((file, 0)) => format!("{file}: {}", e.msg),
+            Some((file, line)) => format!("{file}:{line}: {}", e.msg),
+            None => e.msg,
+        })?;
+    }
     if i.project_name.is_empty() {
         return Err(format!("{} doesn't call project()", build_file(&i.src).unwrap_or("kaon.build")));
     }
     if i.opts.text("b_target") != target {
         return Err("a project can't set b_target for itself: give it on the command line, in custom.ini or in a profile".into());
     }
-    for n in state.options.keys() {
-        if !i.opts.all.contains_key(n) {
-            return Err(format!("unknown option `{n}`"));
+    if !is_cmake {
+        for n in state.options.keys() {
+            if !i.opts.all.contains_key(n) {
+                return Err(format!("unknown option `{n}`"));
+            }
         }
     }
 

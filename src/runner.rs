@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 /// Builds with the Shuriken that is part of Kaon.
 pub fn shuriken(build: &str, args: &[String]) -> Result<u8, String> {
-    if !is_file(&join(build, "build.shuriken")) {
-        return Err(format!("{build} isn't a build folder of Kaon"));
+    if !is_file(&join(build, "build.shuriken")) && !is_file(&join(build, "build.ninja")) {
+        return Err(format!("{build} has neither build.shuriken nor build.ninja"));
     }
     crate::exec::run_build(build, args)
 }

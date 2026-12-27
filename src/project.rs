@@ -26,7 +26,12 @@ fn is_build_folder(d: &str) -> bool {
 
 /// The innermost folder from here upwards whose build file has a `project()`.
 pub fn find_project() -> Option<String> {
-    let is_call = |l: &str| l.trim_start().strip_prefix("project").is_some_and(|r| r.trim_start().starts_with('('));
+    let is_call = |l: &str| {
+        let t = l.trim_start();
+        t.len() >= 8
+            && t[..7].eq_ignore_ascii_case("project")
+            && t[7..].trim_start().starts_with('(')
+    };
     let mut dir = std::path::PathBuf::from(absolute("."));
     loop {
         let here = slashes(&dir.to_string_lossy());
@@ -73,7 +78,8 @@ fn folder_name(profile: Option<&str>, options: &std::collections::BTreeMap<Strin
 
 /// Sets the folder up, if that wasn't done yet with the same options and files.
 fn set_up(build: &str, want: &State) -> Result<(), String> {
-    if is_file(&join(build, "build.shuriken")) && State::load(build).is_ok_and(|have| have == *want) {
+    let has_manifest = is_file(&join(build, "build.shuriken")) || is_file(&join(build, "build.ninja"));
+    if has_manifest && State::load(build).is_ok_and(|have| have == *want) {
         return Ok(());
     }
     let new = !std::path::Path::new(build).exists();
