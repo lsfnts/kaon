@@ -8,12 +8,17 @@
 use crate::util::{WINDOWS, dirname, is_abs, join, normalize, slashes};
 use std::collections::HashMap;
 
-/// What is in folders, each listed once.
+/// What is in folders, each listed once (auto-refreshed if the directory's mtime changes).
 #[derive(Default)]
 pub struct Folders {
-    lists: HashMap<String, HashMap<String, bool>>,
+    lists: HashMap<String, (Option<std::time::Duration>, HashMap<String, bool>)>,
     /// What was found for a header, by the folders that were searched: most sources of a target have the same ones.
     known: HashMap<Vec<(String, String)>, HashMap<String, Vec<String>>>,
+}
+
+fn dir_mtime(dir: &str) -> Option<std::time::Duration> {
+    let p = if dir.is_empty() { "." } else { dir };
+    std::fs::metadata(p).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()
 }
 
 fn key(name: &str) -> String {
@@ -27,16 +32,32 @@ fn full(base: &str, p: &str) -> String {
 impl Folders {
     /// Whether a name is in the folder, and is a folder itself.
     fn find(&mut self, dir: &str, name: &str) -> Option<bool> {
-        if !self.lists.contains_key(dir) {
+        let cur_mtime = dir_mtime(dir);
+        let fresh = match self.lists.get(dir) {
+            Some((cached_mt, _)) => {
+                if let (Some(c), Some(m)) = (*cached_mt, cur_mtime) {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default();
+                    c == m && c + std::time::Duration::from_millis(20) <= now
+                } else {
+                    false
+                }
+            }
+            None => false,
+        };
+        if !fresh {
             let entries = std::fs::read_dir(if dir.is_empty() { "." } else { dir }).into_iter().flatten().flatten();
             let is_dir = |e: &std::fs::DirEntry| match e.file_type() {
                 Ok(t) if t.is_symlink() => e.path().is_dir(),
                 t => t.is_ok_and(|t| t.is_dir()),
             };
             let list = entries.map(|e| (key(&e.file_name().to_string_lossy()), is_dir(&e))).collect();
-            self.lists.insert(dir.to_string(), list);
+            self.lists.insert(dir.to_string(), (cur_mtime, list));
+            // Directory contents may have changed: invalidate derived candidate cache.
+            self.known.clear();
         }
-        self.lists[dir].get(&key(name)).copied()
+        self.lists[dir].1.get(&key(name)).copied()
     }
 
     /// Whether `dir` has the file `name`, which may have folders in it.

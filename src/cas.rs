@@ -386,7 +386,7 @@ fn decompress_lz_block(src: &[u8], expected_len: usize) -> Result<Vec<u8>, Strin
                 let next_op = op + lit_len;
                 let off_ip = lit_ip + lit_len;
                 let dist = u16::from_le_bytes(unsafe { [*sp.add(off_ip), *sp.add(off_ip + 1)] }) as usize;
-                if dist >= 8 && dist <= next_op {
+                if dist >= 16 && dist <= next_op {
                     let mlen = mat_nib + LZ_MIN_MATCH;
                     unsafe {
                         let msrc = dp.add(next_op - dist);

@@ -27,7 +27,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const GRAPH_MAGIC: &[u8; 4] = b"KGRF";
-const GRAPH_VERSION: u32 = 2;
+const GRAPH_VERSION: u32 = 3;
 const DEPS_MAGIC: &[u8; 4] = b"KDEP";
 const DEPS_VERSION: u32 = 3;
 
@@ -637,7 +637,7 @@ fn parse_into(
 }
 
 // ---------------------------------------------------------------------------
-// Binary Graph Snapshot Cache (`.kaon_graph` - KGRF v1)
+// Binary Graph Snapshot Cache (`.kaon_graph` - KGRF v3 Interned String-Table)
 // ---------------------------------------------------------------------------
 
 fn put_u32(buf: &mut Vec<u8>, v: u32) {
@@ -646,8 +646,21 @@ fn put_u32(buf: &mut Vec<u8>, v: u32) {
 fn put_u64(buf: &mut Vec<u8>, v: u64) {
     buf.extend_from_slice(&v.to_le_bytes());
 }
+#[inline]
+fn put_varu32(buf: &mut Vec<u8>, mut v: u32) {
+    while v >= 0x80 {
+        buf.push((v as u8) | 0x80);
+        v >>= 7;
+    }
+    buf.push(v as u8);
+}
 fn put_str(buf: &mut Vec<u8>, s: &str) {
     put_u32(buf, s.len() as u32);
+    buf.extend_from_slice(s.as_bytes());
+}
+#[inline]
+fn put_vstr(buf: &mut Vec<u8>, s: &str) {
+    put_varu32(buf, s.len() as u32);
     buf.extend_from_slice(s.as_bytes());
 }
 fn put_vec_str(buf: &mut Vec<u8>, v: &[String]) {
@@ -662,6 +675,7 @@ struct BinReader<'a> {
     pos: usize,
 }
 impl<'a> BinReader<'a> {
+    #[inline]
     fn u32(&mut self) -> Option<u32> {
         if self.pos + 4 > self.data.len() {
             return None;
@@ -670,6 +684,24 @@ impl<'a> BinReader<'a> {
         self.pos += 4;
         Some(v)
     }
+    #[inline]
+    fn varu32(&mut self) -> Option<u32> {
+        let mut out = 0u32;
+        let mut shift = 0u32;
+        loop {
+            let b = *self.data.get(self.pos)?;
+            self.pos += 1;
+            out |= ((b & 0x7f) as u32) << shift;
+            if b < 0x80 {
+                return Some(out);
+            }
+            shift += 7;
+            if shift >= 35 {
+                return None;
+            }
+        }
+    }
+    #[inline]
     fn u64(&mut self) -> Option<u64> {
         if self.pos + 8 > self.data.len() {
             return None;
@@ -678,6 +710,7 @@ impl<'a> BinReader<'a> {
         self.pos += 8;
         Some(v)
     }
+    #[inline]
     fn u8(&mut self) -> Option<u8> {
         if self.pos >= self.data.len() {
             return None;
@@ -686,8 +719,22 @@ impl<'a> BinReader<'a> {
         self.pos += 1;
         Some(v)
     }
+    #[inline]
     fn str(&mut self) -> Option<String> {
         let len = self.u32()? as usize;
+        if self.pos + len > self.data.len() {
+            return None;
+        }
+        let s = std::str::from_utf8(&self.data[self.pos..self.pos + len]).ok()?.to_string();
+        self.pos += len;
+        Some(s)
+    }
+    #[inline]
+    fn vstr(&mut self) -> Option<String> {
+        let len = self.varu32()? as usize;
+        if len == 0 {
+            return Some(String::new());
+        }
         if self.pos + len > self.data.len() {
             return None;
         }
@@ -703,42 +750,107 @@ impl<'a> BinReader<'a> {
         }
         Some(out)
     }
+    #[inline]
+    fn intern_str(&mut self, table: &[String]) -> Option<String> {
+        let id = self.varu32()? as usize;
+        table.get(id).cloned()
+    }
+    #[inline]
+    fn intern_vec(&mut self, table: &[String]) -> Option<Vec<String>> {
+        let n = self.varu32()? as usize;
+        if n == 0 {
+            return Some(Vec::new());
+        }
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            let id = self.varu32()? as usize;
+            out.push(table.get(id)?.clone());
+        }
+        Some(out)
+    }
+}
+
+struct StringInterner<'a> {
+    map: HashMap<&'a str, u32>,
+    list: Vec<&'a str>,
+}
+
+impl<'a> StringInterner<'a> {
+    fn with_capacity(cap: usize) -> Self {
+        let mut map = HashMap::with_capacity(cap);
+        map.insert("", 0);
+        Self { map, list: vec![""] }
+    }
+    #[inline]
+    fn intern(&mut self, s: &'a str) -> u32 {
+        if let Some(&id) = self.map.get(s) {
+            return id;
+        }
+        let id = self.list.len() as u32;
+        self.list.push(s);
+        self.map.insert(s, id);
+        id
+    }
 }
 
 pub fn save_graph_snapshot(build_dir: &str, graph: &BuildGraph) -> Result<(), String> {
-    let mut buf = Vec::with_capacity(graph.edges.len() * 256 + 128);
+    // Intern all repeated metadata & node paths into a dense string table (KGRF v3).
+    let mut intern = StringInterner::with_capacity(graph.edges.len() * 2 + 64);
+    let mut pool_ids: Vec<(u32, u32)> = Vec::with_capacity(graph.pools.len());
+    for (k, &v) in &graph.pools {
+        pool_ids.push((intern.intern(k), v as u32));
+    }
+    let default_ids: Vec<u32> = graph.defaults.iter().map(|s| intern.intern(s)).collect();
+
+    // Pre-encode edge body into a scratch buffer while interning strings.
+    let mut body = Vec::with_capacity(graph.edges.len() * 128 + 64);
+    put_varu32(&mut body, pool_ids.len() as u32);
+    for (k_id, depth) in pool_ids {
+        put_varu32(&mut body, k_id);
+        put_varu32(&mut body, depth);
+    }
+    put_varu32(&mut body, default_ids.len() as u32);
+    for id in default_ids {
+        put_varu32(&mut body, id);
+    }
+    put_varu32(&mut body, graph.edges.len() as u32);
+    for e in &graph.edges {
+        put_varu32(&mut body, intern.intern(&e.rule));
+        for list in [&e.outputs, &e.implicit_outputs, &e.inputs, &e.implicit_inputs, &e.order_only] {
+            put_varu32(&mut body, list.len() as u32);
+            for s in list {
+                put_varu32(&mut body, intern.intern(s));
+            }
+        }
+        put_vstr(&mut body, &e.command);
+        put_vstr(&mut body, &e.description);
+        put_vstr(&mut body, &e.depfile);
+        put_varu32(&mut body, intern.intern(&e.deps_kind));
+        put_vstr(&mut body, &e.rspfile);
+        put_vstr(&mut body, &e.rspfile_content);
+        body.push(u8::from(e.restat) | (u8::from(e.generator) << 1));
+        put_varu32(&mut body, intern.intern(&e.pool));
+        put_varu32(&mut body, intern.intern(&e.dyndep));
+        put_varu32(&mut body, e.env_deps.len() as u32);
+        for s in &e.env_deps {
+            put_varu32(&mut body, intern.intern(s));
+        }
+        put_u64(&mut body, e.cmd_hash);
+    }
+
+    let table_bytes: usize = intern.list.iter().map(|s| s.len() + 2).sum();
+    let mut buf = Vec::with_capacity(40 + table_bytes + body.len());
     buf.extend_from_slice(GRAPH_MAGIC);
     put_u32(&mut buf, GRAPH_VERSION);
     put_u64(&mut buf, graph.source_hash);
     put_u64(&mut buf, graph.source_len);
     put_u64(&mut buf, graph.source_mtime_ns);
+    put_varu32(&mut buf, intern.list.len() as u32);
+    for s in &intern.list {
+        put_vstr(&mut buf, s);
+    }
+    buf.extend_from_slice(&body);
 
-    put_u32(&mut buf, graph.pools.len() as u32);
-    for (k, &v) in &graph.pools {
-        put_str(&mut buf, k);
-        put_u32(&mut buf, v as u32);
-    }
-    put_vec_str(&mut buf, &graph.defaults);
-    put_u32(&mut buf, graph.edges.len() as u32);
-    for e in &graph.edges {
-        put_str(&mut buf, &e.rule);
-        put_vec_str(&mut buf, &e.outputs);
-        put_vec_str(&mut buf, &e.implicit_outputs);
-        put_vec_str(&mut buf, &e.inputs);
-        put_vec_str(&mut buf, &e.implicit_inputs);
-        put_vec_str(&mut buf, &e.order_only);
-        put_str(&mut buf, &e.command);
-        put_str(&mut buf, &e.description);
-        put_str(&mut buf, &e.depfile);
-        put_str(&mut buf, &e.deps_kind);
-        put_str(&mut buf, &e.rspfile);
-        put_str(&mut buf, &e.rspfile_content);
-        buf.push(u8::from(e.restat) | (u8::from(e.generator) << 1));
-        put_str(&mut buf, &e.pool);
-        put_str(&mut buf, &e.dyndep);
-        put_vec_str(&mut buf, &e.env_deps);
-        put_u64(&mut buf, e.cmd_hash);
-    }
     let path = join(build_dir, ".kaon_graph");
     let tmp = format!("{path}.tmp.{}", std::process::id());
     fs::write(&tmp, &buf).map_err(|e| format!("can't write {tmp}: {e}"))?;
@@ -769,32 +881,39 @@ pub fn load_graph_snapshot(build_dir: &str, filename: &str) -> Option<BuildGraph
         return None;
     }
 
-    let pool_count = r.u32()? as usize;
+    // Decode string table once (single UTF-8 check per unique string).
+    let table_len = r.varu32()? as usize;
+    let mut table = Vec::with_capacity(table_len);
+    for _ in 0..table_len {
+        table.push(r.vstr()?);
+    }
+
+    let pool_count = r.varu32()? as usize;
     let mut pools = HashMap::with_capacity(pool_count);
     for _ in 0..pool_count {
-        pools.insert(r.str()?, r.u32()? as usize);
+        pools.insert(r.intern_str(&table)?, r.varu32()? as usize);
     }
-    let defaults = r.vec_str()?;
-    let edge_count = r.u32()? as usize;
+    let defaults = r.intern_vec(&table)?;
+    let edge_count = r.varu32()? as usize;
     let mut edges = Vec::with_capacity(edge_count);
     let mut out_to_edge = HashMap::with_capacity(edge_count * 2);
     for id in 0..edge_count {
-        let rule = r.str()?;
-        let outputs = r.vec_str()?;
-        let implicit_outputs = r.vec_str()?;
-        let inputs = r.vec_str()?;
-        let implicit_inputs = r.vec_str()?;
-        let order_only = r.vec_str()?;
-        let command = r.str()?;
-        let description = r.str()?;
-        let depfile = r.str()?;
-        let deps_kind = r.str()?;
-        let rspfile = r.str()?;
-        let rspfile_content = r.str()?;
+        let rule = r.intern_str(&table)?;
+        let outputs = r.intern_vec(&table)?;
+        let implicit_outputs = r.intern_vec(&table)?;
+        let inputs = r.intern_vec(&table)?;
+        let implicit_inputs = r.intern_vec(&table)?;
+        let order_only = r.intern_vec(&table)?;
+        let command = r.vstr()?;
+        let description = r.vstr()?;
+        let depfile = r.vstr()?;
+        let deps_kind = r.intern_str(&table)?;
+        let rspfile = r.vstr()?;
+        let rspfile_content = r.vstr()?;
         let flags = r.u8()?;
-        let pool = r.str()?;
-        let dyndep = r.str()?;
-        let env_deps = r.vec_str()?;
+        let pool = r.intern_str(&table)?;
+        let dyndep = r.intern_str(&table)?;
+        let env_deps = r.intern_vec(&table)?;
         let cmd_hash = r.u64()?;
         let e = Edge {
             id,
@@ -1007,55 +1126,106 @@ pub fn save_deps_db(build_dir: &str, db: &HashMap<String, DepsEntry>) -> Result<
 }
 
 /// Parses a GCC/Clang Makefile `.d` depfile into normalized dependency paths.
+/// Single-pass zero-copy streaming scanner (no full-file `replace()` copies).
 pub fn parse_gcc_depfile(text: &str) -> Vec<String> {
-    // Join backslash-newline continuations.
-    let joined = text.replace("\\\r\n", " ").replace("\\\n", " ");
-    let mut deps = Vec::new();
-    for line in joined.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+    let b = text.as_bytes();
+    let n = b.len();
+    let mut deps = Vec::with_capacity(32);
+    let mut tok = Vec::with_capacity(128);
+    let mut i = 0;
+    while i < n {
+        // Skip leading whitespace on a logical line (except newlines).
+        while i < n && matches!(b[i], b' ' | b'\t' | b'\r') {
+            i += 1;
+        }
+        if i >= n {
+            break;
+        }
+        if b[i] == b'\n' {
+            i += 1;
             continue;
         }
-        // Skip target before `: ` (careful not to split Windows `C:\...` drive letters).
-        let rhs = {
-            let b = trimmed.as_bytes();
-            let mut split_at = None;
-            let mut i = 0;
-            while i < b.len() {
-                if b[i] == b'\\' && i + 1 < b.len() {
+        // Skip comment lines (logical, respecting line continuations).
+        if b[i] == b'#' {
+            let nl = crate::simd::find_byte(&b[i..], b'\n');
+            i += nl + usize::from(i + nl < n);
+            continue;
+        }
+        // Scan for target delimiter `:` followed by whitespace/newline/EOF (preserving Windows `C:\...`).
+        let line_start = i;
+        let mut rhs_start = line_start;
+        let mut j = line_start;
+        while j < n && b[j] != b'\n' {
+            if b[j] == b'\\' && j + 1 < n {
+                if b[j + 1] == b'\n' {
+                    j += 2;
+                    continue;
+                } else if b[j + 1] == b'\r' && j + 2 < n && b[j + 2] == b'\n' {
+                    j += 3;
+                    continue;
+                }
+                j += 2;
+                continue;
+            }
+            if b[j] == b':' {
+                let next = b.get(j + 1).copied();
+                let is_delim = match next {
+                    None => true,
+                    Some(c) if c.is_ascii_whitespace() => true,
+                    Some(b'\\') => matches!(b.get(j + 2), Some(b'\n')) || matches!((b.get(j + 2), b.get(j + 3)), (Some(b'\r'), Some(b'\n'))),
+                    _ => false,
+                };
+                if is_delim {
+                    rhs_start = j + 1;
+                    break;
+                }
+            }
+            j += 1;
+        }
+        i = rhs_start;
+        // Tokenize all dependencies on this logical line (joining `\r\n` / `\n` continuations inline).
+        while i < n {
+            // Skip horizontal whitespace and line continuations.
+            loop {
+                while i < n && matches!(b[i], b' ' | b'\t' | b'\r') {
+                    i += 1;
+                }
+                if i + 1 < n && b[i] == b'\\' && b[i + 1] == b'\n' {
                     i += 2;
                     continue;
                 }
-                if b[i] == b':' && (i + 1 == b.len() || b[i + 1].is_ascii_whitespace()) {
-                    split_at = Some(i + 1);
-                    break;
+                if i + 2 < n && b[i] == b'\\' && b[i + 1] == b'\r' && b[i + 2] == b'\n' {
+                    i += 3;
+                    continue;
                 }
-                i += 1;
-            }
-            match split_at {
-                Some(idx) => &trimmed[idx..],
-                None => trimmed,
-            }
-        };
-        let b = rhs.as_bytes();
-        let mut i = 0;
-        while i < b.len() {
-            while i < b.len() && b[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i >= b.len() {
                 break;
             }
-            let mut tok = Vec::new();
-            while i < b.len() && !b[i].is_ascii_whitespace() {
-                if matches!(&b[i..], [b'\\', b' ' | b'#', ..] | [b'$', b'$', ..]) {
+            if i >= n || b[i] == b'\n' {
+                if i < n {
+                    i += 1;
+                }
+                break;
+            }
+            tok.clear();
+            while i < n && !b[i].is_ascii_whitespace() {
+                if b[i] == b'\\' && i + 1 < n {
+                    if b[i + 1] == b'\n' || (b[i + 1] == b'\r' && i + 2 < n && b[i + 2] == b'\n') {
+                        break;
+                    }
+                    if matches!(b[i + 1], b' ' | b'#') {
+                        i += 1;
+                    }
+                } else if b[i] == b'$' && i + 1 < n && b[i + 1] == b'$' {
                     i += 1;
                 }
                 tok.push(b[i]);
                 i += 1;
             }
             if !tok.is_empty() {
-                deps.push(normalize(&slashes(&String::from_utf8_lossy(&tok))));
+                let s = std::str::from_utf8(&tok)
+                    .map(|s| normalize(&slashes(s)))
+                    .unwrap_or_else(|_| normalize(&slashes(&String::from_utf8_lossy(&tok))));
+                deps.push(s);
             }
         }
     }
@@ -1094,13 +1264,71 @@ fn parse_msvc_includes(stdout: &str) -> (Vec<String>, String) {
 // Parallel Batch Pre-Stat & OS Memory Pressure Check
 // ---------------------------------------------------------------------------
 
+/// Directory-batched parallel pre-stat across all graph nodes.
+/// Groups paths by parent directory so directories with >= 4 queried files use a single
+/// `fs::read_dir()` sweep (Win32 `FindFirstFileExW` returns mtimes inline without per-file
+/// `GetFileAttributesExW` syscalls), falling back to `stat_mtime()` for symlinks or sparse dirs.
 pub fn parallel_prestat(build_dir: &str, paths: &[String]) -> HashMap<String, Option<u64>> {
     if paths.len() < 32 {
         return paths.iter().map(|p| (p.clone(), stat_mtime(build_dir, p))).collect();
     }
-    crate::cas::parallel_map_bounded(paths, |p| (p.clone(), stat_mtime(build_dir, p)))
-        .into_iter()
-        .collect()
+    // Group indices by resolved parent directory.
+    let mut by_dir: HashMap<String, Vec<usize>> = HashMap::with_capacity(paths.len() / 8 + 4);
+    for (idx, p) in paths.iter().enumerate() {
+        let full = if Path::new(p).is_absolute() {
+            p.clone()
+        } else {
+            join(build_dir, p)
+        };
+        let parent = dirname(&full).to_string();
+        by_dir.entry(parent).or_default().push(idx);
+    }
+    let groups: Vec<(String, Vec<usize>)> = by_dir.into_iter().collect();
+    let batches = crate::cas::parallel_map_bounded(&groups, |(dir, indices)| {
+        let mut out = Vec::with_capacity(indices.len());
+        if indices.len() >= 4 {
+            let read_path = if dir.is_empty() { "." } else { dir.as_str() };
+            if let Ok(rd) = fs::read_dir(read_path) {
+                let mut dir_mtimes: HashMap<String, Option<u64>> = HashMap::with_capacity(indices.len() * 2);
+                for entry in rd.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let key = if WINDOWS { name.to_ascii_lowercase() } else { name };
+                    // Symlinks need stat_mtime() to follow target mtime accurately.
+                    let is_link = entry.file_type().map(|ft| ft.is_symlink()).unwrap_or(true);
+                    let mt = if is_link {
+                        None
+                    } else {
+                        entry.metadata().ok().map(|m| mtime_ns_of(&m))
+                    };
+                    dir_mtimes.insert(key, mt);
+                }
+                for &idx in indices {
+                    let p = &paths[idx];
+                    let base = crate::util::basename(p);
+                    let key = if WINDOWS { base.to_ascii_lowercase() } else { base.to_string() };
+                    let mt = match dir_mtimes.get(&key) {
+                        Some(Some(m)) => Some(*m),
+                        Some(None) => stat_mtime(build_dir, p),
+                        None => None,
+                    };
+                    out.push((p.clone(), mt));
+                }
+                return out;
+            }
+        }
+        for &idx in indices {
+            let p = &paths[idx];
+            out.push((p.clone(), stat_mtime(build_dir, p)));
+        }
+        out
+    });
+    let mut result = HashMap::with_capacity(paths.len());
+    for batch in batches {
+        for (k, v) in batch {
+            result.insert(k, v);
+        }
+    }
+    result
 }
 
 fn stat_batch(build_dir: &str, paths: &[String]) -> HashMap<String, Option<u64>> {
@@ -2607,9 +2835,13 @@ impl TimingStore {
     }
 
     /// Computes bottom-up critical-path priority weights (ms) for every edge in `graph`,
-    /// so the longest remaining dependency chains launch first.
+    /// Exact O(V + E) single-pass reverse-topological critical-path weights so the longest
+    /// remaining dependency chains launch first (exact for arbitrarily deep DAGs).
     pub fn critical_path_weights(&self, graph: &BuildGraph) -> Vec<u64> {
         let n = graph.edges.len();
+        if n == 0 {
+            return Vec::new();
+        }
         let mut own = vec![10u64; n];
         for (i, e) in graph.edges.iter().enumerate() {
             if let Some(out) = e.outputs.first() {
@@ -2618,25 +2850,47 @@ impl TimingStore {
                 }
             }
         }
-        let mut cp = own.clone();
-        // Propagate bottom-up over edges (up to 16 relaxations for DAGs).
-        for _ in 0..16 {
-            let mut changed = false;
-            for (i, e) in graph.edges.iter().enumerate() {
-                let w_i = cp[i];
-                for inp in e.all_inputs() {
-                    if let Some(&pred) = graph.out_to_edge.get(inp) {
-                        let cand = own[pred].saturating_add(w_i);
-                        if cand > cp[pred] {
-                            cp[pred] = cand;
-                            changed = true;
-                        }
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut indeg = vec![0usize; n];
+        for (i, e) in graph.edges.iter().enumerate() {
+            for inp in e.all_inputs() {
+                if let Some(&p) = graph.out_to_edge.get(inp) {
+                    if p != i {
+                        preds[i].push(p);
+                        succs[p].push(i);
+                        indeg[i] += 1;
                     }
                 }
             }
-            if !changed {
-                break;
+        }
+        // Kahn's topological sort
+        let mut q = std::collections::VecDeque::with_capacity(n);
+        for (i, &d) in indeg.iter().enumerate() {
+            if d == 0 {
+                q.push_back(i);
             }
+        }
+        let mut topo = Vec::with_capacity(n);
+        while let Some(u) = q.pop_front() {
+            topo.push(u);
+            for &v in &succs[u] {
+                indeg[v] -= 1;
+                if indeg[v] == 0 {
+                    q.push_back(v);
+                }
+            }
+        }
+        // Single reverse-topological DP pass: cp[u] = own[u] + max(cp[v] for v in succs[u])
+        let mut cp = own.clone();
+        for &u in topo.iter().rev() {
+            let mut max_succ = 0u64;
+            for &v in &succs[u] {
+                if cp[v] > max_succ {
+                    max_succ = cp[v];
+                }
+            }
+            cp[u] = own[u].saturating_add(max_succ);
         }
         cp
     }
@@ -2985,6 +3239,52 @@ default obj/a.o
         // Second build should be a no-op.
         let code2 = run_build(&dir, &[]).unwrap();
         assert_eq!(code2, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kgrf_v3_interned_snapshot_and_deep_exact_cpm() {
+        let dir = slashes(&std::env::temp_dir().join(format!("kaon-kgrf-v3-{}", std::process::id())).to_string_lossy());
+        let _ = fs::remove_dir_all(&dir);
+        mkdir(&dir).unwrap();
+
+        // Build a 25-deep linear chain to prove exact O(V+E) critical_path_weights (> 16 depth).
+        let mut ninja = String::from("pool link_pool\n  depth = 2\nrule cc\n  command = clang -c $in -o $out\n  deps = gcc\n  depfile = $out.d\n");
+        for i in 0..25 {
+            if i == 0 {
+                ninja.push_str("build n0.o: cc src0.c\n  pool = link_pool\n");
+            } else {
+                ninja.push_str(&format!("build n{i}.o: cc n{}.o\n", i - 1));
+            }
+        }
+        ninja.push_str("default n24.o\n");
+        fs::write(join(&dir, "build.shuriken"), &ninja).unwrap();
+
+        let g = parse_build_file(&dir, "build.shuriken").unwrap();
+        assert_eq!(g.edges.len(), 25);
+        save_graph_snapshot(&dir, &g).unwrap();
+        let g2 = load_graph_snapshot(&dir, "build.shuriken").expect("KGRF v3 snapshot hit");
+        assert_eq!(g2.edges.len(), 25);
+        assert_eq!(g2.pools.get("link_pool"), Some(&2));
+        assert_eq!(g2.defaults, vec!["n24.o".to_string()]);
+        assert_eq!(g2.edges[0].pool, "link_pool");
+        assert_eq!(g2.edges[0].deps_kind, "gcc");
+
+        // Exact O(V+E) critical path weights across depth 25 (each 10ms -> root must be 250ms).
+        let mut ts = TimingStore::default();
+        for i in 0..25 {
+            ts.record(&format!("n{i}.o"), 10, 4);
+        }
+        let weights = ts.critical_path_weights(&g2);
+        assert_eq!(weights[0], 250);
+        assert_eq!(weights[24], 10);
+
+        // Truncated KGRF v3 snapshot must fail safely without panicking.
+        let snap = join(&dir, ".kaon_graph");
+        let raw = fs::read(&snap).unwrap();
+        fs::write(&snap, &raw[..raw.len() / 2]).unwrap();
+        assert!(load_graph_snapshot(&dir, "build.shuriken").is_none());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
