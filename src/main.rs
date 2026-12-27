@@ -1,5 +1,8 @@
 //! Kaon: configures projects with `kaon.build` or `meson.build` files, and builds them with Shuriken.
 
+#[macro_use]
+extern crate substrate_json;
+
 mod backend;
 mod cas;
 mod clang_sema;
@@ -22,6 +25,7 @@ mod machine_file;
 mod options;
 mod parse;
 mod profile;
+mod progress;
 mod project;
 mod refactor;
 mod runner;

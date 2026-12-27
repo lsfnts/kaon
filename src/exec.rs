@@ -1924,6 +1924,7 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
     ));
     let stop_flag = Arc::new(AtomicBool::new(false));
     let is_tty = std::io::stdout().is_terminal();
+    let progress = crate::progress::ProgressTracker::new(runnable_total, is_tty && !opt.verbose);
     let num_workers = opt.jobs.max(1).min(runnable_total.max(1));
     let next_tid = AtomicUsize::new(1);
 
@@ -1937,6 +1938,7 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
             let locally_dirty = &locally_dirty;
             let cas = &cas;
             let lithify = lithify.as_ref();
+            let progress = &progress;
 
             s.spawn(move || {
                 let (lock, cvar) = &*shared;
@@ -2010,6 +2012,8 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
                         continue;
                     }
 
+                    progress.inc_active();
+
                     // Check if all dirty prerequisites were pruned by content-hashed early cutoff.
                     let step_start = now_ns();
                     let old_entries: Option<Vec<(String, LogEntry)>> = {
@@ -2029,25 +2033,31 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
                         })
                     };
                     if let Some(mut entries) = old_entries {
-                        let mut st = lock.lock().unwrap();
-                        // The inputs were made again, but are the same: it is up to date with them.
-                        for (o, e) in &mut entries {
-                            e.mtime_ns = step_start;
-                            st.log.insert(o.clone(), e.clone());
-                        }
-                        if let Some(j) = &mut st.journal {
-                            let _ = j.finished(&entries, None);
-                        }
-                        st.running -= 1;
-                        st.completed += 1;
-                        st.cutoff_pruned += 1;
-                        if !edge.pool.is_empty() {
-                            if let Some(c) = st.active_pools.get_mut(&edge.pool) {
-                                *c = c.saturating_sub(1);
+                        {
+                            let mut st = lock.lock().unwrap();
+                            // The inputs were made again, but are the same: it is up to date with them.
+                            for (o, e) in &mut entries {
+                                e.mtime_ns = step_start;
+                                st.log.insert(o.clone(), e.clone());
                             }
+                            if let Some(j) = &mut st.journal {
+                                let _ = j.finished(&entries, None);
+                            }
+                            st.running -= 1;
+                            st.completed += 1;
+                            st.cutoff_pruned += 1;
+                            if !edge.pool.is_empty() {
+                                if let Some(c) = st.active_pools.get_mut(&edge.pool) {
+                                    *c = c.saturating_sub(1);
+                                }
+                            }
+                            st.unlock(eid, dependents, crit_weight, locally_dirty, true);
+                            cvar.notify_all();
                         }
-                        st.unlock(eid, dependents, crit_weight, locally_dirty, true);
-                        cvar.notify_all();
+                        progress.dec_active();
+                        progress.record(false, true, false);
+                        let label = if edge.description.is_empty() { edge.rule.as_str() } else { edge.description.as_str() };
+                        progress.maybe_paint(label);
                         continue;
                     }
 
@@ -2192,21 +2202,6 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
                     } else {
                         ""
                     };
-                    if is_tty && clean_stdout.is_empty() && stderr.is_empty() && code == 0 && !opt.verbose {
-                        print!("\r\x1b[2K[{step_num}/{runnable_total}] {label}{tag}");
-                        let _ = std::io::stdout().flush();
-                    } else {
-                        if is_tty {
-                            print!("\r\x1b[2K");
-                        }
-                        println!("[{step_num}/{runnable_total}] {label}{tag}");
-                    }
-                    if !clean_stdout.is_empty() {
-                        print!("{clean_stdout}");
-                    }
-                    if !stderr.is_empty() {
-                        eprint!("{stderr}");
-                    }
 
                     if opt.trace_file.is_some() {
                         st.traces.push(TraceEvent {
@@ -2221,7 +2216,6 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
 
                     if code != 0 {
                         st.failures += 1;
-                        eprintln!("{} command failed (exit {code}): {}", paint("FAILED:", 31), edge.outputs.join(" "));
                         if opt.keep_going > 0 && st.failures >= opt.keep_going {
                             stop_flag.store(true, AtomOrd::Relaxed);
                         }
@@ -2238,14 +2232,32 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
                         st.unlock(eid, dependents, crit_weight, locally_dirty, unchanged);
                     }
                     cvar.notify_all();
+                    drop(st);
+
+                    // All progress and terminal I/O happens OUTSIDE the scheduler mutex.
+                    progress.dec_active();
+                    progress.record(cas_hit, lithify_hit, code != 0);
+                    if is_tty && clean_stdout.is_empty() && stderr.is_empty() && code == 0 && !opt.verbose {
+                        progress.maybe_paint(label);
+                    } else {
+                        progress.clear_line();
+                        println!("[{step_num}/{runnable_total}] {label}{tag}");
+                        if !clean_stdout.is_empty() {
+                            print!("{clean_stdout}");
+                        }
+                        if !stderr.is_empty() {
+                            eprint!("{stderr}");
+                        }
+                        if code != 0 {
+                            eprintln!("{} command failed (exit {code}): {}", paint("FAILED:", 31), edge.outputs.join(" "));
+                        }
+                    }
                 }
             });
         }
     });
 
-    if is_tty {
-        println!();
-    }
+    progress.finish();
 
     if let Some(ref l) = lithify {
         l.flush_stats();

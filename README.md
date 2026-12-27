@@ -206,6 +206,7 @@ give the project the files of both, set it up with the same options, and run `to
 | File | |
 |---|---|
 | `src/project.rs` | finds the build folder for a command given in the project's folder |
+| `src/progress.rs` | zero-overhead, 4 Hz rate-limited TTY & OSC 9;4 progress tracker (`KAON_NO_PROGRESS=1` to disable) |
 | `src/versions.rs` | `--rev` and `--save`: programs of other versions, to compare with |
 | `src/profile.rs` | build profiles: the built-in ones, and what those of a project start from |
 | `src/parse.rs` | the language: words, expressions, statements |

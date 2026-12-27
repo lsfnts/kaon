@@ -351,12 +351,15 @@ pub fn test(args: &[String]) -> Result<u8, String> {
     let log = Mutex::new(String::new());
     let records: Mutex<Vec<(String, Outcome, i32, f64, String)>> = Mutex::new(Vec::new());
     let run_start = Instant::now();
+    let progress = crate::progress::ProgressTracker::new(total, std::io::IsTerminal::is_terminal(&std::io::stdout()) && !verbose && !as_json);
 
     let one = |t: &TestCase| {
         if failfast && stop.load(Ordering::Relaxed) {
             return;
         }
+        progress.inc_active();
         let (outcome, code, out, time) = run_test(t, &env, &wrapper, effective_factor);
+        progress.dec_active();
         let (text, color) = match outcome {
             Outcome::Ok => ("OK", 32),
             Outcome::Fail => ("FAIL", 31),
@@ -374,11 +377,17 @@ pub fn test(args: &[String]) -> Result<u8, String> {
         records.lock().unwrap().push((t.name.clone(), outcome, code, time.as_secs_f64(), out.clone()));
         let mut log = log.lock().unwrap();
         *log += &format!("{line}\n$ {}\n{out}\n", t.cmd.join(" "));
+        progress.record(false, false, bad);
         if !as_json {
-            println!("{}", line.replacen(text, &paint(text, color), 1));
-            if verbose || errors && bad {
-                print!("{out}");
-                let _ = std::io::stdout().flush();
+            if progress.is_enabled() && !bad && !verbose {
+                progress.maybe_paint(&t.name);
+            } else {
+                progress.clear_line();
+                println!("{}", line.replacen(text, &paint(text, color), 1));
+                if verbose || errors && bad {
+                    print!("{out}");
+                    let _ = std::io::stdout().flush();
+                }
             }
         }
         if bad {
@@ -410,6 +419,7 @@ pub fn test(args: &[String]) -> Result<u8, String> {
             one(t);
         }
     }
+    progress.finish();
 
     let log_file = join(&build, "kaon-private/testlog.txt");
     std::fs::write(&log_file, log.into_inner().unwrap()).map_err(|e| format!("can't write {log_file}: {e}"))?;

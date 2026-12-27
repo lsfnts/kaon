@@ -409,6 +409,10 @@ impl CppWorkspaceIndex {
             .min(16);
 
         let mut results: Vec<(String, FileIndex)> = Vec::with_capacity(to_index.len());
+        let progress = crate::progress::ProgressTracker::new(
+            to_index.len(),
+            std::io::IsTerminal::is_terminal(&std::io::stdout()) && to_index.len() >= 32,
+        );
         if to_index.len() <= 8 || threads <= 1 {
             for (f, text, h) in &to_index {
                 let mut fi = index_cpp_text(f, text, inc_dirs, root);
@@ -418,17 +422,22 @@ impl CppWorkspaceIndex {
         } else {
             let chunk_size = (to_index.len() + threads - 1) / threads.max(1);
             let chunks: Vec<&[(String, String, u64)]> = to_index.chunks(chunk_size.max(1)).collect();
+            let prog = &progress;
             let partial: Vec<Vec<(String, FileIndex)>> = std::thread::scope(|s| {
                 let handles: Vec<_> = chunks
                     .into_iter()
                     .map(|ch| {
                         s.spawn(move || {
+                            prog.inc_active();
                             let mut local = Vec::with_capacity(ch.len());
                             for (f, text, h) in ch {
                                 let mut fi = index_cpp_text(f, text, inc_dirs, root);
                                 fi.content_hash = *h;
                                 local.push((f.clone(), fi));
+                                prog.record(false, false, false);
+                                prog.maybe_paint(f);
                             }
+                            prog.dec_active();
                             local
                         })
                     })
@@ -439,6 +448,7 @@ impl CppWorkspaceIndex {
                 results.extend(part);
             }
         }
+        progress.finish();
 
         for (f, idx) in results {
             self.files.insert(f, idx);
