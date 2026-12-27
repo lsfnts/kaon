@@ -48,75 +48,84 @@ use util::*;
 const USAGE: &str = "\
 usage: kaon [OPTION=VALUE...] [profile=NAME] [-j N] [-v] [-c] [TARGET...]
 
-From the folder of a project, this builds it. The build folder is build/default, or one named after the options, and is
-set up when needed. Options are not remembered: keep those you always want in custom.ini, and sets of them in
-profiles/NAME.ini. The commands below that work on a build folder take OPTION=VALUE as well, to say which one.
+From a project folder, this configures (into build/default or an option-named folder) and builds in-process.
+Options are not remembered: keep defaults in custom.ini and named sets in profiles/NAME.ini. Build-folder
+commands below also accept OPTION=VALUE to select which build folder they operate on.
 
-  kaon                          build with the usual options
-  kaon profile=release          the same with a set of options, in a folder of its own
-  kaon unity=on                 with another option, also in its own folder
-  kaon -c profile=release       remove what that built
-  kaon test profile=sanitize    build it, and run its tests
-  kaon profiles                 list the profiles
-  kaon configure                list the options
+Quick start:
+  kaon                          build with default options
+  kaon profile=release          build with a named profile in its own folder
+  kaon unity=on                 build with an option override in its own folder
+  kaon -c profile=release       clean that build
+  kaon test profile=sanitize    build and run tests
+  kaon profiles                 list built-in and project profiles
+  kaon configure                list project and built-in options
 
-To compare with other versions, for example in benchmarks:
-  kaon --save before            build, and keep a copy of the programs in build/saved/before. With a / it is a path
-  kaon --rev HEAD~3             build that commit, and keep its programs in build/saved/COMMIT, or where --save says.
-                                The checkout stays as it is. Options, profiles and targets work as usual
-  kaon test --rev HEAD~3        run the tests of that commit
+Compare across commits (e.g. benchmarks):
+  kaon --save before            build and copy outputs to build/saved/before (or any path with /)
+  kaon --rev HEAD~3             build another commit without touching your checkout
+  kaon test --rev HEAD~3        run tests from another commit
 
-With build folders of your own:
-       kaon setup [options] BUILD_FOLDER [SOURCE_FOLDER]
-       kaon compile [-C BUILD_FOLDER] [-j N] [-v] [--cas] [--mem-limit MB] [--trace FILE] [--save NAME] [-t TOOL] [TARGET...]
-       kaon test [-C BUILD_FOLDER] [--affected] [--since REF] [options] [TEST...]
-       kaon configure [BUILD_FOLDER] [-Doption=value...]
-       kaon introspect [-C BUILD_FOLDER] [--targets|--buildoptions|--tests|--benchmarks|--projectinfo|--dependencies|--compilers|--buildsystem-files|--all]
-       kaon graph [-C BUILD_FOLDER] [--format dot|mermaid|json] [--target NAME]
-       kaon analyze [-C BUILD_FOLDER] [--json]
-       kaon diff BUILD_A BUILD_B [--json]
-       kaon doctor [-C BUILD_FOLDER] [--strict] [--hygiene] [--repro] [--json]
-       kaon clean [-C BUILD_FOLDER] [--dry-run]
-       kaon watch [-C BUILD_FOLDER] [--test] [--affected] [--poll] [--interval MS] [--once]
-       kaon ide [-C BUILD_FOLDER]
-       kaon fmt [--check] [--build-only] [--no-sort-includes] [FILE_OR_DIR...]
-       kaon cache [stats [--json] | explain CMD... | gc | clear | -- CMD...]
-       kaon lsif [SOURCE_DIR] [-o dump.lsif | --stdout]
-       kaon lsp [--listen HOST:PORT | --connect HOST:PORT | --daemon [--port PORT]]
-       kaon index [SOURCE_DIR] [--stats] [--no-persist] [--json]
-       kaon query <symbols|defs|refs|includers|modules> [ARG] [SOURCE_DIR] [--json]
-       kaon refactor rename <OLD> <NEW> [SOURCE_DIR] [--apply]
-       kaon lint [FILE_OR_DIR...] [--json]
-       kaon modularize [SOURCE_DIR] [--json]
-       kaon inspect <FILE> [--json]
-       kaon command [FILE | --configs | --switch NAME] [SOURCE_DIR] [--json]
-       kaon scan [SOURCE_DIR] [--json]
-       kaon toolchain <xclang --target TRIPLE [options] | info [--json]>
+Build, test & watch:
+  kaon setup [options] BUILD_FOLDER [SOURCE_FOLDER]
+  kaon compile [-C BUILD_FOLDER] [-j N] [-v] [--cas] [--mem-limit MB] [--trace FILE] [--save NAME] [-t TOOL] [TARGET...]
+  kaon test [-C BUILD_FOLDER] [--affected] [--since REF] [options] [TEST...]
+  kaon configure [BUILD_FOLDER] [-Doption=value...]
+  kaon clean [-C BUILD_FOLDER] [--dry-run]
+  kaon watch [-C BUILD_FOLDER] [--test] [--affected] [--poll] [--interval MS] [--once]
+  kaon ide [-C BUILD_FOLDER]    sync compile_commands.json & rust-project.json to project root
+
+Build graph & diagnostics:
+  kaon introspect [-C BUILD_FOLDER] [--targets|--buildoptions|--tests|--benchmarks|--projectinfo|--dependencies|--compilers|--buildsystem-files|--all]
+  kaon graph [-C BUILD_FOLDER] [--format dot|mermaid|json] [--target NAME]
+  kaon analyze [-C BUILD_FOLDER] [--json]
+  kaon diff BUILD_A BUILD_B [--json]
+  kaon doctor [-C BUILD_FOLDER] [--strict] [--hygiene] [--repro] [--json]
+
+C++ intelligence, architecture & refactoring:
+  kaon index [SOURCE_DIR] [--stats] [--no-persist] [--json]
+  kaon query <symbols|references|callgraph|includers|modules|search> [ARG] [SOURCE_DIR] [--json]
+  kaon inspect <KIND> [FILE|DIR] [LINE:COL] [--workspace DIR]
+      kinds: architecture, critical-path, hotpath, layout, includes, time, remarks, analyze,
+             sema, macros, tidy, p1689, hover, symbols, references, tokens, inlay, links, modules, api-diff
+  kaon refactor <rename OLD NEW | extract-var|extract-fn|inline-var|gen-def|pragma-once|implement-overrides|deducing-this|range-for> ... [--apply]
+  kaon lint [FILE_OR_DIR...] [--json]
+  kaon modularize HEADER [--module NAME] [--apply]
+  kaon command [FILE | --configs | --switch NAME] [SOURCE_DIR] [--json]
+  kaon scan [SOURCE_DIR] [--json]
+  kaon lsif [SOURCE_DIR] [-o dump.lsif | --stdout]
+  kaon lsp [--listen HOST:PORT | --connect HOST:PORT | --daemon [--port PORT]]
+
+Formatting, cache, benchmark & toolchains:
+  kaon fmt [--check] [--build-only] [--no-sort-includes] [FILE_OR_DIR...]
+  kaon cache [stats [--json] | explain CMD... | gc | clear | -- CMD...]
+  kaon bench [--json]           run live SIMD, FastCDC, KCAS v3, TrigramIndex & Tarjan SCC benchmarks
+  kaon toolchain <xclang --target TRIPLE [options] | info [--json]>
 
 setup options:
-  -Doption=value         set an option of the project, or a built-in one
-  --buildtype TYPE       the same as -Dbuildtype=TYPE
-  --profile NAME         a set of options, see `kaon profiles`. Those given with -D count more
+  -Doption=value         set a project or built-in option
+  --buildtype TYPE       same as -Dbuildtype=TYPE
+  --profile NAME         apply a profile (see `kaon profiles`; -D overrides it)
   --native-file FILE     compilers and options for this machine
   --cross-file FILE      compilers and options for another machine
-  --wipe                 forget the earlier options and results of checks
-  --clearcache           forget the earlier results of checks
+  --wipe                 forget earlier options and probe results
+  --clearcache           forget earlier probe results
 
 test options:
-  --suite NAME           only tests of this suite (repeatable)
-  --no-suite NAME        no tests of this suite (repeatable)
+  --suite NAME           only tests in this suite (repeatable)
+  --no-suite NAME        exclude tests in this suite (repeatable)
   --setup NAME           apply a test setup registered with add_test_setup()
   --benchmark            run benchmarks instead of unit tests
-  --list                 list the tests instead of running them
+  --list                 list tests without running them
   --no-rebuild           don't build first
   --failfast, -x         stop on first failure
   --repeat N             run each test N times
   --junit FILE           write a JUnit XML test report
   --json                 print machine-readable JSON results
-  -j N                   how many tests run at the same time
-  -t FACTOR              multiply the time limits, 0 for no limit
-  -v                     show what the tests print
-  --print-errorlogs      show what failed tests print
+  -j N                   number of tests to run in parallel
+  -t FACTOR              multiply test timeouts (0 for no limit)
+  -v                     show test output
+  --print-errorlogs      show output of failed tests
 ";
 
 pub fn paint(s: &str, color: u8) -> String {
@@ -140,7 +149,7 @@ fn main() -> ExitCode {
 
 fn dispatch(args: &[String]) -> Result<u8, String> {
     // These don't work on a build folder that could be found here.
-    let others = ["setup", "diff", "fmt", "cache", "lsif", "lsp", "index", "query", "refactor", "lint", "modularize", "inspect", "command", "scan", "toolchain", "profiles", "regenerate", "exec", "copy", "--version", "-V", "--help", "-h", "help"];
+    let others = ["setup", "diff", "fmt", "cache", "bench", "lsif", "lsp", "index", "query", "refactor", "lint", "modularize", "inspect", "command", "scan", "toolchain", "profiles", "regenerate", "exec", "copy", "--version", "-V", "--help", "-h", "help"];
     if args.first().is_some_and(|a| others.contains(&a.as_str())) {
         return command(args);
     }
