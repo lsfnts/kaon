@@ -218,7 +218,37 @@ impl Options {
             "Kind of link-time optimization. The default is thin with xclang, full with others",
         );
         add("b_target", (OptKind::Str, text("")), "What to build for with xclang, such as aarch64-unknown-linux-musl");
+        add(
+            "b_stdlib",
+            (combo(&["default", "platform"]), text("default")),
+            "C++ standard library: default (the compiler's own) or platform (the system's)",
+        );
         add("b_symbols", flag(false), "Debug symbols in files of their own: GSYM, and for macOS also dSYM");
+        add(
+            "b_pgo",
+            (combo(&["off", "generate", "use", "auto"]), text("off")),
+            "Profile-guided optimization (Clang and Rust)",
+        );
+        add(
+            "b_pgo_dir",
+            (OptKind::Str, text("")),
+            "Folder for PGO profiles (defaults to a sibling folder named after the target)",
+        );
+        add(
+            "b_runtimes",
+            (combo(&["prebuilt", "source"]), text("prebuilt")),
+            "C++ runtime libraries: prebuilt or built from xclang's source",
+        );
+        add(
+            "b_libcxx_hardening",
+            (combo(&["none", "fast", "extensive", "debug"]), text("none")),
+            "libc++ hardening mode when b_runtimes=source",
+        );
+        add(
+            "b_libcxx_abi",
+            (combo(&["default", "unstable"]), text("default")),
+            "libc++ ABI version when b_runtimes=source",
+        );
         add("b_ndebug", (combo(&["true", "false", "if-release"]), text("false")), "Disable asserts");
         add("b_pie", flag(false), "Position-independent executables");
         add("b_staticpic", flag(true), "Position-independent static libraries");

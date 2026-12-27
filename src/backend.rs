@@ -213,6 +213,8 @@ pub struct Backend<'a> {
     module_sources: Vec<String>,
     /// For targets that import modules of the C++ library, the names and objects of these.
     std_objects: HashMap<*const Target, Vec<(String, String)>>,
+    /// Built-from-source libc++/libc++abi/libunwind (and MSan runtime) when `b_runtimes=source` or `b_sanitize=memory`.
+    built_runtime: Option<crate::runtimes::BuiltRuntime>,
 }
 
 /// Longer commands go through a response file.
@@ -235,7 +237,30 @@ pub fn write(i: &Interp, kaon: &str) -> R<()> {
         outputs: HashSet::new(),
         module_sources: vec![],
         std_objects: HashMap::new(),
+        built_runtime: None,
     };
+    let has_msan = i.opts.list("b_sanitize").iter().any(|s| s.split(',').any(|x| x.trim() == "memory"));
+    if (i.opts.text("b_runtimes") == "source" || has_msan)
+        && let Some(c) = i.compilers.get("cpp").or_else(|| i.compilers.get("objcpp")).or_else(|| i.compilers.values().next())
+        && c.xclang()
+    {
+        let bin_path = which(&c.link_cmd[0]).unwrap_or_default();
+        let tree = dirname(dirname(&bin_path)).to_string();
+        let target = crate::runtimes::target_of(c);
+        let spec = crate::runtimes::RuntimeSpec {
+            tree,
+            target,
+            system: i.machine.system.clone(),
+            cpu_family: i.machine.cpu_family.clone(),
+            stamp: c.stamp().to_string(),
+            hardening: i.opts.text("b_libcxx_hardening"),
+            abi_unstable: i.opts.text("b_libcxx_abi") == "unstable",
+            exceptions: i.opts.text("cpp_eh") != "none",
+            rtti: i.opts.text("cpp_rtti") == "true",
+            msan: has_msan,
+        };
+        b.built_runtime = Some(crate::runtimes::ensure_runtime(&spec)?);
+    }
     b.compile_db.push('[');
     b.rules(kaon)?;
     b.rust_rules();
@@ -442,21 +467,52 @@ impl Backend<'_> {
     /// Compiles a module of the C++ library, `std` or `std.compat`, once for all targets with the same settings: Clang
     /// refuses modules that were made with others. Returns the module and its object.
     fn std_module(&mut self, t: &Target, c: &Compiler, name: &str) -> R<(String, String)> {
-        let Some(manifest) = c.module_manifest() else {
+        let rt_manifest = if !self.for_build(t) {
+            self.built_runtime.as_ref().and_then(|r| r.modules_manifest.clone())
+        } else {
+            None
+        };
+        let Some(manifest) = rt_manifest.or_else(|| c.module_manifest()) else {
             bail!("`{}` imports `{name}`, but the C++ library of {} has no modules that Kaon knows", t.name, c.link_cmd[0]);
         };
         let about: Json = json::from_str(&read(&manifest)?).map_err(|e| format!("{manifest}: {e}"))?;
         let dir = dirname(&manifest);
-        let mut modules = about["modules"].as_array().into_iter().flatten();
-        let Some(module) = modules.find(|m| m["logical-name"].as_str() == Some(name)) else {
-            bail!("`{}` imports `{name}`, which {manifest} doesn't have", t.name);
+        let is_ms_stl = about["library"].as_str() == Some("microsoft/STL");
+        let (src, extra_includes): (String, Vec<String>) = if is_ms_stl {
+            let wanted = format!("{name}.ixx");
+            let entry = about["module-sources"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str())
+                .find(|s| *s == wanted || stem(s) == name);
+            let Some(rel) = entry else {
+                bail!("`{}` imports `{name}`, which {manifest} doesn't have", t.name);
+            };
+            (normalize(&join(dir, rel)), vec![])
+        } else {
+            let mut modules = about["modules"].as_array().into_iter().flatten();
+            let Some(module) = modules.find(|m| m["logical-name"].as_str() == Some(name)) else {
+                bail!("`{}` imports `{name}`, which {manifest} doesn't have", t.name);
+            };
+            let src = normalize(&join(dir, module["source-path"].as_str().unwrap_or_default()));
+            let incs = module["local-arguments"]["system-include-directories"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|d| d.as_str())
+                .map(|d| normalize(&join(dir, d)))
+                .collect();
+            (src, incs)
         };
-        let src = normalize(&join(dir, module["source-path"].as_str().unwrap_or_default()));
         let mut a = library_args(self.compile_args(t, c, false));
-        for d in module["local-arguments"]["system-include-directories"].as_array().into_iter().flatten() {
-            a.extend(["-isystem".to_string(), normalize(&join(dir, d.as_str().unwrap_or_default()))]);
+        for d in extra_includes {
+            a.extend(["-isystem".to_string(), d]);
         }
         a.push("-Wno-reserved-module-identifier".into());
+        if is_ms_stl {
+            a.push("-Wno-include-angled-in-module-purview".into());
+        }
         let mut needs = String::new();
         if name == "std.compat" {
             let (std, _) = self.std_module(t, c, "std")?;
@@ -464,6 +520,20 @@ impl Backend<'_> {
             needs = format!(" | {}", path(&std));
         }
         let folder = format!("kaon-std/{}", &sha1(&format!("{:?} {a:?} {src}", c.cmd))[..12]);
+        let src = if is_ms_stl {
+            // Clang needs a .cppm extension and <malloc.h> after <intrin.h> for ARM64.
+            mkdir(&join(&self.i.build, &folder))?;
+            let copy_rel = format!("{folder}/{name}.cppm");
+            let copy_abs = join(&self.i.build, &copy_rel);
+            let mut text = read(&src)?;
+            if text.contains("<intrin.h>") && !text.contains("<malloc.h>") {
+                text = text.replace("#include <intrin.h>", "#include <intrin.h>\n#include <malloc.h>");
+            }
+            write_if_changed(&copy_abs, &text)?;
+            copy_rel
+        } else {
+            src
+        };
         // Clang also writes a module next to the object, with the same stem. It must not be the one that is used, which
         // another command writes.
         let (pcm, obj) = (format!("{folder}/{name}.pcm"), format!("{folder}/{name}.cppm.{}", c.object_suffix()));
@@ -547,6 +617,30 @@ impl Backend<'_> {
         Ok(())
     }
 
+    /// PGO phase and path for a target: `("generate", dir)` or `("use", merged.profdata)`.
+    pub(super) fn pgo_info(&self, t: &Target) -> Option<(&'static str, String)> {
+        if self.for_build(t) {
+            return None;
+        }
+        let mode = self.opt(t, "b_pgo");
+        if mode == "off" || mode.is_empty() {
+            return None;
+        }
+        let m = self.i.machine_of(t);
+        let dir = crate::pgo::pgo_dir(
+            &self.i.build,
+            &self.i.opts.text("b_target"),
+            &m.system,
+            &m.cpu_family,
+            &self.opt(t, "b_pgo_dir"),
+        );
+        if mode == "generate" {
+            Some(("generate", dir))
+        } else {
+            Some(("use", crate::pgo::merged_path(&dir)))
+        }
+    }
+
     fn compile_args(&self, t: &Target, c: &Compiler, with_pch: bool) -> Vec<String> {
         let i = self.i;
         let mut a = ArgList::default();
@@ -561,6 +655,36 @@ impl Backend<'_> {
         if let Some((include, _)) = self.asan_library(t, c) {
             a.add(["-isystem".to_string(), include]);
         }
+        if !self.for_build(t)
+            && c.lang.ends_with("pp")
+            && let Some(rt) = &self.built_runtime
+        {
+            a.add(["-nostdinc++"]);
+            for inc in &rt.include_dirs {
+                a.add(["-isystem".to_string(), inc.clone()]);
+            }
+            let h = self.opt(t, "b_libcxx_hardening");
+            let mode = match h.as_str() {
+                "fast" => "_LIBCPP_HARDENING_MODE_FAST",
+                "extensive" => "_LIBCPP_HARDENING_MODE_EXTENSIVE",
+                "debug" => "_LIBCPP_HARDENING_MODE_DEBUG",
+                _ => "_LIBCPP_HARDENING_MODE_NONE",
+            };
+            a.add([format!("-D_LIBCPP_HARDENING_MODE={mode}")]);
+        }
+        if c.id == "clang"
+            && let Some((phase, p)) = self.pgo_info(t)
+        {
+            if phase == "generate" {
+                a.add([format!("-fprofile-generate={p}")]);
+            } else {
+                a.add([
+                    format!("-fprofile-use={p}"),
+                    "-Wno-profile-instr-out-of-date".into(),
+                    "-Wno-profile-instr-unprofiled".into(),
+                ]);
+            }
+        }
         let ndebug = match self.opt(t, "b_ndebug").as_str() {
             "true" => true,
             "if-release" => matches!(i.opts.text("buildtype").as_str(), "release" | "plain"),
@@ -568,7 +692,7 @@ impl Backend<'_> {
         };
         if ndebug {
             a.add(["-DNDEBUG"]);
-        } else if c.lang.ends_with("pp") {
+        } else if c.lang.ends_with("pp") && (self.for_build(t) || self.built_runtime.is_none()) {
             let known = ["_GLIBCXX_ASSERTIONS", "_LIBCPP_HARDENING_MODE", "_LIBCPP_ENABLE_ASSERTIONS"];
             if !known.iter().any(|d| c.defines.contains_key(*d)) {
                 a.add([if c.libstdcxx {
@@ -1096,6 +1220,11 @@ impl Backend<'_> {
             let (flags, pcms) = module_inputs(&mod_graph, &bmi_by_mod, &f.path, c.id == "clang");
             extra_flags.extend(flags);
             extra_imps.extend(pcms);
+            if c.id == "clang"
+                && let Some(("use", merged)) = self.pgo_info(t)
+            {
+                extra_imps.push(merged);
+            }
             let deps = if extra_imps.is_empty() { String::new() } else { format!(" |{}", paths(extra_imps.iter())) };
             let src = self.i.from_build(f);
             let obj = format!("{}/{}", t.private_dir(), self.object_name(t, f, suffix));
@@ -1218,6 +1347,28 @@ impl Backend<'_> {
         let sanitize = self.opt(t, "b_sanitize");
         if !sanitize.is_empty() && sanitize != "none" {
             a.add([format!("-fsanitize={sanitize}")]);
+        }
+        if !self.for_build(t)
+            && let Some(rt) = &self.built_runtime
+        {
+            if !rt.msan_libs.is_empty() {
+                a.add(["-fno-sanitize-link-runtime".to_string(), "-Wl,--whole-archive".to_string()]);
+                for lib in &rt.msan_libs {
+                    a.add([lib.clone()]);
+                }
+                a.add(["-Wl,--no-whole-archive".to_string(), "-Wl,--export-dynamic".to_string()]);
+            }
+            if c.lang.ends_with("pp") || langs.iter().any(|l| l.ends_with("pp")) {
+                a.add(["-nostdlib++".to_string(), rt.libcxx.clone()]);
+                if let Some(ref uw) = rt.libunwind {
+                    a.add([uw.clone()]);
+                }
+            }
+        }
+        if c.id == "clang"
+            && let Some((phase, p)) = self.pgo_info(t)
+        {
+            a.add([format!("-fprofile-{phase}={p}")]);
         }
         if !mac && self.opt(t, "b_asneeded") == "true" && t.kind != Kind::Module && !win {
             a.add(["-Wl,--as-needed"]);
@@ -1624,6 +1775,36 @@ impl Backend<'_> {
             .collect();
         let info = json!({"project": i.project_name, "env": i.script_env(), "tests": tests, "setups": setups});
         write_if_changed(&join(&i.private, "tests.json"), &format!("{info:#}"))?;
+
+        let pgo_path = join(&i.private, "pgo.json");
+        let pgo_mode = i.opts.text("b_pgo");
+        if pgo_mode != "off" && !pgo_mode.is_empty() {
+            let dir = crate::pgo::pgo_dir(
+                &i.build,
+                &i.opts.text("b_target"),
+                &i.machine.system,
+                &i.machine.cpu_family,
+                &i.opts.text("b_pgo_dir"),
+            );
+            let merged = crate::pgo::merged_path(&dir);
+            let compiler_hint = i.compilers.values().next().map(|c| c.link_cmd[0].as_str()).unwrap_or("");
+            if pgo_mode == "generate" {
+                mkdir(&dir)?;
+            } else if pgo_mode == "use" {
+                crate::pgo::merge_if_needed(&dir, (!compiler_hint.is_empty()).then_some(compiler_hint))?;
+            }
+            let pgo_meta = json!({
+                "mode": pgo_mode,
+                "dir": dir,
+                "merged": merged,
+                "compiler": compiler_hint,
+                "cross": i.cross,
+                "has_exe_wrapper": i.binaries.contains_key("exe_wrapper"),
+            });
+            write_if_changed(&pgo_path, &format!("{pgo_meta:#}"))?;
+        } else {
+            let _ = std::fs::remove_file(&pgo_path);
+        }
 
         let mut seen = HashSet::new();
         self.all.retain(|a| seen.insert(a.clone()));

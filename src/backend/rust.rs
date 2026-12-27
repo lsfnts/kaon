@@ -98,6 +98,11 @@ impl Backend<'_> {
         }
         // Tells apart crates of the same name.
         add(&["-C", &format!("metadata={}", &sha1(&t.output())[..16])]);
+        if !proc_macro
+            && let Some((phase, p)) = self.pgo_info(t)
+        {
+            add(&["-C", &format!("profile-{phase}={p}")]);
+        }
         a.extend(i.project_args.get(&(t.subproject.clone(), "rust", t.native)).into_iter().flatten().cloned());
         a.extend(i.global_args.get(&("rust", t.native)).into_iter().flatten().cloned());
         a.extend(i.opts.list("rust_args"));
@@ -244,6 +249,11 @@ impl Backend<'_> {
 
         for d in &t.link_depends {
             deps.extend(self.outputs_of(d)?);
+        }
+        if !proc_macro
+            && let Some(("use", merged)) = self.pgo_info(t)
+        {
+            deps.push(merged);
         }
         let mut seen = HashSet::new();
         deps.retain(|d| seen.insert(d.clone()));

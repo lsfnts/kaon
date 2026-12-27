@@ -202,6 +202,363 @@ fn xclang_target() {
     assert!(!ok && out.contains("doesn't have the target `mips-none-elf`"), "{out}");
 }
 
+#[test]
+fn stdlib_platform() {
+    if !can_build() || !has_xclang() {
+        return;
+    }
+    let p = Project::new(
+        "stdlib_platform",
+        &[
+            (
+                "kaon.build",
+                "project('sp', 'cpp', default_options: ['cpp_std=c++23'])\nexecutable('app', 'main.cpp')\n",
+            ),
+            ("main.cpp", "import std;\nint main() { std::println(\"hi\"); }\n"),
+        ],
+    );
+    // On MinGW with -stdlib=platform, xclang's libc++ modules are not used, so import std gives a clear error.
+    let (ok, out) = p.kaon(&["setup", "build", "-Db_stdlib=platform"], &[]);
+    assert!(
+        !ok && out.contains("has no modules that Kaon knows"),
+        "expected clear error for import std with -stdlib=platform, got: {out}"
+    );
+}
+
+#[test]
+fn unavailable_sanitizers() {
+    if !can_build() || !has_xclang() {
+        return;
+    }
+    let p = Project::new(
+        "unavailable_sanitizers",
+        &[
+            ("kaon.build", "project('san', 'c')\nexecutable('app', 'main.c')\n"),
+            ("main.c", "int main(void) { return 0; }\n"),
+        ],
+    );
+    let (ok, out) = p.kaon(&["setup", "build", "-Db_target=x86_64-w64-mingw32", "-Db_sanitize=thread"], &[]);
+    assert!(!ok, "expected error for thread sanitizer on MinGW, got: {out}");
+    assert!(
+        out.contains("doesn't have sanitizer `thread`") && out.contains("address") && out.contains("undefined"),
+        "unexpected error: {out}"
+    );
+}
+
+#[test]
+fn first_import_std_reconfigures() {
+    if !can_build() || !has_xclang() {
+        return;
+    }
+    let p = Project::new(
+        "first_import_std_reconfigures",
+        &[
+            (
+                "kaon.build",
+                "project('s', 'cpp', default_options: ['cpp_std=c++23'])\ntest('t', executable('app', 'main.cpp'))\n",
+            ),
+            ("main.cpp", "#include <stdio.h>\nint main() { puts(\"plain\"); }\n"),
+        ],
+    );
+    p.ok(&["setup", "build"]);
+    p.ok(&["compile", "-C", "build"]);
+    // An ordinary edit must NOT reconfigure.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    p.write("main.cpp", "#include <stdio.h>\nint main() { puts(\"edited\"); }\n");
+    let out = p.ok(&["compile", "-C", "build"]);
+    assert!(!out.contains("Configuring again"), "ordinary edit reconfigured: {out}");
+    // Adding the first `import std;` must reconfigure and build cleanly.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    p.write("main.cpp", "import std;\nint main() { std::println(\"now_std\"); }\n");
+    let out = p.ok(&["compile", "-C", "build"]);
+    assert!(out.contains("Configuring again"), "expected reconfigure on first import std: {out}");
+    let out = p.ok(&["test", "-C", "build", "-v"]);
+    assert!(out.contains("now_std"), "{out}");
+}
+
+#[test]
+fn sanitizers_ubsan_tsan_lsan() {
+    if !can_build() || !has_xclang() {
+        return;
+    }
+    // 1. UBSan on Windows (MinGW x64)
+    let p = Project::new(
+        "sanitizers_ubsan",
+        &[
+            ("kaon.build", "project('ub', 'c')\nexecutable('app', 'main.c')\n"),
+            ("main.c", "#include <limits.h>\nint add(int a, int b) { return a + b; }\nint main(void) { volatile int x = INT_MAX; return add(x, 1) > 0 ? 0 : 1; }\n"),
+        ],
+    );
+    p.ok(&["setup", "build", "-Db_sanitize=undefined"]);
+    p.ok(&["compile", "-C", "build"]);
+    let exe = p.dir.join(format!("build/app{}", std::env::consts::EXE_SUFFIX));
+    let out = std::process::Command::new(&exe).output().unwrap();
+    let combined = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(combined.contains("runtime error"), "expected UBSan error, got: {combined}");
+
+    // 2. TSan and LSan in WSL (x86_64-unknown-linux-gnu)
+    if !has_wsl() {
+        return;
+    }
+    let pt = Project::new(
+        "sanitizers_tsan",
+        &[
+            ("kaon.build", "project('ts', 'c')\nexecutable('app', 'main.c', link_args: ['-lpthread'])\n"),
+            ("main.c", "#include <pthread.h>\nint shared = 0;\nvoid *f(void *p) { (void)p; shared++; return 0; }\nint main(void) { pthread_t t; pthread_create(&t, 0, f, 0); shared++; pthread_join(t, 0); return 0; }\n"),
+        ],
+    );
+    pt.ok(&["setup", "build", "-Db_target=x86_64-unknown-linux-gnu", "-Db_sanitize=thread"]);
+    pt.ok(&["compile", "-C", "build"]);
+    let out = run_in_wsl(&pt.dir.join("build/app"), &[]);
+    assert!(out.contains("ThreadSanitizer: data race"), "expected TSan error, got: {out}");
+
+    let pl = Project::new(
+        "sanitizers_lsan",
+        &[
+            ("kaon.build", "project('ls', 'c')\nexecutable('app', 'main.c')\n"),
+            ("main.c", "#include <stdlib.h>\nvoid *leak(void) { return malloc(64); }\nint main(void) { return leak() != 0 ? 0 : 1; }\n"),
+        ],
+    );
+    pl.ok(&["setup", "build", "-Db_target=x86_64-unknown-linux-gnu", "-Db_sanitize=leak"]);
+    pl.ok(&["compile", "-C", "build"]);
+    let out = run_in_wsl(&pl.dir.join("build/app"), &[]);
+    assert!(out.contains("detected memory leaks"), "expected LSan error, got: {out}");
+}
+
+#[test]
+fn libfuzzer_finds_bug() {
+    if !can_build() || !has_xclang() || !has_wsl() {
+        return;
+    }
+    let p = Project::new(
+        "libfuzzer_finds_bug",
+        &[
+            (
+                "kaon.build",
+                "project('fuzz', 'cpp')\n\
+                 executable('fuzz', 'fuzz.cpp', cpp_args: ['-fsanitize=fuzzer-no-link'], link_args: ['-fsanitize=fuzzer'])\n",
+            ),
+            (
+                "fuzz.cpp",
+                "#include <cstdint>\n#include <cstddef>\n\
+                 extern \"C\" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {\n\
+                   if (size >= 3 && data[0] == 'B' && data[1] == 'U' && data[2] == 'G') __builtin_trap();\n\
+                   return 0;\n\
+                 }\n",
+            ),
+        ],
+    );
+    p.ok(&["setup", "build", "-Db_target=x86_64-unknown-linux-gnu"]);
+    p.ok(&["compile", "-C", "build"]);
+    let out = run_in_wsl(&p.dir.join("build/fuzz"), &["-runs=50000"]);
+    assert!(out.contains("ERROR: libFuzzer"), "expected libFuzzer to find bug, got: {out}");
+}
+
+fn has_wsl() -> bool {
+    let ok = std::process::Command::new("wsl")
+        .args(["true"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !ok {
+        eprintln!("skipped: needs WSL");
+    }
+    ok
+}
+
+fn run_in_wsl(exe: &Path, args: &[&str]) -> String {
+    let win = exe.to_string_lossy().replace('\\', "/");
+    let wsl_path = if let Some((drive, rest)) = win.split_once(':') {
+        format!("/mnt/{}{}", drive.to_ascii_lowercase(), rest)
+    } else {
+        win
+    };
+    let mut cmd = std::process::Command::new("wsl");
+    cmd.arg(&wsl_path).args(args);
+    let out = cmd.output().unwrap();
+    format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+}
+
+#[test]
+fn pgo_generate_use_and_auto() {
+    if !can_build() || !has_xclang() {
+        return;
+    }
+    let p = Project::new(
+        "pgo_generate_use_and_auto",
+        &[
+            (
+                "kaon.build",
+                "project('pgo', 'c', default_options: ['buildtype=release'])\n\
+                 app = executable('app', 'main.c')\n\
+                 test('run', app)\n",
+            ),
+            (
+                "main.c",
+                "__attribute__((noinline)) static int hot_static(int n) {\n\
+                   int s = 0;\n\
+                   for (int i = 0; i < n; i++) s += i;\n\
+                   return s;\n\
+                 }\n\
+                 int main(void) { return hot_static(1000) > 0 ? 0 : 1; }\n",
+            ),
+        ],
+    );
+    let pgo_dir = p.dir.join("profiles");
+    let pgo_arg = format!("-Db_pgo_dir={}", pgo_dir.to_string_lossy().replace('\\', "/"));
+
+    // 1. `use` with no profiles fails clearly.
+    let (ok, out) = p.kaon(&["setup", "use_empty", "-Db_pgo=use", &pgo_arg], &[]);
+    assert!(!ok && out.contains("no PGO profiles"), "expected missing profiles error, got: {out}");
+
+    // 2. `generate` -> run -> `use`
+    p.ok(&["setup", "gen", "-Db_pgo=generate", &pgo_arg]);
+    p.ok(&["compile", "-C", "gen"]);
+    p.ok(&["test", "-C", "gen", "--no-rebuild"]);
+    assert!(
+        std::fs::read_dir(&pgo_dir).unwrap().flatten().any(|e| e.path().extension().is_some_and(|x| x == "profraw")),
+        "no .profraw written"
+    );
+
+    p.ok(&["setup", "use", "-Db_pgo=use", &pgo_arg]);
+    let out = p.ok(&["compile", "-C", "use"]);
+    assert!(pgo_dir.join("merged.profdata").exists(), "merged.profdata missing: {out}");
+    p.ok(&["test", "-C", "use", "--no-rebuild"]);
+
+    // Verify the static function got a profile entry in merged.profdata.
+    let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default();
+    let profdata = std::env::var("XCLANG_ROOT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from(home).join(".local/xclang"))
+        .join(format!("bin/llvm-profdata{}", std::env::consts::EXE_SUFFIX));
+    if profdata.is_file() {
+        let show = std::process::Command::new(&profdata)
+            .args(["show", "--all-functions", "--counts"])
+            .arg(pgo_dir.join("merged.profdata"))
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&show.stdout);
+        assert!(text.contains("hot_static"), "static function missing from profdata:\n{text}");
+    }
+
+    // New profiles trigger a recompile on `use`.
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    p.ok(&["test", "-C", "gen", "--no-rebuild"]);
+    let out = p.ok(&["compile", "-C", "use"]);
+    assert!(out.contains("Merged") && out.contains("main.c"), "expected merge & recompile, got: {out}");
+
+    // 3. `auto` in one command (uses sibling folder `auto-pgo-gen`).
+    let auto_dir = p.dir.join("auto_profiles");
+    let auto_arg = format!("-Db_pgo_dir={}", auto_dir.to_string_lossy().replace('\\', "/"));
+    p.ok(&["setup", "auto", "-Db_pgo=auto", &auto_arg]);
+    let out = p.ok(&["compile", "-C", "auto"]);
+    assert!(out.contains("PGO auto") && auto_dir.join("merged.profdata").exists(), "{out}");
+    assert!(p.dir.join("auto-pgo-gen").is_dir(), "expected sibling auto-pgo-gen dir");
+    p.ok(&["test", "-C", "auto", "--no-rebuild"]);
+
+    // Second compile reuses existing profiles.
+    let out = p.ok(&["compile", "-C", "auto"]);
+    assert!(!out.contains("PGO auto") && out.contains("no work to do"), "{out}");
+
+    // `--retrain` collects fresh profiles.
+    let out = p.ok(&["compile", "-C", "auto", "--retrain"]);
+    assert!(out.contains("PGO auto") && out.contains("Merged"), "{out}");
+
+    // 4. `auto` with no tests or benchmarks fails clearly.
+    let pn = Project::new(
+        "pgo_auto_no_tests",
+        &[
+            ("kaon.build", "project('pgo', 'c')\nexecutable('app', 'main.c')\n"),
+            ("main.c", "int main(void) { return 0; }\n"),
+        ],
+    );
+    pn.ok(&["setup", "auto", "-Db_pgo=auto"]);
+    let (ok, out) = pn.kaon(&["compile", "-C", "auto"], &[]);
+    assert!(!ok && out.contains("benchmark or test"), "expected error for no tests, got: {out}");
+}
+
+#[test]
+fn runtimes_from_source_hardening_and_cache() {
+    if !can_build() || !has_xclang() {
+        return;
+    }
+    // Reject invalid combinations quickly.
+    let p_err = Project::new(
+        "runtimes_reject",
+        &[
+            ("kaon.build", "project('rt', 'cpp')\nexecutable('app', 'main.cpp')\n"),
+            ("main.cpp", "int main() { return 0; }\n"),
+        ],
+    );
+    let (ok, out) = p_err.kaon(&["setup", "b1", "-Db_runtimes=source", "-Db_stdlib=platform"], &[]);
+    assert!(!ok && out.contains("b_stdlib=platform"), "{out}");
+    let (ok, out) = p_err.kaon(&["setup", "b2", "-Db_target=x86_64-w64-mingw32", "-Db_sanitize=memory"], &[]);
+    assert!(!ok && out.contains("doesn't have sanitizer `memory`"), "{out}");
+
+    // Build hardened libc++ from source and verify it catches an out-of-bounds vector[] access.
+    let p = Project::new(
+        "runtimes_hardened",
+        &[
+            (
+                "kaon.build",
+                "project('rt', 'cpp', default_options: ['cpp_std=c++20', 'buildtype=release'])\n\
+                 executable('app', 'main.cpp')\n",
+            ),
+            (
+                "main.cpp",
+                "#include <vector>\nint main() { std::vector<int> v{1, 2, 3}; volatile int x = v[5]; return x; }\n",
+            ),
+        ],
+    );
+    p.ok(&["setup", "build", "-Db_runtimes=source", "-Db_libcxx_hardening=debug"]);
+    p.ok(&["compile", "-C", "build"]);
+    let exe = p.dir.join(format!("build/app{}", std::env::consts::EXE_SUFFIX));
+    let out = std::process::Command::new(&exe).output().unwrap();
+    assert!(!out.status.success(), "expected hardened libc++ to trap on v[5]");
+
+    // A second project with the same options must reuse the cached runtime without rebuilding.
+    let p2 = Project::new(
+        "runtimes_hardened_cached",
+        &[
+            (
+                "kaon.build",
+                "project('rt2', 'cpp', default_options: ['cpp_std=c++20', 'buildtype=release'])\n\
+                 executable('app', 'main.cpp')\n",
+            ),
+            ("main.cpp", "#include <vector>\nint main() { std::vector<int> v{1}; return v[0] - 1; }\n"),
+        ],
+    );
+    let out = p2.ok(&["setup", "build", "-Db_runtimes=source", "-Db_libcxx_hardening=debug"]);
+    assert!(!out.contains("Building C++ runtime from source"), "expected cache hit, got: {out}");
+    p2.ok(&["compile", "-C", "build"]);
+}
+
+#[test]
+fn msan_in_wsl() {
+    if !can_build() || !has_xclang() || !has_wsl() {
+        return;
+    }
+    let p = Project::new(
+        "msan_in_wsl",
+        &[
+            (
+                "kaon.build",
+                "project('msan', 'cpp', default_options: ['cpp_std=c++20'])\nexecutable('app', 'main.cpp')\n",
+            ),
+            (
+                "main.cpp",
+                "#include <iostream>\nint main() { int x; if (x == 42) std::cout << \"hit\\n\"; return 0; }\n",
+            ),
+        ],
+    );
+    p.ok(&["setup", "build", "-Db_target=x86_64-unknown-linux-gnu", "-Db_sanitize=memory"]);
+    p.ok(&["compile", "-C", "build"]);
+    let out = run_in_wsl(&p.dir.join("build/app"), &[]);
+    assert!(
+        out.contains("MemorySanitizer: use-of-uninitialized-value"),
+        "expected MSan error in WSL, got: {out}"
+    );
+}
+
 /// How often something was built, from the output of `compile`.
 fn count(out: &str, what: &str) -> usize {
     out.lines().filter(|l| l.starts_with('[') && l.contains(what)).count()

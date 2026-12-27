@@ -242,6 +242,7 @@ impl Compiler {
         host: &Machine,
         purpose: Purpose,
         cache: &Rc<Cache>,
+        platform_stdlib: bool,
     ) -> Result<Compiler, String> {
         let var = match lang {
             "c" => "CC",
@@ -281,7 +282,7 @@ impl Compiler {
         };
         let mut errors = Vec::new();
         for cmd in candidates {
-            match Self::probe(lang, cmd.clone(), host, cache) {
+            match Self::probe(lang, cmd.clone(), host, cache, platform_stdlib) {
                 Ok(c) => return Ok(c),
                 Err(e) => errors.push(format!("{}: {e}", cmd.join(" "))),
             }
@@ -292,16 +293,29 @@ impl Compiler {
         Err(format!("no {} compiler found. {}", lang_name(lang), errors.join("; ")))
     }
 
-    fn probe(lang: &'static str, cmd: Vec<String>, host: &Machine, cache: &Rc<Cache>) -> Result<Compiler, String> {
+    fn probe(
+        lang: &'static str,
+        cmd: Vec<String>,
+        host: &Machine,
+        cache: &Rc<Cache>,
+        platform_stdlib: bool,
+    ) -> Result<Compiler, String> {
         let cmd = without_lithify(cmd);
         let has_launcher = cmd.len() > 1 && LAUNCHERS.contains(&stem(&slashes(&cmd[0])));
-        let link_cmd = cmd[usize::from(has_launcher)..].to_vec();
+        let mut link_cmd = cmd[usize::from(has_launcher)..].to_vec();
         if which(&link_cmd[0]).is_none() {
             return Err("not found".into());
         }
         let mut cmd = cmd;
         if has_launcher {
             cmd[0] = which(&cmd[0]).ok_or_else(|| format!("{} isn't in PATH", cmd[0]))?;
+        }
+        if platform_stdlib
+            && crate::xclang::tool_for(&link_cmd[0], "clang").is_some()
+            && !link_cmd.iter().any(|a| a.starts_with("-stdlib="))
+        {
+            cmd.push("-stdlib=platform".into());
+            link_cmd.push("-stdlib=platform".into());
         }
         let mut c = Compiler {
             lang,
@@ -532,6 +546,20 @@ impl Compiler {
         crate::xclang::tool_for(&self.link_cmd[0], "clang").is_some()
     }
 
+    pub fn stamp(&self) -> &str {
+        &self.stamp
+    }
+
+    /// The directory where Clang keeps this target's `compiler-rt` libraries.
+    pub fn runtime_dir(&self) -> Option<String> {
+        if self.id != "clang" {
+            return None;
+        }
+        let o = self.cached(&["-print-runtime-dir".to_string()], None).ok()?;
+        let dir = normalize(&slashes(o.out.trim()));
+        (o.code == 0 && !dir.is_empty() && is_dir(&dir)).then_some(dir)
+    }
+
     /// The file that says where the C++ library has the sources of its modules, as for `import std`.
     pub fn module_manifest(&self) -> Option<String> {
         if self.id != "clang" {
@@ -541,6 +569,27 @@ impl Compiler {
         let said = normalize(&slashes(o.out.trim()));
         if o.code == 0 && is_abs(&said) && is_file(&said) {
             return Some(said);
+        }
+        // Microsoft's STL puts modules/modules.json next to the include/ folder that holds <version>.
+        if self.msvc()
+            && let Ok(o) = self.cached(&["-x".into(), "c++".into(), "-E".into(), "-".into()], Some("#include <version>\n"))
+            && o.code == 0
+        {
+            for line in o.out.lines() {
+                if let Some(rest) = line.strip_prefix("# ")
+                    && let Some((_, after_num)) = rest.split_once(" \"")
+                    && let Some((inc_path, _)) = after_num.split_once('"')
+                {
+                    let p = normalize(&slashes(inc_path));
+                    if basename(&p).eq_ignore_ascii_case("version") {
+                        let toolset = dirname(dirname(&p));
+                        let manifest = normalize(&join(toolset, "modules/modules.json"));
+                        if is_file(&manifest) {
+                            return Some(manifest);
+                        }
+                    }
+                }
+            }
         }
         // Clang doesn't find xclang's for Microsoft's ABI, where the library may also be Microsoft's.
         if !self.libcxx {
@@ -554,7 +603,7 @@ impl Compiler {
     /// xclang's C++ library that AddressSanitizer knows: its headers, and what to link with instead of the usual one.
     /// With Microsoft's ABI, the headers name the library.
     pub fn asan_library(&self) -> Option<(String, Option<String>)> {
-        if !self.libcxx || !self.xclang() {
+        if !self.libcxx || !self.xclang() || self.link_cmd.iter().any(|a| a == "-stdlib=platform") {
             return None;
         }
         let dir = format!("{}/asan", dirname(&self.module_manifest()?));

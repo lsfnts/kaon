@@ -561,10 +561,11 @@ impl Interp {
     /// builds do without.
     pub(crate) fn find_native_compilers(&mut self) -> R<()> {
         let langs: Vec<&'static str> = self.compilers.keys().copied().collect();
+        let platform_stdlib = self.opts.text("b_stdlib") == "platform";
         for l in langs {
             if !self.native_compilers.contains_key(l) {
                 let given = self.native_binaries.get(l).cloned();
-                let c = Compiler::detect(l, given, &self.build_machine, Purpose::ForBuild, &self.cache)
+                let c = Compiler::detect(l, given, &self.build_machine, Purpose::ForBuild, &self.cache, platform_stdlib)
                     .map_err(|e| format!("programs with `native: true` need a compiler for this machine: {e}"))?;
                 self.log_compiler(&c, " for this machine");
                 self.native_compilers.insert(l, Rc::new(c));
@@ -591,7 +592,33 @@ impl Interp {
         }
         let given = self.binaries.get(l).cloned();
         let purpose = if self.cross { Purpose::Cross } else { Purpose::Native };
-        let c = Compiler::detect(l, given, &self.machine, purpose, &self.cache)?;
+        let platform_stdlib = self.opts.text("b_stdlib") == "platform";
+        let c = Compiler::detect(l, given, &self.machine, purpose, &self.cache, platform_stdlib)?;
+        crate::xclang::check_sanitizers(&c, &self.opts.list("b_sanitize"))?;
+        if self.opts.text("b_pgo") != "off" && c.id != "clang" {
+            bail!("b_pgo needs Clang, not {}", c.link_cmd[0]);
+        }
+        let has_msan = self.opts.list("b_sanitize").iter().any(|s| s.split(',').any(|x| x.trim() == "memory"));
+        if has_msan {
+            let target = crate::runtimes::target_of(&c);
+            if !c.xclang() || !target.contains("linux") || target.contains("musl") {
+                bail!("b_sanitize=memory is only supported for xclang Linux targets with glibc, not `{target}`");
+            }
+            if self.opts.text("b_stdlib") == "platform" {
+                bail!("b_sanitize=memory builds libc++ from source and can't be used with b_stdlib=platform");
+            }
+        }
+        if self.opts.text("b_runtimes") == "source" {
+            if self.opts.text("b_stdlib") == "platform" {
+                bail!("b_runtimes=source can't be used with b_stdlib=platform");
+            }
+            if !c.xclang() {
+                bail!("b_runtimes=source needs xclang, not {}", c.link_cmd[0]);
+            }
+            if c.msvc() {
+                bail!("b_runtimes=source isn't supported for Microsoft's ABI");
+            }
+        }
         self.log_compiler(&c, "");
         if self.compilers.is_empty() && !self.cross {
             // What the compiler builds for matters, not the machine it runs on: it may be a 32-bit one.

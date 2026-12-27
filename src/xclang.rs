@@ -235,6 +235,80 @@ pub fn tool_for(compiler: &str, name: &str) -> Option<String> {
     (dirname(&which(compiler)?) == dirname(&tool)).then_some(tool)
 }
 
+/// Which sanitizers an xclang target has runtime libraries for in `lib/clang/*/lib/<target>`.
+pub fn available_sanitizers(c: &Compiler) -> Option<Vec<&'static str>> {
+    if !c.xclang() {
+        return None;
+    }
+    let dir = c.runtime_dir()?;
+    let arch_suffix = if basename(&dir) == "windows" {
+        if c.defines.contains_key("__aarch64__") || c.defines.contains_key("_M_ARM64") {
+            Some("-aarch64")
+        } else if c.defines.contains_key("__x86_64__") || c.defines.contains_key("_M_X64") {
+            Some("-x86_64")
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let files: Vec<String> = std::fs::read_dir(&dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| arch_suffix.is_none_or(|suf| n.contains(suf)))
+        .collect();
+    let has = |needle: &str| files.iter().any(|f| f.contains(needle));
+    let mut out = Vec::new();
+    for (name, needle) in [
+        ("address", "clang_rt.asan"),
+        ("undefined", "clang_rt.ubsan"),
+        ("thread", "clang_rt.tsan"),
+        ("leak", "clang_rt.lsan"),
+        ("memory", "clang_rt.msan"),
+        ("fuzzer", "clang_rt.fuzzer"),
+    ] {
+        if has(needle) {
+            out.push(name);
+        }
+    }
+    Some(out)
+}
+
+/// Checks requested `b_sanitize` names against the target's available compiler-rt libraries.
+pub fn check_sanitizers(c: &Compiler, requested: &[String]) -> Result<(), String> {
+    let wanted: Vec<&str> = requested
+        .iter()
+        .flat_map(|s| s.split(','))
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "none")
+        .collect();
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    let Some(avail) = available_sanitizers(c) else { return Ok(()) };
+    let target = c
+        .link_cmd
+        .iter()
+        .find_map(|a| a.strip_prefix("--target="))
+        .unwrap_or(c.host.cpu_family.as_str());
+    for name in wanted {
+        let base = if name == "fuzzer-no-link" { "fuzzer" } else { name };
+        // X9: MemorySanitizer is built from source for xclang Linux glibc targets.
+        let is_msan_glibc =
+            base == "memory" && target.contains("linux") && !target.contains("musl");
+        // Sub-sanitizers like `signed-integer-overflow` or `null` belong to `undefined`.
+        let ok = avail.contains(&base)
+            || is_msan_glibc
+            || !matches!(base, "address" | "undefined" | "thread" | "leak" | "memory" | "fuzzer");
+        if !ok {
+            let list = if avail.is_empty() { "none".to_string() } else { avail.join(", ") };
+            return Err(format!("target `{target}` doesn't have sanitizer `{name}`. It has: {list}"));
+        }
+    }
+    Ok(())
+}
+
 /// The targets that a tree has libraries for, which are in a folder with the target's name.
 fn targets(tree: &str) -> Vec<String> {
     let names = std::fs::read_dir(tree).into_iter().flatten().flatten().filter(|e| e.path().is_dir());

@@ -1824,7 +1824,65 @@ pub fn run_build(build_dir: &str, args: &[String]) -> Result<u8, String> {
         }
     }
 
+    // X6: If a previously-built C++ source not tracked by regen gained `import std` or `import std.compat`,
+    // regenerate once without tracking every C++20 source file in build.shuriken.
+    if !opt.dry_run
+        && let Some(&regen_id) = graph.out_to_edge.get("build.shuriken")
+        && needs_std_module_regen(build_dir, &graph, regen_id)
+    {
+        let e = &graph.edges[regen_id];
+        let desc = if e.description.is_empty() { "Regenerating build files" } else { &e.description };
+        println!("[0/1] {desc}");
+        let (code, stdout, stderr, _) = run_edge_command(build_dir, e, true, None)?;
+        if !stdout.is_empty() {
+            print!("{stdout}");
+        }
+        if !stderr.is_empty() {
+            eprint!("{stderr}");
+        }
+        if code != 0 {
+            return Ok(u8::try_from(code).unwrap_or(1));
+        }
+        let _ = fs::remove_file(join(build_dir, ".kaon_graph"));
+        graph = load_graph(build_dir)?;
+    }
+
     execute_graph(build_dir, &graph, &opt)
+}
+
+fn needs_std_module_regen(build_dir: &str, graph: &BuildGraph, regen_id: usize) -> bool {
+    let regen_inputs: HashSet<&str> = graph.edges[regen_id].non_order_inputs().map(String::as_str).collect();
+    let log = load_build_log(build_dir);
+    let mut cands: Vec<(String, u64)> = Vec::new();
+    for e in &graph.edges {
+        if !e.rule.ends_with("cpp_COMPILER") {
+            continue;
+        }
+        let Some(out) = e.outputs.first() else { continue };
+        let Some(entry) = log.get(out) else { continue };
+        let Some(src) = e.non_order_inputs().next() else { continue };
+        if regen_inputs.contains(src.as_str()) {
+            continue;
+        }
+        cands.push((src.clone(), entry.mtime_ns));
+    }
+    if cands.is_empty() {
+        return false;
+    }
+    let paths: Vec<String> = cands.iter().map(|(p, _)| p.clone()).collect();
+    let stats = stat_batch(build_dir, &paths);
+    for (src, prev_mt) in cands {
+        if stats.get(&src).copied().flatten().is_some_and(|mt| mt > prev_mt)
+            && let Ok(text) = fs::read_to_string(full_path(build_dir, &src))
+            && text.contains("import")
+        {
+            let scan = crate::cpp_modules::scan_cpp_module(&text);
+            if scan.requires.iter().any(|r| r == "std" || r == "std.compat") {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn is_edge_dirty(

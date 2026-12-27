@@ -24,10 +24,12 @@ mod lsp;
 mod machine_file;
 mod options;
 mod parse;
+mod pgo;
 mod profile;
 mod progress;
 mod project;
 mod refactor;
+mod runtimes;
 mod runner;
 mod rustc;
 mod shadow;
@@ -72,7 +74,7 @@ Compare across commits (e.g. benchmarks):
 
 Build, test & watch:
   kaon setup [options] BUILD_FOLDER [SOURCE_FOLDER]
-  kaon compile [-C BUILD_FOLDER] [-j N] [-v] [--cas] [--mem-limit MB] [--trace FILE] [--save NAME] [-t TOOL] [TARGET...]
+  kaon compile [-C BUILD_FOLDER] [-j N] [-v] [--cas] [--retrain] [--mem-limit MB] [--trace FILE] [--save NAME] [-t TOOL] [TARGET...]
   kaon test [-C BUILD_FOLDER] [--affected] [--since REF] [options] [TEST...]
   kaon configure [BUILD_FOLDER] [-Doption=value...]
   kaon clean [-C BUILD_FOLDER] [--dry-run]
@@ -401,6 +403,15 @@ fn compile(args: &[String]) -> Result<u8, String> {
     let mut pass = Vec::new();
     let mut args = args.to_vec();
     let save = versions::take(&mut args, "--save")?;
+    let mut retrain = false;
+    args.retain(|a| {
+        if a == "--retrain" {
+            retrain = true;
+            false
+        } else {
+            true
+        }
+    });
     let args = &args;
     let mut i = 0;
     while i < args.len() {
@@ -412,6 +423,9 @@ fn compile(args: &[String]) -> Result<u8, String> {
             pass.push(args[i].clone());
         }
         i += 1;
+    }
+    if !pass.iter().any(|a| a == "-t" || a == "--dry-run" || a == "clean") {
+        pgo::before_compile(&build, retrain)?;
     }
     let Some(save) = save else { return runner::shuriken(&build, &pass) };
     let how = exec::parse_exec_args(&pass)?;
