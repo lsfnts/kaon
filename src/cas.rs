@@ -315,13 +315,16 @@ fn decompress_lz_block(src: &[u8], expected_len: usize) -> Result<Vec<u8>, Strin
                 }
                 let b = src[ip] as usize;
                 ip += 1;
-                lit_len += b;
+                lit_len = lit_len.checked_add(b).ok_or_else(|| "literal length overflow".to_string())?;
+                if lit_len > expected_len.saturating_sub(op) {
+                    return Err("literal length exceeds output".into());
+                }
                 if b < 255 {
                     break;
                 }
             }
         }
-        if ip + lit_len > slen || op + lit_len > expected_len {
+        if ip.checked_add(lit_len).is_none_or(|e| e > slen) || op.checked_add(lit_len).is_none_or(|e| e > expected_len) {
             return Err("truncated literal payload".into());
         }
         out[op..op + lit_len].copy_from_slice(&src[ip..ip + lit_len]);
@@ -346,13 +349,16 @@ fn decompress_lz_block(src: &[u8], expected_len: usize) -> Result<Vec<u8>, Strin
                 }
                 let b = src[ip] as usize;
                 ip += 1;
-                mlen += b;
+                mlen = mlen.checked_add(b).ok_or_else(|| "match length overflow".to_string())?;
+                if mlen > expected_len.saturating_sub(op) {
+                    return Err("match length exceeds output".into());
+                }
                 if b < 255 {
                     break;
                 }
             }
         }
-        if op + mlen > expected_len {
+        if op.checked_add(mlen).is_none_or(|e| e > expected_len) {
             return Err("decompressed output exceeds expected length".into());
         }
         copy_match_fast(&mut out, op, dist, mlen);
@@ -364,7 +370,36 @@ fn decompress_lz_block(src: &[u8], expected_len: usize) -> Result<Vec<u8>, Strin
     Ok(out)
 }
 
-/// Compresses `src` using `KAON-LZ` (single-block for <= 256 KiB, parallel 256 KiB blocks above).
+/// Bounded adaptive work-stealing parallel map (zero external deps, prevents thread oversubscription & DoS).
+fn parallel_map_bounded<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    if items.len() <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(items.len());
+    if threads <= 1 {
+        return items.iter().map(f).collect();
+    }
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let next = AtomicUsize::new(0);
+    let slots: Vec<std::sync::Mutex<Option<R>>> = (0..items.len()).map(|_| std::sync::Mutex::new(None)).collect();
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| {
+                loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    if idx >= items.len() {
+                        break;
+                    }
+                    let val = f(&items[idx]);
+                    *slots[idx].lock().unwrap() = Some(val);
+                }
+            });
+        }
+    });
+    slots.into_iter().map(|m| m.into_inner().unwrap().unwrap()).collect()
+}
+
+/// Compresses `src` using `KAON-LZ` (single-block for <= 256 KiB, bounded parallel 256 KiB blocks above).
 pub fn compress_lz(src: &[u8]) -> Vec<u8> {
     if src.len() < 16 {
         return Vec::new();
@@ -381,21 +416,13 @@ pub fn compress_lz(src: &[u8]) -> Vec<u8> {
     }
 
     let chunks: Vec<&[u8]> = src.chunks(LZ_BLOCK_SIZE).collect();
-    let encoded: Vec<(u8, Vec<u8>)> = std::thread::scope(|s| {
-        let handles: Vec<_> = chunks
-            .iter()
-            .map(|&ch| {
-                s.spawn(move || {
-                    let c = compress_lz_block(ch);
-                    if !c.is_empty() && c.len() < ch.len() {
-                        (1u8, c)
-                    } else {
-                        (0u8, ch.to_vec())
-                    }
-                })
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap_or((0, Vec::new()))).collect()
+    let encoded: Vec<(u8, Vec<u8>)> = parallel_map_bounded(&chunks, |&ch| {
+        let c = compress_lz_block(ch);
+        if !c.is_empty() && c.len() < ch.len() {
+            (1u8, c)
+        } else {
+            (0u8, ch.to_vec())
+        }
     });
 
     let total: usize = encoded.iter().map(|(_, b)| 9 + b.len()).sum();
@@ -426,6 +453,10 @@ pub fn decompress_lz(src: &[u8], expected_len: usize) -> Result<Vec<u8>, String>
                 return Err("truncated multi-block LZ header".into());
             }
             let num_blocks = u32::from_le_bytes(src[1..5].try_into().unwrap()) as usize;
+            let max_blocks = src.len().saturating_sub(5) / 9;
+            if num_blocks > max_blocks {
+                return Err("corrupt multi-block LZ block count".into());
+            }
             let mut pos = 5usize;
             let mut descs = Vec::with_capacity(num_blocks);
             let mut total_orig = 0usize;
@@ -437,37 +468,29 @@ pub fn decompress_lz(src: &[u8], expected_len: usize) -> Result<Vec<u8>, String>
                 let comp = u32::from_le_bytes(src[pos + 4..pos + 8].try_into().unwrap()) as usize;
                 let mode = src[pos + 8];
                 pos += 9;
-                if pos + comp > src.len() {
+                if pos.checked_add(comp).is_none_or(|e| e > src.len()) {
                     return Err("truncated LZ block payload".into());
                 }
-                descs.push((total_orig, orig, mode, &src[pos..pos + comp]));
-                total_orig += orig;
+                total_orig = total_orig.checked_add(orig).ok_or_else(|| "LZ total length overflow".to_string())?;
+                if total_orig > expected_len {
+                    return Err("multi-block LZ exceeds expected length".into());
+                }
+                descs.push((total_orig - orig, orig, mode, &src[pos..pos + comp]));
                 pos += comp;
             }
             if total_orig != expected_len {
                 return Err("multi-block LZ total length mismatch".into());
             }
-            let decoded: Vec<Result<Vec<u8>, String>> = std::thread::scope(|s| {
-                let handles: Vec<_> = descs
-                    .iter()
-                    .map(|&(_, orig, mode, slice)| {
-                        s.spawn(move || match mode {
-                            0 => {
-                                if slice.len() != orig {
-                                    Err("raw LZ block length mismatch".into())
-                                } else {
-                                    Ok(slice.to_vec())
-                                }
-                            }
-                            1 => decompress_lz_block(slice, orig),
-                            _ => Err("unknown LZ block mode".into()),
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| h.join().unwrap_or_else(|_| Err("LZ worker panic".into())))
-                    .collect()
+            let decoded: Vec<Result<Vec<u8>, String>> = parallel_map_bounded(&descs, |&(_, orig, mode, slice)| match mode {
+                0 => {
+                    if slice.len() != orig {
+                        Err("raw LZ block length mismatch".into())
+                    } else {
+                        Ok(slice.to_vec())
+                    }
+                }
+                1 => decompress_lz_block(slice, orig),
+                _ => Err("unknown LZ block mode".into()),
             });
             let mut out = Vec::with_capacity(expected_len);
             for blk in decoded {
@@ -886,6 +909,9 @@ pub fn rans8_decode(src: &[u8], expected_len: usize) -> Result<Vec<u8>, String> 
                 return Err("truncated rANS header".into());
             }
             let unique = u16::from_le_bytes([src[1], src[2]]) as usize;
+            if unique > 256 {
+                return Err("invalid rANS symbol count".into());
+            }
             let mut pos = 3;
             if pos + unique * 3 + 32 > src.len() {
                 return Err("truncated rANS frequency table".into());
@@ -933,18 +959,39 @@ pub fn rans8_decode(src: &[u8], expected_len: usize) -> Result<Vec<u8>, String> 
             for g in 0..full_groups {
                 let base = g * 8;
                 let dst = &mut out[base..base + 8];
-                for lane in 0..8 {
-                    let x = states[lane];
-                    let e = lut[(x & mask) as usize];
-                    dst[lane] = e as u8;
-                    let f = (e >> 8) & 0xFFF;
-                    let rem = e >> 20;
-                    let mut nx = f.wrapping_mul(x >> RANS_BITS).wrapping_add(rem);
-                    while nx < RANS_L && ip < slen {
-                        nx = (nx << 8) | (src[ip] as u32);
-                        ip += 1;
+                if ip + 16 <= slen {
+                    // Fast path: 8 lanes with <= 2 refill bytes each, zero inner bounds checks
+                    for lane in 0..8 {
+                        let x = states[lane];
+                        let e = lut[(x & mask) as usize];
+                        dst[lane] = e as u8;
+                        let f = (e >> 8) & 0xFFF;
+                        let rem = e >> 20;
+                        let mut nx = f.wrapping_mul(x >> RANS_BITS).wrapping_add(rem);
+                        if nx < RANS_L {
+                            nx = (nx << 8) | (src[ip] as u32);
+                            ip += 1;
+                            if nx < RANS_L {
+                                nx = (nx << 8) | (src[ip] as u32);
+                                ip += 1;
+                            }
+                        }
+                        states[lane] = nx;
                     }
-                    states[lane] = nx;
+                } else {
+                    for lane in 0..8 {
+                        let x = states[lane];
+                        let e = lut[(x & mask) as usize];
+                        dst[lane] = e as u8;
+                        let f = (e >> 8) & 0xFFF;
+                        let rem = e >> 20;
+                        let mut nx = f.wrapping_mul(x >> RANS_BITS).wrapping_add(rem);
+                        while nx < RANS_L && ip < slen {
+                            nx = (nx << 8) | (src[ip] as u32);
+                            ip += 1;
+                        }
+                        states[lane] = nx;
+                    }
                 }
             }
             for idx in (full_groups * 8)..expected_len {
@@ -986,7 +1033,7 @@ fn write_substream(dst: &mut Vec<u8>, raw: &[u8]) {
     dst.extend_from_slice(raw);
 }
 
-fn read_substream(src: &[u8], pos: &mut usize) -> Result<Vec<u8>, String> {
+fn read_substream(src: &[u8], pos: &mut usize, max_orig_len: usize) -> Result<Vec<u8>, String> {
     if *pos + 9 > src.len() {
         return Err("truncated substream header".into());
     }
@@ -994,13 +1041,21 @@ fn read_substream(src: &[u8], pos: &mut usize) -> Result<Vec<u8>, String> {
     let mode = src[*pos + 4];
     let comp_len = u32::from_le_bytes(src[*pos + 5..*pos + 9].try_into().unwrap()) as usize;
     *pos += 9;
-    if *pos + comp_len > src.len() {
+    if orig_len > max_orig_len {
+        return Err("substream length exceeds block limit".into());
+    }
+    if pos.checked_add(comp_len).is_none_or(|e| e > src.len()) {
         return Err("truncated substream payload".into());
     }
     let slice = &src[*pos..*pos + comp_len];
     *pos += comp_len;
     match mode {
-        0 => Ok(slice.to_vec()),
+        0 => {
+            if slice.len() != orig_len {
+                return Err("raw substream length mismatch".into());
+            }
+            Ok(slice.to_vec())
+        }
         1 => rans8_decode(slice, orig_len),
         _ => Err("invalid substream mode".into()),
     }
@@ -1234,17 +1289,18 @@ fn decompress_deep_block(src: &[u8], expected_len: usize) -> Result<Vec<u8>, Str
             Ok(body.to_vec())
         }
         2 => {
+            let max_sub = expected_len.saturating_add(64);
             let mut pos = 0;
-            let tokens = read_substream(body, &mut pos)?;
-            let literals = read_substream(body, &mut pos)?;
-            let off_codes = read_substream(body, &mut pos)?;
-            let extras = read_substream(body, &mut pos)?;
+            let tokens = read_substream(body, &mut pos, max_sub)?;
+            let literals = read_substream(body, &mut pos, max_sub)?;
+            let off_codes = read_substream(body, &mut pos, max_sub)?;
+            let extras = read_substream(body, &mut pos, max_sub)?;
             if pos + 4 > body.len() {
                 return Err("truncated off_bits length".into());
             }
             let bits_len = u32::from_le_bytes(body[pos..pos + 4].try_into().unwrap()) as usize;
             pos += 4;
-            if pos + bits_len > body.len() {
+            if pos.checked_add(bits_len).is_none_or(|e| e > body.len()) {
                 return Err("truncated off_bits payload".into());
             }
             let mut bit_reader = BitReader::new(&body[pos..pos + bits_len]);
@@ -1256,7 +1312,7 @@ fn decompress_deep_block(src: &[u8], expected_len: usize) -> Result<Vec<u8>, Str
             let mut ext_i = 0usize;
             let mut rep = [1usize, 4usize, 8usize];
 
-            let read_ext = |ext: &[u8], idx: &mut usize| -> Result<usize, String> {
+            let read_ext = |ext: &[u8], idx: &mut usize, cap: usize| -> Result<usize, String> {
                 let mut total = 0usize;
                 loop {
                     if *idx >= ext.len() {
@@ -1264,7 +1320,10 @@ fn decompress_deep_block(src: &[u8], expected_len: usize) -> Result<Vec<u8>, Str
                     }
                     let b = ext[*idx] as usize;
                     *idx += 1;
-                    total += b;
+                    total = total.checked_add(b).ok_or_else(|| "extra length overflow".to_string())?;
+                    if total > cap {
+                        return Err("extra length exceeds block limit".into());
+                    }
                     if b < 255 {
                         return Ok(total);
                     }
@@ -1275,9 +1334,11 @@ fn decompress_deep_block(src: &[u8], expected_len: usize) -> Result<Vec<u8>, Str
             for (ti, &tok) in tokens.iter().enumerate() {
                 let mut lit_len = (tok >> 4) as usize;
                 if lit_len == 15 {
-                    lit_len += read_ext(&extras, &mut ext_i)?;
+                    lit_len += read_ext(&extras, &mut ext_i, expected_len.saturating_sub(op))?;
                 }
-                if lit_i + lit_len > literals.len() || op + lit_len > expected_len {
+                if lit_i.checked_add(lit_len).is_none_or(|e| e > literals.len())
+                    || op.checked_add(lit_len).is_none_or(|e| e > expected_len)
+                {
                     return Err("truncated split literals".into());
                 }
                 out[op..op + lit_len].copy_from_slice(&literals[lit_i..lit_i + lit_len]);
@@ -1316,9 +1377,9 @@ fn decompress_deep_block(src: &[u8], expected_len: usize) -> Result<Vec<u8>, Str
                 }
                 let mut mlen = (tok & 0x0f) as usize + DEEP_MIN_MATCH;
                 if (tok & 0x0f) == 15 {
-                    mlen += read_ext(&extras, &mut ext_i)?;
+                    mlen += read_ext(&extras, &mut ext_i, expected_len.saturating_sub(op))?;
                 }
-                if op + mlen > expected_len {
+                if op.checked_add(mlen).is_none_or(|e| e > expected_len) {
                     return Err("split output exceeds expected length".into());
                 }
                 copy_match_fast(&mut out, op, dist, mlen);
@@ -1348,17 +1409,7 @@ pub fn compress_deep(src: &[u8]) -> Vec<u8> {
         return Vec::new();
     }
     let chunks: Vec<&[u8]> = src.chunks(DEEP_BLOCK_SIZE).collect();
-    let encoded_blocks: Vec<Vec<u8>> = if chunks.len() >= 2 {
-        std::thread::scope(|s| {
-            let handles: Vec<_> = chunks
-                .iter()
-                .map(|ch| s.spawn(move || compress_deep_block(ch)))
-                .collect();
-            handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
-        })
-    } else {
-        chunks.iter().map(|ch| compress_deep_block(ch)).collect()
-    };
+    let encoded_blocks: Vec<Vec<u8>> = parallel_map_bounded(&chunks, |&ch| compress_deep_block(ch));
 
     let total_payload: usize = encoded_blocks.iter().map(|b| 8 + b.len()).sum();
     let mut out = Vec::with_capacity(4 + total_payload);
@@ -1380,8 +1431,13 @@ pub fn decompress_deep(src: &[u8], expected_len: usize) -> Result<Vec<u8>, Strin
         return Err("truncated deep container".into());
     }
     let num_blocks = u32::from_le_bytes(src[0..4].try_into().unwrap()) as usize;
+    let max_blocks = src.len().saturating_sub(4) / 8;
+    if num_blocks > max_blocks {
+        return Err("corrupt deep container block count".into());
+    }
     let mut pos = 4usize;
     let mut descriptors = Vec::with_capacity(num_blocks);
+    let mut total_orig = 0usize;
     for _ in 0..num_blocks {
         if pos + 8 > src.len() {
             return Err("truncated deep block descriptor".into());
@@ -1389,24 +1445,21 @@ pub fn decompress_deep(src: &[u8], expected_len: usize) -> Result<Vec<u8>, Strin
         let orig = u32::from_le_bytes(src[pos..pos + 4].try_into().unwrap()) as usize;
         let comp = u32::from_le_bytes(src[pos + 4..pos + 8].try_into().unwrap()) as usize;
         pos += 8;
-        if pos + comp > src.len() {
+        if pos.checked_add(comp).is_none_or(|e| e > src.len()) {
             return Err("truncated deep block slice".into());
+        }
+        total_orig = total_orig.checked_add(orig).ok_or_else(|| "deep total length overflow".to_string())?;
+        if total_orig > expected_len {
+            return Err("deep container exceeds expected length".into());
         }
         descriptors.push((orig, &src[pos..pos + comp]));
         pos += comp;
     }
+    if total_orig != expected_len {
+        return Err("deep container total length mismatch".into());
+    }
 
-    let decoded_blocks: Vec<Result<Vec<u8>, String>> = if descriptors.len() >= 2 {
-        std::thread::scope(|s| {
-            let handles: Vec<_> = descriptors
-                .iter()
-                .map(|&(orig, slice)| s.spawn(move || decompress_deep_block(slice, orig)))
-                .collect();
-            handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("worker panic".into()))).collect()
-        })
-    } else {
-        descriptors.iter().map(|&(orig, slice)| decompress_deep_block(slice, orig)).collect()
-    };
+    let decoded_blocks: Vec<Result<Vec<u8>, String>> = parallel_map_bounded(&descriptors, |&(orig, slice)| decompress_deep_block(slice, orig));
 
     let mut out = Vec::with_capacity(expected_len);
     for res in decoded_blocks {
@@ -1482,11 +1535,23 @@ pub fn decode_kcas(data: &[u8]) -> Result<Vec<u8>, String> {
         return Err(format!("unsupported KCAS version {ver}"));
     }
     let flags = u32::from_le_bytes(data[8..12].try_into().unwrap());
-    let orig_len = u64::from_le_bytes(data[12..20].try_into().unwrap()) as usize;
+    if flags & !CODEC_MASK != 0 {
+        return Err(format!("unsupported KCAS flags {flags:#x}"));
+    }
+    let orig_len_u64 = u64::from_le_bytes(data[12..20].try_into().unwrap());
+    let orig_len = usize::try_from(orig_len_u64).map_err(|_| "KCAS length overflow".to_string())?;
     let expected_hash = u64::from_le_bytes(data[20..28].try_into().unwrap());
     let body = &data[HEADER_LEN..];
 
-    let raw = match flags & CODEC_MASK {
+    let codec = flags & CODEC_MASK;
+    if codec == CODEC_RAW && orig_len != body.len() {
+        return Err(format!("KCAS raw length mismatch: {} vs {orig_len}", body.len()));
+    }
+    if codec != CODEC_RAW && orig_len > body.len().saturating_mul(2048).max(256 * 1024) {
+        return Err("KCAS decompressed length exceeds safety bound".into());
+    }
+
+    let raw = match codec {
         CODEC_RAW => body.to_vec(),
         CODEC_LZ => decompress_lz(body, orig_len)?,
         CODEC_DEEP => decompress_deep(body, orig_len)?,

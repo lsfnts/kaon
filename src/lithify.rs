@@ -284,7 +284,7 @@ fn code_of(b: &[u8]) -> Option<Code> {
                 }
             }
             b'<' if names_file(&out[line_start..]) => {
-                let line = b[i..].split(|c| *c == b'\n').next().unwrap_or_default();
+                let line = &b[i..i + crate::simd::find_byte(&b[i..], b'\n')];
                 if let Some(end) = line.iter().position(|c| *c == b'>') {
                     let name = &line[..end];
                     if name.windows(2).any(|w| w == b"//" || w == b"/*") || name.iter().any(|c| matches!(c, b'"' | b'\'')) {
@@ -1488,10 +1488,18 @@ pub fn semantic_token_hash(src: &str) -> u64 {
     let mut norm = Vec::with_capacity(b.len());
     let mut i = 0usize;
     let mut pending_space = false;
+    let needs_space = |prev: u8, cur: u8| -> bool {
+        let is_id = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80;
+        let is_delim = |c: u8| matches!(c, b'(' | b')' | b'{' | b'}' | b'[' | b']' | b';' | b',' | b'\n');
+        if is_delim(prev) || is_delim(cur) {
+            return false;
+        }
+        (is_id(prev) && is_id(cur)) || (!is_id(prev) && !is_id(cur))
+    };
     while i < b.len() {
         // String / char literals: preserve verbatim
         if b[i] == b'"' || b[i] == b'\'' {
-            if pending_space && !norm.is_empty() {
+            if pending_space && let Some(&prev) = norm.last() && needs_space(prev, b[i]) {
                 norm.push(b' ');
             }
             pending_space = false;
@@ -1552,7 +1560,7 @@ pub fn semantic_token_hash(src: &str) -> u64 {
             i += 1;
             continue;
         }
-        if pending_space && !norm.is_empty() && norm.last() != Some(&b'\n') {
+        if pending_space && let Some(&prev) = norm.last() && needs_space(prev, b[i]) {
             norm.push(b' ');
         }
         pending_space = false;

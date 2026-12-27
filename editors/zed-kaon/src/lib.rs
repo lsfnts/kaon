@@ -165,9 +165,9 @@ impl zed::Extension for KaonExtension {
                 "Kaon Clang Static Analyzer".to_string(),
                 vec!["inspect".to_string(), "analyze".to_string(), file_arg()?, "--workspace".to_string(), root],
             ),
-            "kaon-godot" => (
-                "Kaon Godot Hot-Path & Binding Audit".to_string(),
-                vec!["inspect".to_string(), "godot-audit".to_string(), file_arg()?, "--workspace".to_string(), root],
+            "kaon-hotpath" => (
+                "Kaon Real-Time Hot-Path & ABI Audit".to_string(),
+                vec!["inspect".to_string(), "hotpath".to_string(), file_arg()?, "--workspace".to_string(), root],
             ),
             other => return Err(format!("unknown slash command `{other}`")),
         };

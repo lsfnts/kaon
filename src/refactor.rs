@@ -1279,23 +1279,6 @@ const STL_HEADERS: &[(&str, &str)] = &[
     ("size_t", "<cstddef>"), ("byte", "<cstddef>"), ("numeric_limits", "<limits>"),
     ("is_same_v", "<type_traits>"), ("decay_t", "<type_traits>"), ("same_as", "<concepts>"),
     ("integral", "<concepts>"), ("invocable", "<concepts>"), ("sqrt", "<cmath>"), ("abs", "<cmath>"),
-    // Godot Engine core & scene headers (only triggered on matching undeclared-symbol diagnostics)
-    ("Vector2", "\"core/math/vector2.h\""), ("Vector2i", "\"core/math/vector2i.h\""),
-    ("Vector3", "\"core/math/vector3.h\""), ("Vector3i", "\"core/math/vector3i.h\""),
-    ("Vector4", "\"core/math/vector4.h\""), ("Basis", "\"core/math/basis.h\""),
-    ("Quaternion", "\"core/math/quaternion.h\""), ("Transform3D", "\"core/math/transform_3d.h\""),
-    ("Transform2D", "\"core/math/transform_2d.h\""), ("AABB", "\"core/math/aabb.h\""),
-    ("Color", "\"core/math/color.h\""), ("String", "\"core/string/ustring.h\""),
-    ("StringName", "\"core/string/string_name.h\""), ("NodePath", "\"core/string/node_path.h\""),
-    ("Variant", "\"core/variant/variant.h\""), ("TypedArray", "\"core/variant/typed_array.h\""),
-    ("Dictionary", "\"core/variant/dictionary.h\""), ("Callable", "\"core/variant/callable.h\""),
-    ("PackedByteArray", "\"core/variant/variant.h\""), ("PackedFloat32Array", "\"core/variant/variant.h\""),
-    ("Ref", "\"core/object/ref_counted.h\""), ("RefCounted", "\"core/object/ref_counted.h\""),
-    ("ClassDB", "\"core/object/class_db.h\""), ("RID", "\"core/templates/rid.h\""),
-    ("LocalVector", "\"core/templates/local_vector.h\""), ("HashMap", "\"core/templates/hash_map.h\""),
-    ("Resource", "\"core/io/resource.h\""), ("Node", "\"scene/main/node.h\""),
-    ("Node3D", "\"scene/3d/node_3d.h\""), ("Node2D", "\"scene/2d/node_2d.h\""),
-    ("Control", "\"scene/gui/control.h\""),
 ];
 
 /// Emits deterministic, sorted `Add #include <header>` quick-fixes for undeclared C++23 STL
@@ -1484,87 +1467,7 @@ pub fn pack_struct_fields(
     })
 }
 
-// ---------------------------------------------------------------------------
-// 12. Godot `GDCLASS` `_bind_methods()` Stub Generator
-// ---------------------------------------------------------------------------
 
-/// For a Godot `GDCLASS(ClassName, Base)` class missing `_bind_methods()`, generates
-/// `static void _bind_methods();` and `ClassDB::bind_method(D_METHOD(...), &ClassName::...);` stubs.
-pub fn generate_godot_bind_methods(file: &str, text: &str, line: usize) -> Option<RefactorAction> {
-    let lines: Vec<&str> = text.lines().collect();
-    let (block_start, block_end) = find_enclosing_block(&lines, line)?;
-    let body_slice = &lines[block_start..=block_end];
-    let gd_line = body_slice.iter().find(|l| l.trim().starts_with("GDCLASS("))?;
-    let inner = gd_line.trim().strip_prefix("GDCLASS(")?.split(')').next()?;
-    let class_name = inner.split(',').next()?.trim();
-    if class_name.is_empty() || body_slice.iter().any(|l| l.contains("_bind_methods")) {
-        return None;
-    }
-
-    // Collect public non-static, non-constructor/destructor methods to bind.
-    let mut methods: Vec<(String, Vec<String>)> = Vec::new();
-    let mut in_public = lines[block_start].trim().starts_with("struct ");
-    for raw in &lines[(block_start + 1)..block_end] {
-        let t = raw.trim();
-        if t.starts_with("public:") { in_public = true; continue; }
-        if t.starts_with("protected:") || t.starts_with("private:") { in_public = false; continue; }
-        if !in_public || t.starts_with("//") || t.starts_with("GDCLASS") || t.starts_with("static ") || t.starts_with('~') {
-            continue;
-        }
-        if let Some(lp) = t.find('(') {
-            if let Some(rp) = t[lp..].find(')') {
-                let before = t[..lp].trim();
-                let mname = before.split_whitespace().last().unwrap_or("").trim_start_matches(['*', '&']);
-                if !mname.is_empty()
-                    && mname != class_name
-                    && !mname.starts_with('_')
-                    && mname.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                {
-                    let params_str = &t[lp + 1..lp + rp];
-                    let pnames: Vec<String> = params_str
-                        .split(',')
-                        .filter_map(|p| {
-                            let p = p.split('=').next().unwrap_or(p).trim();
-                            if p.is_empty() || p == "void" { return None; }
-                            p.split_whitespace().last().map(|s| s.trim_start_matches(['*', '&']).to_string())
-                        })
-                        .collect();
-                    methods.push((mname.to_string(), pnames));
-                }
-            }
-        }
-    }
-
-    let indent = leading_indent(lines[block_start]);
-    let mut stub = format!("{indent}protected:\n{indent}  static void _bind_methods() {{\n");
-    for (m, pnames) in &methods {
-        if pnames.is_empty() {
-            stub.push_str(&format!(
-                "{indent}    ClassDB::bind_method(D_METHOD(\"{m}\"), &{class_name}::{m});\n"
-            ));
-        } else {
-            let args: Vec<String> = pnames.iter().map(|p| format!("\"{p}\"")).collect();
-            stub.push_str(&format!(
-                "{indent}    ClassDB::bind_method(D_METHOD(\"{m}\", {}), &{class_name}::{m});\n",
-                args.join(", ")
-            ));
-        }
-    }
-    stub.push_str(&format!("{indent}  }}\n"));
-
-    Some(RefactorAction {
-        title: format!("Kaon: Generate Godot `_bind_methods()` for `{class_name}` ({} method(s))", methods.len()),
-        kind: "refactor.rewrite.godot_bind_methods",
-        edits: vec![TextEdit {
-            file: file.to_string(),
-            start_line: block_end,
-            start_col: 0,
-            end_line: block_end,
-            end_col: 0,
-            new_text: stub,
-        }],
-    })
-}
 
 // ---------------------------------------------------------------------------
 // 13. Clang-Verified Unused `#include` Pruning
@@ -1725,84 +1628,37 @@ pub fn verify_refactor_cross_tu(
 }
 
 // ---------------------------------------------------------------------------
-// 15. Godot `_bind_methods()` / `ADD_PROPERTY` Consistency Checker
-// ---------------------------------------------------------------------------
-
-/// Checks a Godot C++ source/header for unbound `ADD_PROPERTY` getter/setter method names.
-pub fn check_godot_bind_consistency(text: &str) -> Vec<String> {
-    let mut bound: HashSet<String> = HashSet::new();
-    let mut rest = text;
-    while let Some(pos) = rest.find("D_METHOD(") {
-        let after = &rest[pos + "D_METHOD(".len()..];
-        if let Some(q1) = after.find('"') {
-            if let Some(q2) = after[q1 + 1..].find('"') {
-                let m = &after[q1 + 1..q1 + 1 + q2];
-                if !m.is_empty() {
-                    bound.insert(m.to_string());
-                }
-            }
-        }
-        rest = after;
-    }
-
-    let mut warnings = Vec::new();
-    let mut scan = text;
-    while let Some(pos) = scan.find("ADD_PROPERTY(") {
-        let after = &scan[pos + "ADD_PROPERTY(".len()..];
-        let end = after.find(';').unwrap_or(after.len());
-        let stmt = &after[..end];
-        let mut lits = Vec::new();
-        let mut s = stmt;
-        while let Some(q1) = s.find('"') {
-            if let Some(q2) = s[q1 + 1..].find('"') {
-                lits.push(&s[q1 + 1..q1 + 1 + q2]);
-                s = &s[q1 + 1 + q2 + 1..];
-            } else {
-                break;
-            }
-        }
-        if lits.len() >= 3 {
-            let setter = lits[lits.len() - 2];
-            let getter = lits[lits.len() - 1];
-            if !setter.is_empty() && !bound.contains(setter) {
-                warnings.push(format!("ADD_PROPERTY setter `{setter}` is not bound via `D_METHOD(\"{setter}\", ...)`"));
-            }
-            if !getter.is_empty() && !bound.contains(getter) {
-                warnings.push(format!("ADD_PROPERTY getter `{getter}` is not bound via `D_METHOD(\"{getter}\", ...)`"));
-            }
-        }
-        scan = &after[end..];
-    }
-    warnings
-}
-
-// ---------------------------------------------------------------------------
-// 16. Godot Engine Hot-Path, Binding & ABI Padding Auditor
+// 15. Universal C++23 Real-Time / Hot-Path, Noexcept & ABI Padding Auditor
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GodotAuditFinding {
-    pub category: String, // "hotpath-alloc" | "hotpath-lock" | "bind-consistency" | "abi-padding"
+pub struct HotpathFinding {
+    pub category: String, // "hotpath-alloc" | "hotpath-lock" | "noexcept-throw" | "abi-padding"
     pub line: usize,      // 0-based
     pub symbol: String,
     pub message: String,
 }
 
-/// Audits a Godot C++23 source/header for real-time frame-budget violations (transitive heap
-/// allocations or mutex locks inside `_process` / `_physics_process` / `_integrate_forces` / DSP
-/// callbacks), unbound `ADD_PROPERTY` getters/setters, missing `_bind_methods()`, and ABI padding waste.
-pub fn audit_godot_hotpath(ws: &CppWorkspaceIndex, file: &str, text: &str) -> Vec<GodotAuditFinding> {
+/// Universal C++23 hot-path & real-time safety auditor: inspects functions marked
+/// `noexcept`, `[[gnu::hot]]`, `[[clang::nonblocking]]`, `[[clang::nonallocating]]`,
+/// or `// kaon:hot` / `// kaon:realtime` for transitive heap allocations, mutex locks,
+/// or exceptions via the call-graph effect analyzer, plus Clang ABI record padding waste.
+pub fn audit_hotpath(ws: &CppWorkspaceIndex, file: &str, text: &str) -> Vec<HotpathFinding> {
     let mut findings = Vec::new();
+    let lines: Vec<&str> = text.lines().collect();
 
-    // 1. Transitive call-graph effect violations inside real-time Godot / DSP hot-path hooks
-    let is_hotpath = |name: &str| {
-        matches!(
-            name,
-            "_process" | "_physics_process" | "_integrate_forces" | "mix" | "process_frame" | "render_frame"
-        )
-    };
     for eff in ws.analyze_effects(file) {
-        if !is_hotpath(&eff.name) {
+        let prev = if eff.line > 0 { lines.get(eff.line - 1).copied().unwrap_or("") } else { "" };
+        let cur = lines.get(eff.line).copied().unwrap_or("");
+        let combined = format!("{prev} {cur}");
+        let is_noexcept = cur.contains("noexcept");
+        let is_nonblocking = combined.contains("clang::nonblocking")
+            || combined.contains("clang::nonallocating")
+            || combined.contains("gnu::hot")
+            || combined.contains("kaon:hot")
+            || combined.contains("kaon:realtime");
+
+        if !is_noexcept && !is_nonblocking {
             continue;
         }
         let via_note = if eff.via.is_empty() {
@@ -1810,55 +1666,46 @@ pub fn audit_godot_hotpath(ws: &CppWorkspaceIndex, file: &str, text: &str) -> Ve
         } else {
             format!(" (transitively via `{}`)", eff.via.join("`, `"))
         };
-        if eff.allocates {
-            findings.push(GodotAuditFinding {
+        if is_noexcept && eff.throws {
+            findings.push(HotpathFinding {
+                category: "noexcept-throw".into(),
+                line: eff.line,
+                symbol: eff.qualified.clone(),
+                message: format!("`noexcept` function `{}` can throw{via_note}", eff.name),
+            });
+        }
+        if is_nonblocking && eff.allocates {
+            findings.push(HotpathFinding {
                 category: "hotpath-alloc".into(),
                 line: eff.line,
                 symbol: eff.qualified.clone(),
-                message: format!("Heap allocation in real-time hook `{}`{via_note}", eff.name),
+                message: format!("Heap allocation in hot/nonblocking function `{}`{via_note}", eff.name),
             });
         }
-        if eff.locks {
-            findings.push(GodotAuditFinding {
+        if is_nonblocking && eff.locks {
+            findings.push(HotpathFinding {
                 category: "hotpath-lock".into(),
                 line: eff.line,
                 symbol: eff.qualified.clone(),
-                message: format!("Mutex lock in real-time hook `{}`{via_note}", eff.name),
+                message: format!("Mutex lock in hot/nonblocking function `{}`{via_note}", eff.name),
             });
         }
     }
 
-    // 2. Godot ADD_PROPERTY / D_METHOD consistency + missing _bind_methods()
-    for w in check_godot_bind_consistency(text) {
-        findings.push(GodotAuditFinding {
-            category: "bind-consistency".into(),
-            line: 0,
-            symbol: "_bind_methods".into(),
-            message: w,
-        });
-    }
-    if text.contains("GDCLASS(") && !text.contains("_bind_methods") {
-        let ln = text.lines().position(|l| l.contains("GDCLASS(")).unwrap_or(0);
-        findings.push(GodotAuditFinding {
-            category: "bind-consistency".into(),
-            line: ln,
-            symbol: "GDCLASS".into(),
-            message: "Class declares `GDCLASS(...)` without a `_bind_methods()` declaration".into(),
-        });
-    }
-
-    // 3. Clang ABI record layout padding waste check
-    for lay in crate::clang_sema::query_record_layouts(ws, file, text) {
-        if lay.savings_bytes > 0 {
-            findings.push(GodotAuditFinding {
-                category: "abi-padding".into(),
-                line: 0,
-                symbol: lay.name.clone(),
-                message: format!(
-                    "`{}` wastes {} B of ABI padding ({} B -> {} B optimal; run `kaon refactor pack-struct`)",
-                    lay.name, lay.savings_bytes, lay.sizeof_bytes, lay.optimal_sizeof
-                ),
-            });
+    // Clang ABI record layout padding waste check (only when file is materialized and declares a record)
+    if std::path::Path::new(file).is_file() && (text.contains("struct ") || text.contains("class ")) {
+        for lay in crate::clang_sema::query_record_layouts(ws, file, text) {
+            if lay.savings_bytes > 0 {
+                findings.push(HotpathFinding {
+                    category: "abi-padding".into(),
+                    line: 0,
+                    symbol: lay.name.clone(),
+                    message: format!(
+                        "`{}` wastes {} B of ABI padding ({} B -> {} B optimal; run `kaon refactor pack-struct`)",
+                        lay.name, lay.savings_bytes, lay.sizeof_bytes, lay.optimal_sizeof
+                    ),
+                });
+            }
         }
     }
     findings
@@ -1900,9 +1747,6 @@ pub fn collect_refactor_actions(
         actions.push(a);
     }
     if let Some(a) = pack_struct_fields(ws, file, text, sl) {
-        actions.push(a);
-    }
-    if let Some(a) = generate_godot_bind_methods(file, text, sl) {
         actions.push(a);
     }
     if sl <= 2 {
@@ -2093,26 +1937,7 @@ int compute(int scale) {
             assert!(vr_pack.passed, "packed struct must verify cleanly: {:?}", vr_pack);
         }
 
-        // 8. Godot GDCLASS _bind_methods() stub generator + Godot core header auto-include
-        let gd = "class VehicleNode : public Node3D {\n  GDCLASS(VehicleNode, Node3D);\npublic:\n  void set_rpm(double rpm);\n  double get_rpm() const;\n};\n";
-        let bind_act = generate_godot_bind_methods("vehicle.h", gd, 0).expect("generate_godot_bind_methods");
-        let bound = apply_text_edits(gd, &bind_act.edits);
-        assert!(bound.contains("static void _bind_methods()"), "bound:\n{bound}");
-        assert!(bound.contains("ClassDB::bind_method(D_METHOD(\"set_rpm\", \"rpm\"), &VehicleNode::set_rpm);"), "bound:\n{bound}");
-        assert!(bound.contains("ClassDB::bind_method(D_METHOD(\"get_rpm\"), &VehicleNode::get_rpm);"), "bound:\n{bound}");
-
-        let gd_missing = "void move(Vector3 pos);\n";
-        let gd_ai = auto_include_for_diagnostics("m.h", gd_missing, &["unknown type name 'Vector3'".into()]);
-        assert_eq!(gd_ai.len(), 1);
-        assert!(apply_text_edits(gd_missing, &gd_ai[0].edits).starts_with("#include \"core/math/vector3.h\"\n"));
-
-        // 9. Godot ADD_PROPERTY consistency checker
-        let gd_props = "ClassDB::bind_method(D_METHOD(\"get_rpm\"), &V::get_rpm);\nADD_PROPERTY(PropertyInfo(Variant::FLOAT, \"rpm\"), \"set_rpm\", \"get_rpm\");\n";
-        let warns = check_godot_bind_consistency(gd_props);
-        assert_eq!(warns.len(), 1, "warns: {:?}", warns);
-        assert!(warns[0].contains("set_rpm"));
-
-        // 10. Clang-verified unused #include pruning + cross-TU atomic verification
+        // 8. Clang-verified unused #include pruning + cross-TU atomic verification + universal hot-path auditor
         if crate::clang_sema::ClangToolchain::discover().clang_pp.is_some() {
             let dir = normalize(&slashes(&format!(
                 "{}/kaon_prune_xtu_{}",
@@ -2142,14 +1967,14 @@ int compute(int scale) {
             let xtu = verify_refactor_cross_tu(&ws2, &used_h, orig_used, broken_used);
             assert!(!xtu.passed, "cross-TU verify must catch broken includer main.cpp: {:?}", xtu);
 
-            // 11. Godot hot-path & thread-safety auditor (catches transitive alloc in _physics_process + missing _bind_methods)
-            let gd_hot = join(&dir, "car_node.cpp");
-            let gd_hot_src = "class CarNode {\n  GDCLASS(CarNode, Node3D)\n};\nvoid alloc_helper() { auto p = std::make_unique<int>(1); }\nvoid _physics_process(double dt) { alloc_helper(); }\n";
-            fs::write(&gd_hot, gd_hot_src).unwrap();
-            ws2.update_file(&gd_hot, gd_hot_src);
-            let audit = audit_godot_hotpath(&ws2, &gd_hot, gd_hot_src);
+            // 9. Universal C++23 hot-path & noexcept auditor (transitive alloc in [[clang::nonblocking]] + throw in noexcept)
+            let hot_f = join(&dir, "hot.cpp");
+            let hot_src = "void alloc_helper() { auto p = std::make_unique<int>(1); }\nvoid throw_helper() { throw 1; }\n[[clang::nonblocking]]\nvoid step_frame(double dt) { alloc_helper(); }\nvoid safe_fn() noexcept { throw_helper(); }\n";
+            fs::write(&hot_f, hot_src).unwrap();
+            ws2.update_file(&hot_f, hot_src);
+            let audit = audit_hotpath(&ws2, &hot_f, hot_src);
             assert!(audit.iter().any(|f| f.category == "hotpath-alloc"), "audit: {:?}", audit);
-            assert!(audit.iter().any(|f| f.category == "bind-consistency"), "audit: {:?}", audit);
+            assert!(audit.iter().any(|f| f.category == "noexcept-throw"), "audit: {:?}", audit);
             let _ = fs::remove_dir_all(&dir);
         }
     }

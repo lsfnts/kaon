@@ -8,6 +8,8 @@ mod cpp_index;
 mod cpp_modules;
 mod exec;
 mod fmt;
+#[cfg(test)]
+mod fuzz;
 mod funcs;
 mod interp;
 mod introspect;

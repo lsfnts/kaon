@@ -1897,23 +1897,6 @@ pub fn index_cpp_text(file: &str, text: &str, include_dirs: &[String], root: &st
             if is_def {
                 entered_scope = Some((None, idx));
             }
-        } else if let Some(rest) = code.strip_prefix("GDCLASS(") {
-            if let Some(inner) = rest.split(')').next() {
-                let mut parts = inner.split(',');
-                let derived = parts.next().map(str::trim).unwrap_or("");
-                let base = parts.next().map(str::trim).unwrap_or("");
-                if !derived.is_empty() && !base.is_empty() {
-                    if let Some(sym) = symbols
-                        .iter_mut()
-                        .rev()
-                        .find(|s| (s.kind == SYM_CLASS || s.kind == SYM_STRUCT) && s.name == derived)
-                    {
-                        if !sym.base_types.iter().any(|b| b == base) {
-                            sym.base_types.push(base.to_string());
-                        }
-                    }
-                }
-            }
         }
 
         let (opens, closes) = count_braces(code);
@@ -2700,14 +2683,14 @@ int add(int a, int b) {
     }
 
     #[test]
-    fn gdclass_and_call_graph_effects() {
+    fn inheritance_and_call_graph_effects() {
         let dir = normalize(&slashes(&std::env::temp_dir().join(format!("kaon-eff-{}", std::process::id())).to_string_lossy()));
         let _ = fs::remove_dir_all(&dir);
         mkdir(&dir).unwrap();
-        let hdr = join(&dir, "player.hpp");
+        let hdr = join(&dir, "entity.hpp");
         fs::write(
             &hdr,
-            "class Player : public Node3D {\n  GDCLASS(Player, Node3D)\n};\nclass CustomRes {\n  GDCLASS(CustomRes, Resource)\n};\n",
+            "class Entity : public Transformable {};\nclass Asset : public RefCounted {};\n",
         )
         .unwrap();
         let cpp = join(&dir, "sim.cpp");
@@ -2724,9 +2707,9 @@ int pure_add(int a, int b) { return a + b; }
         .unwrap();
         let mut ws = CppWorkspaceIndex::new(&dir);
         ws.index_workspace();
-        let fidx = ws.files.get(&hdr).expect("player.hpp indexed");
-        let cres = fidx.symbols.iter().find(|s| s.name == "CustomRes").expect("CustomRes");
-        assert!(cres.base_types.iter().any(|b| b == "Resource"), "base_types: {:?}", cres.base_types);
+        let fidx = ws.files.get(&hdr).expect("entity.hpp indexed");
+        let asset = fidx.symbols.iter().find(|s| s.name == "Asset").expect("Asset");
+        assert!(asset.base_types.iter().any(|b| b == "RefCounted"), "base_types: {:?}", asset.base_types);
 
         let effects = ws.analyze_effects(&cpp);
         let outer = effects.iter().find(|e| e.name == "outer_tick").expect("outer_tick");

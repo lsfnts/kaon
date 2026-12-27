@@ -896,7 +896,7 @@ pub fn apply_tidy_fixes(text: &str, fixes: &[TidyFix]) -> String {
 pub fn byte_offset_to_line_col(text: &str, offset: usize) -> (usize, usize) {
     let clamped = offset.min(text.len());
     let prefix = &text[..clamped];
-    let line = prefix.bytes().filter(|&b| b == b'\n').count();
+    let line = crate::simd::count_byte(prefix.as_bytes(), b'\n');
     let col = prefix.rfind('\n').map(|i| clamped - i - 1).unwrap_or(clamped);
     (line, col)
 }

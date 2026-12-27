@@ -434,13 +434,12 @@ pub fn refactor_cmd(args: &[String]) -> Result<u8, String> {
             | "deducing-this"
             | "range-for"
             | "pack-struct"
-            | "godot-bind"
             | "prune-includes"
     ) {
         return refactor_ast_cmd(op, &args[1..]);
     }
     if op != "rename" || args.len() < 3 {
-        return Err("usage: kaon refactor <rename OLD NEW [SOURCE_DIR] | extract-var FILE SL:SC-EL:EC [--name X] | extract-fn FILE SL:SC-EL:EC [--name F] | inline-var FILE LINE:COL | gen-def FILE LINE | pragma-once FILE | prune-includes FILE | implement-overrides FILE LINE | deducing-this FILE LINE | range-for FILE LINE | pack-struct FILE LINE | godot-bind FILE LINE> [--workspace DIR] [--verify] [--apply|--dry-run] [--json]".into());
+        return Err("usage: kaon refactor <rename OLD NEW [SOURCE_DIR] | extract-var FILE SL:SC-EL:EC [--name X] | extract-fn FILE SL:SC-EL:EC [--name F] | inline-var FILE LINE:COL | gen-def FILE LINE | pragma-once FILE | prune-includes FILE | implement-overrides FILE LINE | deducing-this FILE LINE | range-for FILE LINE | pack-struct FILE LINE> [--workspace DIR] [--verify] [--apply|--dry-run] [--json]".into());
     }
     let old_name = &args[1];
     let new_name = &args[2];
@@ -620,10 +619,6 @@ fn refactor_ast_cmd(op: &str, args: &[String]) -> Result<u8, String> {
         "pack-struct" => {
             let (ln, _) = parse_pos_pair(pos_arg)?;
             crate::refactor::pack_struct_fields(&ws, &file, &text, ln)
-        }
-        "godot-bind" => {
-            let (ln, _) = parse_pos_pair(pos_arg)?;
-            crate::refactor::generate_godot_bind_methods(&file, &text, ln)
         }
         "prune-includes" => crate::refactor::prune_unused_includes(&ws, &file, &text),
         _ => None,
@@ -926,7 +921,7 @@ pub fn modularize_cmd(args: &[String]) -> Result<u8, String> {
 pub fn inspect_cmd(args: &[String]) -> Result<u8, String> {
     if args.len() < 2 {
         return Err(
-            "usage: kaon inspect <hover|symbols|references|tokens|inlay|links|modules|module-plan|sema|macros|tidy|analyze|layout|includes|remarks|time|effects|godot-bind|godot-audit|api-diff|toolchain> <FILE> [FILE2|LINE:COL] [--workspace DIR]"
+            "usage: kaon inspect <hover|symbols|references|tokens|inlay|links|modules|module-plan|sema|macros|tidy|analyze|layout|includes|remarks|time|effects|hotpath|api-diff|toolchain> <FILE> [FILE2|LINE:COL] [--workspace DIR]"
                 .into(),
         );
     }
@@ -1120,12 +1115,8 @@ pub fn inspect_cmd(args: &[String]) -> Result<u8, String> {
                     .collect(),
             )
         }
-        "godot-bind" => {
-            let warns = crate::refactor::check_godot_bind_consistency(&text);
-            json!({"file": file, "warnings": warns})
-        }
-        "godot-audit" => {
-            let findings = crate::refactor::audit_godot_hotpath(&ws, &file, &text);
+        "hotpath" => {
+            let findings = crate::refactor::audit_hotpath(&ws, &file, &text);
             Json::Array(
                 findings
                     .into_iter()
