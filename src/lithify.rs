@@ -862,6 +862,25 @@ impl FileState {
         }
     }
 
+    /// Zero-allocation digest equality check against a stored manifest digest string.
+    #[inline]
+    fn matches_digest(&self, comments: Comments, known: &str) -> bool {
+        use std::io::Write;
+        let mut buf = [0u8; 48];
+        let mut cur = std::io::Cursor::new(&mut buf[..]);
+        let ok = match (comments, self.code) {
+            (Comments::SkipInC, Some((hash, len, false))) | (Comments::SkipInCxx, Some((hash, len, _))) => {
+                write!(cur, "code-{hash:016x}-{len:x}").is_ok()
+            }
+            _ => write!(cur, "{:016x}-{:x}", self.hash, self.len).is_ok(),
+        };
+        if !ok {
+            return false;
+        }
+        let n = cur.position() as usize;
+        &buf[..n] == known.as_bytes()
+    }
+
     /// Whether it was surely written before `start`. Time stamps are coarser than the clock.
     fn is_older_than(&self, start: Duration) -> bool {
         self.modified + Duration::from_millis(20) <= start
@@ -933,14 +952,15 @@ const L0_SHARDS: usize = 64;
 const KMF_MAGIC: &[u8; 4] = b"KMF6";
 const KMF_VERSION: u32 = 1;
 
-/// 64-shard lock-striped RwLock L0 file-state cache eliminating cross-worker Mutex contention.
+/// 64-shard lock-striped RwLock L0 file-state cache backed by FxHashMap,
+/// eliminating cross-worker Mutex contention and SipHash overhead on hot header lookups.
 struct ShardedL0Cache {
-    shards: [RwLock<HashMap<String, (FileState, Duration)>>; L0_SHARDS],
+    shards: [RwLock<crate::exec::FxHashMap<String, (FileState, Duration)>>; L0_SHARDS],
 }
 
 impl ShardedL0Cache {
     fn new() -> Self {
-        Self { shards: std::array::from_fn(|_| RwLock::new(HashMap::new())) }
+        Self { shards: std::array::from_fn(|_| RwLock::new(crate::exec::FxHashMap::default())) }
     }
     #[inline]
     fn shard_idx(path: &str) -> usize {
@@ -1354,7 +1374,8 @@ impl CacheSession {
             let states = self.file_states_batch(&resolved);
             let headers_ok = states.iter().zip(&entry.headers).all(|(st, (_, known))| {
                 let Some(state) = st else { return false };
-                !state.uncacheable && (state.text(Comments::Count) == *known || state.text(p.comments) == *known)
+                !state.uncacheable
+                    && (state.matches_digest(Comments::Count, known) || state.matches_digest(p.comments, known))
             });
             if !headers_ok {
                 continue;
@@ -2538,5 +2559,23 @@ mod tests {
         assert!(has_embed_token(b"#embed \"data.bin\"\n"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_state_matches_digest_parity() {
+        for sample in [
+            b"int x = 1; // comment\n".as_slice(),
+            b"const char *s = R\"(raw)\";\n".as_slice(),
+            b"int n = 1'000;\n".as_slice(),
+            b"".as_slice(),
+        ] {
+            let st = FileState::new(Duration::ZERO, sample);
+            for mode in [Comments::Count, Comments::SkipInC, Comments::SkipInCxx] {
+                let expected = st.text(mode);
+                assert!(st.matches_digest(mode, &expected), "parity failed for {mode:?}");
+                assert!(!st.matches_digest(mode, "0000000000000000-0"));
+                assert!(!st.matches_digest(mode, &format!("{expected}x")));
+            }
+        }
     }
 }

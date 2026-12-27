@@ -1538,6 +1538,32 @@ pub fn bench_cmd(args: &[String]) -> Result<u8, String> {
     let arch = crate::cpp_index::analyze_include_architecture_edges(&edges);
     let tarjan_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
 
+    // 7. KDEP v4 interned dependency DB benchmark (200 TUs x 100 shared headers = 20,000 dep edges)
+    let shared_hdrs: Vec<String> = (0..100).map(|h| format!("include/engine/core/module_{h:03}.hpp")).collect();
+    let mut deps_db = std::collections::HashMap::with_capacity(200);
+    let mut raw_dep_bytes = 0usize;
+    for t in 0..200usize {
+        let out = format!("obj/unit_{t:03}.o");
+        raw_dep_bytes += out.len() + 16 + shared_hdrs.iter().map(|s| s.len() + 4).sum::<usize>();
+        deps_db.insert(
+            out,
+            crate::exec::DepsEntry {
+                mtime_ns: 1_700_000_000_000 + t as u64,
+                deps: shared_hdrs.clone(),
+                env: Vec::new(),
+                shadows: Vec::new(),
+            },
+        );
+    }
+    let kdep_bytes = crate::exec::encode_deps_db_v4(&deps_db);
+    let kdep_ratio = (raw_dep_bytes as f64) / (kdep_bytes.len().max(1) as f64);
+    let t0 = Instant::now();
+    for _ in 0..8 {
+        let dec = crate::exec::decode_deps_db_bytes(&kdep_bytes);
+        acc = acc.wrapping_add(dec.len());
+    }
+    let kdep_dec_us = (t0.elapsed().as_secs_f64() * 1_000_000.0) / 8.0;
+
     if as_json {
         println!(
             "{:#}",
@@ -1558,6 +1584,8 @@ pub fn bench_cmd(args: &[String]) -> Result<u8, String> {
                 "trigram_hits": hits,
                 "tarjan_scc_200_us": (tarjan_us * 10.0).round() / 10.0,
                 "tarjan_cycles": arch.cycles.len(),
+                "kdep_v4_ratio": (kdep_ratio * 100.0).round() / 100.0,
+                "kdep_v4_dec_20k_us": (kdep_dec_us * 10.0).round() / 10.0,
                 "checksum": acc
             })
         );
@@ -1569,7 +1597,8 @@ pub fn bench_cmd(args: &[String]) -> Result<u8, String> {
         println!("  KCAS v3 Fast (LZ77) : enc {fast_enc_mibs:6.1} MiB/s | dec {fast_dec_mibs:6.1} MiB/s | ratio {fast_ratio:.2}x");
         println!("  KCAS v3 Deep (rANS8): enc {deep_enc_mibs:6.1} MiB/s | dec {deep_dec_mibs:6.1} MiB/s | ratio {deep_ratio:.2}x");
         println!("  TrigramIndex (200f) : build {tri_build_us:6.1} us | query {tri_query_us:5.2} us ({hits} hits)");
-        println!("  Tarjan SCC (200f)   : {tarjan_us:6.1} us ({} cycle(s)) [chk={acc}]", arch.cycles.len());
+        println!("  Tarjan SCC (200f)   : {tarjan_us:6.1} us ({} cycle(s))", arch.cycles.len());
+        println!("  KDEP v4 (20k edges) : ratio {kdep_ratio:5.2}x | dec {kdep_dec_us:6.1} us [chk={acc}]");
     }
     Ok(0)
 }
