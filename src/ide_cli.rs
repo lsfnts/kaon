@@ -1564,6 +1564,59 @@ pub fn bench_cmd(args: &[String]) -> Result<u8, String> {
     }
     let kdep_dec_us = (t0.elapsed().as_secs_f64() * 1_000_000.0) / 8.0;
 
+    let t0 = Instant::now();
+    for _ in 0..32 {
+        let view = crate::exec::decode_deps_db_view(&kdep_bytes).expect("kdep view");
+        acc = acc.wrapping_add(view.records.len());
+    }
+    let kdep_view_us = (t0.elapsed().as_secs_f64() * 1_000_000.0) / 32.0;
+
+    // 8. KGRF v3 parallel zero-copy graph snapshot decode (500 edges).
+    let mut bench_edges = Vec::with_capacity(500);
+    let mut bench_out_to_edge = std::collections::HashMap::with_capacity(500);
+    for i in 0..500usize {
+        let out = format!("obj/mod_{}/unit_{i:03}.o", i / 25);
+        bench_out_to_edge.insert(out.clone(), i);
+        bench_edges.push(crate::exec::Edge {
+            id: i,
+            rule: "cxx".into(),
+            outputs: vec![out],
+            implicit_outputs: Vec::new(),
+            inputs: vec![format!("src/mod_{}/unit_{i:03}.cpp", i / 25)],
+            implicit_inputs: vec!["include/core/common.hpp".into()],
+            order_only: Vec::new(),
+            command: format!("clang++ -O3 -std=c++23 -c src/mod_{}/unit_{i:03}.cpp -o obj/mod_{}/unit_{i:03}.o", i / 25, i / 25),
+            description: format!("CXX unit_{i:03}.o"),
+            depfile: format!("obj/unit_{i:03}.o.d"),
+            deps_kind: "gcc".into(),
+            rspfile: String::new(),
+            rspfile_content: String::new(),
+            restat: false,
+            generator: false,
+            pool: String::new(),
+            dyndep: String::new(),
+            env_deps: vec!["CXXFLAGS".into()],
+            cmd_hash: 0x9e37_79b9_7f4a_7c15u64.wrapping_mul(i as u64 + 1),
+        });
+    }
+    let bench_graph = crate::exec::BuildGraph {
+        source_hash: 0xdead_beef,
+        source_len: 123_456,
+        source_mtime_ns: 1_700_000_000_000,
+        includes: Vec::new(),
+        pools: std::collections::HashMap::new(),
+        edges: bench_edges,
+        defaults: vec!["obj/mod_19/unit_499.o".into()],
+        out_to_edge: bench_out_to_edge,
+    };
+    let kgrf_bytes = crate::exec::encode_graph_snapshot_bytes(&bench_graph);
+    let t0 = Instant::now();
+    for _ in 0..16 {
+        let g = crate::exec::decode_graph_snapshot_bytes(&kgrf_bytes).expect("kgrf dec");
+        acc = acc.wrapping_add(g.edges.len());
+    }
+    let kgrf_dec_us = (t0.elapsed().as_secs_f64() * 1_000_000.0) / 16.0;
+
     if as_json {
         println!(
             "{:#}",
@@ -1586,6 +1639,8 @@ pub fn bench_cmd(args: &[String]) -> Result<u8, String> {
                 "tarjan_cycles": arch.cycles.len(),
                 "kdep_v4_ratio": (kdep_ratio * 100.0).round() / 100.0,
                 "kdep_v4_dec_20k_us": (kdep_dec_us * 10.0).round() / 10.0,
+                "kdep_v4_view_20k_us": (kdep_view_us * 10.0).round() / 10.0,
+                "kgrf_v3_dec_500_us": (kgrf_dec_us * 10.0).round() / 10.0,
                 "checksum": acc
             })
         );
@@ -1598,7 +1653,8 @@ pub fn bench_cmd(args: &[String]) -> Result<u8, String> {
         println!("  KCAS v3 Deep (rANS8): enc {deep_enc_mibs:6.1} MiB/s | dec {deep_dec_mibs:6.1} MiB/s | ratio {deep_ratio:.2}x");
         println!("  TrigramIndex (200f) : build {tri_build_us:6.1} us | query {tri_query_us:5.2} us ({hits} hits)");
         println!("  Tarjan SCC (200f)   : {tarjan_us:6.1} us ({} cycle(s))", arch.cycles.len());
-        println!("  KDEP v4 (20k edges) : ratio {kdep_ratio:5.2}x | dec {kdep_dec_us:6.1} us [chk={acc}]");
+        println!("  KDEP v4 (20k edges) : ratio {kdep_ratio:5.2}x | par-dec {kdep_dec_us:6.1} us | zero-copy {kdep_view_us:5.1} us");
+        println!("  KGRF v3 (500 edges) : par-dec {kgrf_dec_us:6.1} us [chk={acc}]");
     }
     Ok(0)
 }

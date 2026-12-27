@@ -736,8 +736,13 @@ impl<'a> BinReader<'a> {
     }
     #[inline]
     fn varu32(&mut self) -> Option<u32> {
-        let mut out = 0u32;
-        let mut shift = 0u32;
+        let b0 = *self.data.get(self.pos)?;
+        self.pos += 1;
+        if b0 < 0x80 {
+            return Some(b0 as u32);
+        }
+        let mut out = (b0 & 0x7f) as u32;
+        let mut shift = 7u32;
         loop {
             let b = *self.data.get(self.pos)?;
             self.pos += 1;
@@ -779,18 +784,43 @@ impl<'a> BinReader<'a> {
         self.pos += len;
         Some(s)
     }
+    /// Zero-copy borrowed UTF-8 slice decoder (no heap allocation).
     #[inline]
-    fn vstr(&mut self) -> Option<String> {
+    fn vstr_slice(&mut self) -> Option<&'a str> {
         let len = self.varu32()? as usize;
         if len == 0 {
-            return Some(String::new());
+            return Some("");
         }
         if len > self.remaining() {
             return None;
         }
-        let s = std::str::from_utf8(&self.data[self.pos..self.pos + len]).ok()?.to_string();
+        let s = std::str::from_utf8(&self.data[self.pos..self.pos + len]).ok()?;
         self.pos += len;
         Some(s)
+    }
+    #[inline]
+    fn vstr(&mut self) -> Option<String> {
+        self.vstr_slice().map(|s| if s.is_empty() { String::new() } else { s.to_owned() })
+    }
+    #[inline]
+    fn skip_vstr(&mut self) -> Option<()> {
+        let len = self.varu32()? as usize;
+        if len > self.remaining() {
+            return None;
+        }
+        self.pos += len;
+        Some(())
+    }
+    #[inline]
+    fn skip_varu32_vec(&mut self) -> Option<()> {
+        let n = self.varu32()? as usize;
+        if n > self.remaining() {
+            return None;
+        }
+        for _ in 0..n {
+            self.varu32()?;
+        }
+        Some(())
     }
     fn vec_str(&mut self) -> Option<Vec<String>> {
         let n = self.u32()? as usize;
@@ -804,12 +834,12 @@ impl<'a> BinReader<'a> {
         Some(out)
     }
     #[inline]
-    fn intern_str(&mut self, table: &[String]) -> Option<String> {
+    fn intern_str_ref(&mut self, table: &[&'a str]) -> Option<String> {
         let id = self.varu32()? as usize;
-        table.get(id).cloned()
+        table.get(id).map(|&s| if s.is_empty() { String::new() } else { s.to_owned() })
     }
     #[inline]
-    fn intern_vec(&mut self, table: &[String]) -> Option<Vec<String>> {
+    fn intern_vec_ref(&mut self, table: &[&'a str]) -> Option<Vec<String>> {
         let n = self.varu32()? as usize;
         if n == 0 {
             return Some(Vec::new());
@@ -820,20 +850,40 @@ impl<'a> BinReader<'a> {
         let mut out = Vec::with_capacity(n);
         for _ in 0..n {
             let id = self.varu32()? as usize;
-            out.push(table.get(id)?.clone());
+            let &s = table.get(id)?;
+            out.push(if s.is_empty() { String::new() } else { s.to_owned() });
+        }
+        Some(out)
+    }
+    #[inline]
+    fn intern_ids(&mut self, table_len: usize) -> Option<Vec<u32>> {
+        let n = self.varu32()? as usize;
+        if n == 0 {
+            return Some(Vec::new());
+        }
+        if n > self.remaining() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            let id = self.varu32()?;
+            if (id as usize) >= table_len {
+                return None;
+            }
+            out.push(id);
         }
         Some(out)
     }
 }
 
 struct StringInterner<'a> {
-    map: HashMap<&'a str, u32>,
+    map: FxHashMap<&'a str, u32>,
     list: Vec<&'a str>,
 }
 
 impl<'a> StringInterner<'a> {
     fn with_capacity(cap: usize) -> Self {
-        let mut map = HashMap::with_capacity(cap);
+        let mut map = FxHashMap::with_capacity_and_hasher(cap, FxBuildHasher);
         map.insert("", 0);
         Self { map, list: vec![""] }
     }
@@ -849,8 +899,8 @@ impl<'a> StringInterner<'a> {
     }
 }
 
-pub fn save_graph_snapshot(build_dir: &str, graph: &BuildGraph) -> Result<(), String> {
-    // Intern all repeated metadata & node paths into a dense string table (KGRF v3).
+/// Encodes a `BuildGraph` into KGRF v3 binary bytes (FxHashMap-interned string table + varints).
+pub fn encode_graph_snapshot_bytes(graph: &BuildGraph) -> Vec<u8> {
     let mut intern = StringInterner::with_capacity(graph.edges.len() * 2 + 64);
     let mut pool_ids: Vec<(u32, u32)> = Vec::with_capacity(graph.pools.len());
     for (k, &v) in &graph.pools {
@@ -858,7 +908,6 @@ pub fn save_graph_snapshot(build_dir: &str, graph: &BuildGraph) -> Result<(), St
     }
     let default_ids: Vec<u32> = graph.defaults.iter().map(|s| intern.intern(s)).collect();
 
-    // Pre-encode edge body into a scratch buffer while interning strings.
     let mut body = Vec::with_capacity(graph.edges.len() * 128 + 64);
     put_varu32(&mut body, pool_ids.len() as u32);
     for (k_id, depth) in pool_ids {
@@ -913,13 +962,182 @@ pub fn save_graph_snapshot(build_dir: &str, graph: &BuildGraph) -> Result<(), St
         put_vstr(&mut buf, s);
     }
     buf.extend_from_slice(&body);
+    buf
+}
 
+pub fn save_graph_snapshot(build_dir: &str, graph: &BuildGraph) -> Result<(), String> {
+    let buf = encode_graph_snapshot_bytes(graph);
     let path = join(build_dir, ".kaon_graph");
     let tmp = format!("{path}.tmp.{}", std::process::id());
     fs::write(&tmp, &buf).map_err(|e| format!("can't write {tmp}: {e}"))?;
     let _ = fs::rename(&tmp, &path);
     let _ = fs::remove_file(&tmp);
     Ok(())
+}
+
+#[inline]
+fn decode_kgrf_edge<'a>(r: &mut BinReader<'a>, id: usize, table: &[&'a str]) -> Option<Edge> {
+    let rule = r.intern_str_ref(table)?;
+    let outputs = r.intern_vec_ref(table)?;
+    let implicit_outputs = r.intern_vec_ref(table)?;
+    let inputs = r.intern_vec_ref(table)?;
+    let implicit_inputs = r.intern_vec_ref(table)?;
+    let order_only = r.intern_vec_ref(table)?;
+    let command = r.vstr()?;
+    let description = r.vstr()?;
+    let depfile = r.vstr()?;
+    let deps_kind = r.intern_str_ref(table)?;
+    let rspfile = r.vstr()?;
+    let rspfile_content = r.vstr()?;
+    let flags = r.u8()?;
+    let pool = r.intern_str_ref(table)?;
+    let dyndep = r.intern_str_ref(table)?;
+    let env_deps = r.intern_vec_ref(table)?;
+    let cmd_hash = r.u64()?;
+    Some(Edge {
+        id,
+        rule,
+        outputs,
+        implicit_outputs,
+        inputs,
+        implicit_inputs,
+        order_only,
+        command,
+        description,
+        depfile,
+        deps_kind,
+        rspfile,
+        rspfile_content,
+        restat: flags & 1 != 0,
+        generator: flags & 2 != 0,
+        pool,
+        dyndep,
+        env_deps,
+        cmd_hash,
+    })
+}
+
+#[inline]
+fn skip_kgrf_edge(r: &mut BinReader<'_>) -> Option<()> {
+    r.varu32()?;
+    for _ in 0..5 {
+        r.skip_varu32_vec()?;
+    }
+    r.skip_vstr()?;
+    r.skip_vstr()?;
+    r.skip_vstr()?;
+    r.varu32()?;
+    r.skip_vstr()?;
+    r.skip_vstr()?;
+    r.u8()?;
+    r.varu32()?;
+    r.varu32()?;
+    r.skip_varu32_vec()?;
+    r.u64()?;
+    Some(())
+}
+
+/// Decodes KGRF v3 bytes using zero-copy `&str` table slices and parallel edge decoding (>= 128 edges).
+pub fn decode_graph_snapshot_bytes(data: &[u8]) -> Option<BuildGraph> {
+    if data.len() < 32 || &data[0..4] != GRAPH_MAGIC {
+        return None;
+    }
+    let mut r = BinReader { data, pos: 4 };
+    if r.u32()? != GRAPH_VERSION {
+        return None;
+    }
+    let source_hash = r.u64()?;
+    let source_len = r.u64()?;
+    let source_mtime_ns = r.u64()?;
+    let inc_count = r.varu32()? as usize;
+    if inc_count > r.remaining() / 17 {
+        return None;
+    }
+    let mut includes = Vec::with_capacity(inc_count);
+    for _ in 0..inc_count {
+        includes.push((r.vstr()?, r.u64()?, r.u64()?));
+    }
+    decode_graph_body_after_includes(&mut r, source_hash, source_len, source_mtime_ns, includes)
+}
+
+fn decode_graph_body_after_includes<'a>(
+    r: &mut BinReader<'a>,
+    source_hash: u64,
+    source_len: u64,
+    source_mtime_ns: u64,
+    includes: Vec<(String, u64, u64)>,
+) -> Option<BuildGraph> {
+    // Zero-copy string table: validates UTF-8 once per unique string without allocating Strings.
+    let table_len = r.varu32()? as usize;
+    if table_len > r.remaining() {
+        return None;
+    }
+    let mut table: Vec<&'a str> = Vec::with_capacity(table_len);
+    for _ in 0..table_len {
+        table.push(r.vstr_slice()?);
+    }
+
+    let pool_count = r.varu32()? as usize;
+    if pool_count > r.remaining() / 2 {
+        return None;
+    }
+    let mut pools = HashMap::with_capacity(pool_count);
+    for _ in 0..pool_count {
+        pools.insert(r.intern_str_ref(&table)?, r.varu32()? as usize);
+    }
+    let defaults = r.intern_vec_ref(&table)?;
+    let edge_count = r.varu32()? as usize;
+    if edge_count > r.remaining() / 24 {
+        return None;
+    }
+
+    let edges = if edge_count >= 128 {
+        // Fast allocation-free byte-offset prescan -> parallel decode across persistent worker pool.
+        let chunk_count = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 8);
+        let per_chunk = edge_count.div_ceil(chunk_count);
+        let mut chunks: Vec<(usize, usize, usize)> = Vec::with_capacity(chunk_count);
+        let mut scan = BinReader { data: r.data, pos: r.pos };
+        let mut start_id = 0usize;
+        while start_id < edge_count {
+            let start_pos = scan.pos;
+            let count = (edge_count - start_id).min(per_chunk);
+            for _ in 0..count {
+                skip_kgrf_edge(&mut scan)?;
+            }
+            chunks.push((start_pos, start_id, count));
+            start_id += count;
+        }
+        r.pos = scan.pos;
+        let data = r.data;
+        let table_ref: &[&str] = &table;
+        let decoded_chunks: Vec<Option<Vec<Edge>>> = crate::cas::parallel_map_bounded(&chunks, |&(pos, sid, cnt)| {
+            let mut cr = BinReader { data, pos };
+            let mut local = Vec::with_capacity(cnt);
+            for i in 0..cnt {
+                local.push(decode_kgrf_edge(&mut cr, sid + i, table_ref)?);
+            }
+            Some(local)
+        });
+        let mut all = Vec::with_capacity(edge_count);
+        for ch in decoded_chunks {
+            all.extend(ch?);
+        }
+        all
+    } else {
+        let mut all = Vec::with_capacity(edge_count);
+        for id in 0..edge_count {
+            all.push(decode_kgrf_edge(r, id, &table)?);
+        }
+        all
+    };
+
+    let mut out_to_edge = HashMap::with_capacity(edge_count.saturating_mul(2));
+    for e in &edges {
+        for o in e.all_outputs() {
+            out_to_edge.insert(o.clone(), e.id);
+        }
+    }
+    Some(BuildGraph { source_hash, source_len, source_mtime_ns, includes, pools, edges, defaults, out_to_edge })
 }
 
 pub fn load_graph_snapshot(build_dir: &str, filename: &str) -> Option<BuildGraph> {
@@ -950,87 +1168,29 @@ pub fn load_graph_snapshot(build_dir: &str, filename: &str) -> Option<BuildGraph
     }
     let mut includes = Vec::with_capacity(inc_count);
     for _ in 0..inc_count {
-        let inc_path = r.vstr()?;
-        let inc_len = r.u64()?;
-        let inc_mtime_ns = r.u64()?;
-        let inc_full = join(build_dir, &inc_path);
-        let inc_meta = fs::metadata(&inc_full).ok()?;
-        if inc_meta.len() != inc_len || mtime_ns_of(&inc_meta) != inc_mtime_ns {
+        includes.push((r.vstr()?, r.u64()?, r.u64()?));
+    }
+    // Validate included build files (parallelized when >= 4 includes).
+    if includes.len() >= 4 {
+        let ok = crate::cas::parallel_map_bounded(&includes, |(inc_path, inc_len, inc_mtime_ns)| {
+            let inc_full = join(build_dir, inc_path);
+            fs::metadata(&inc_full)
+                .ok()
+                .is_some_and(|m| m.len() == *inc_len && mtime_ns_of(&m) == *inc_mtime_ns)
+        });
+        if !ok.into_iter().all(|b| b) {
             return None;
         }
-        includes.push((inc_path, inc_len, inc_mtime_ns));
-    }
-
-    // Decode string table once (single UTF-8 check per unique string).
-    let table_len = r.varu32()? as usize;
-    if table_len > r.remaining() {
-        return None;
-    }
-    let mut table = Vec::with_capacity(table_len);
-    for _ in 0..table_len {
-        table.push(r.vstr()?);
-    }
-
-    let pool_count = r.varu32()? as usize;
-    if pool_count > r.remaining() / 2 {
-        return None;
-    }
-    let mut pools = HashMap::with_capacity(pool_count);
-    for _ in 0..pool_count {
-        pools.insert(r.intern_str(&table)?, r.varu32()? as usize);
-    }
-    let defaults = r.intern_vec(&table)?;
-    let edge_count = r.varu32()? as usize;
-    if edge_count > r.remaining() / 24 {
-        return None;
-    }
-    let mut edges = Vec::with_capacity(edge_count);
-    let mut out_to_edge = HashMap::with_capacity(edge_count.saturating_mul(2));
-    for id in 0..edge_count {
-        let rule = r.intern_str(&table)?;
-        let outputs = r.intern_vec(&table)?;
-        let implicit_outputs = r.intern_vec(&table)?;
-        let inputs = r.intern_vec(&table)?;
-        let implicit_inputs = r.intern_vec(&table)?;
-        let order_only = r.intern_vec(&table)?;
-        let command = r.vstr()?;
-        let description = r.vstr()?;
-        let depfile = r.vstr()?;
-        let deps_kind = r.intern_str(&table)?;
-        let rspfile = r.vstr()?;
-        let rspfile_content = r.vstr()?;
-        let flags = r.u8()?;
-        let pool = r.intern_str(&table)?;
-        let dyndep = r.intern_str(&table)?;
-        let env_deps = r.intern_vec(&table)?;
-        let cmd_hash = r.u64()?;
-        let e = Edge {
-            id,
-            rule,
-            outputs,
-            implicit_outputs,
-            inputs,
-            implicit_inputs,
-            order_only,
-            command,
-            description,
-            depfile,
-            deps_kind,
-            rspfile,
-            rspfile_content,
-            restat: flags & 1 != 0,
-            generator: flags & 2 != 0,
-            pool,
-            dyndep,
-            env_deps,
-            cmd_hash,
-        };
-        for o in e.all_outputs() {
-            out_to_edge.insert(o.clone(), id);
+    } else {
+        for (inc_path, inc_len, inc_mtime_ns) in &includes {
+            let inc_full = join(build_dir, inc_path);
+            let inc_meta = fs::metadata(&inc_full).ok()?;
+            if inc_meta.len() != *inc_len || mtime_ns_of(&inc_meta) != *inc_mtime_ns {
+                return None;
+            }
         }
-        edges.push(e);
     }
-    Some(BuildGraph { source_hash, source_len, source_mtime_ns, includes, pools, edges, defaults, out_to_edge })
+    decode_graph_body_after_includes(&mut r, source_hash, source_len, source_mtime_ns, includes)
 }
 
 /// Loads `build.shuriken` via `.kaon_graph` binary cache if fresh, otherwise parses & caches it.
@@ -1199,7 +1359,121 @@ pub fn encode_deps_db_v4(db: &HashMap<String, DepsEntry>) -> Vec<u8> {
     buf
 }
 
-/// Decodes KDEP v4 (interned path table + crash-safe journal tail) or legacy KDEP v3.
+#[inline]
+fn skip_kdep_v4_record(r: &mut BinReader<'_>) -> Option<()> {
+    r.varu32()?; // out
+    r.u64()?; // mtime_ns
+    r.skip_varu32_vec()?; // deps
+    let elen = r.varu32()? as usize;
+    if elen > r.remaining() {
+        return None;
+    }
+    for _ in 0..elen {
+        r.varu32()?; // name
+        let is_set = r.u8()?;
+        if is_set != 0 {
+            r.varu32()?; // value
+        }
+    }
+    r.skip_varu32_vec()?; // shadows
+    Some(())
+}
+
+#[inline]
+fn decode_kdep_v4_record<'a>(r: &mut BinReader<'a>, table: &[&'a str]) -> Option<(String, DepsEntry)> {
+    let out = r.intern_str_ref(table)?;
+    let mtime_ns = r.u64()?;
+    let deps = r.intern_vec_ref(table)?;
+    let elen = r.varu32()? as usize;
+    let mut env = Vec::with_capacity(elen.min(r.remaining()));
+    for _ in 0..elen {
+        let name = r.intern_str_ref(table)?;
+        let is_set = r.u8()?;
+        let val = if is_set != 0 { Some(r.intern_str_ref(table)?) } else { None };
+        env.push((name, val));
+    }
+    let shadows = r.intern_vec_ref(table)?;
+    Some((out, DepsEntry { mtime_ns, deps, env, shadows }))
+}
+
+/// Zero-copy view of a single KDEP v4 record storing dense u32 string-table IDs.
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct KdepRecordView {
+    pub mtime_ns: u64,
+    pub dep_ids: Vec<u32>,
+    pub env_ids: Vec<(u32, Option<u32>)>,
+    pub shadow_ids: Vec<u32>,
+}
+
+/// Zero-copy borrowed view over KDEP v4 bytes: zero heap `String` allocations for paths or headers.
+#[allow(dead_code)]
+#[derive(Debug)]
+pub struct KdepView<'a> {
+    pub table: Vec<&'a str>,
+    pub records: FxHashMap<&'a str, KdepRecordView>,
+}
+
+#[allow(dead_code)]
+impl<'a> KdepView<'a> {
+    /// Iterates over borrowed header dependency slices for `out` with zero allocations.
+    #[inline]
+    pub fn deps_of(&self, out: &str) -> Option<impl Iterator<Item = &'a str> + '_> {
+        let rec = self.records.get(out)?;
+        Some(rec.dep_ids.iter().map(|&id| self.table[id as usize]))
+    }
+}
+
+/// Decodes KDEP v4 bytes into a zero-copy `KdepView<'a>` (no `String` allocations for the table or deps).
+pub fn decode_deps_db_view<'a>(data: &'a [u8]) -> Option<KdepView<'a>> {
+    if data.len() < 8 || &data[0..4] != DEPS_MAGIC {
+        return None;
+    }
+    let mut r = BinReader { data, pos: 4 };
+    if r.u32()? != DEPS_VERSION {
+        return None;
+    }
+    let table_len = r.varu32()? as usize;
+    if table_len > r.remaining() {
+        return None;
+    }
+    let mut table = Vec::with_capacity(table_len);
+    for _ in 0..table_len {
+        table.push(r.vstr_slice()?);
+    }
+    let rec_count = r.varu32()? as usize;
+    let mut records = FxHashMap::with_capacity_and_hasher(rec_count.min(r.remaining() / 8 + 1), FxBuildHasher);
+    for _ in 0..rec_count {
+        let out_id = r.varu32()? as usize;
+        let &out = table.get(out_id)?;
+        let mtime_ns = r.u64()?;
+        let dep_ids = r.intern_ids(table_len)?;
+        let elen = r.varu32()? as usize;
+        let mut env_ids = Vec::with_capacity(elen.min(r.remaining()));
+        for _ in 0..elen {
+            let name_id = r.varu32()?;
+            if (name_id as usize) >= table_len {
+                return None;
+            }
+            let is_set = r.u8()?;
+            let val_id = if is_set != 0 {
+                let v = r.varu32()?;
+                if (v as usize) >= table_len {
+                    return None;
+                }
+                Some(v)
+            } else {
+                None
+            };
+            env_ids.push((name_id, val_id));
+        }
+        let shadow_ids = r.intern_ids(table_len)?;
+        records.insert(out, KdepRecordView { mtime_ns, dep_ids, env_ids, shadow_ids });
+    }
+    Some(KdepView { table, records })
+}
+
+/// Decodes KDEP v4 (zero-copy `&str` table + parallel chunked decode + crash-safe journal tail) or legacy KDEP v3.
 pub fn decode_deps_db_bytes(data: &[u8]) -> HashMap<String, DepsEntry> {
     if data.len() < 8 || &data[0..4] != DEPS_MAGIC {
         return HashMap::new();
@@ -1220,41 +1494,64 @@ pub fn decode_deps_db_bytes(data: &[u8]) -> HashMap<String, DepsEntry> {
     if table_len > r.remaining() {
         return HashMap::new();
     }
-    let mut table = Vec::with_capacity(table_len);
+    let mut table: Vec<&str> = Vec::with_capacity(table_len);
     for _ in 0..table_len {
-        let Some(s) = r.vstr() else { return HashMap::new() };
+        let Some(s) = r.vstr_slice() else { return HashMap::new() };
         table.push(s);
     }
     let Some(rec_count) = r.varu32().map(|n| n as usize) else { return HashMap::new() };
     let mut map = HashMap::with_capacity(rec_count.min(r.remaining() / 8 + 1));
-    for _ in 0..rec_count {
-        let Some(out) = r.intern_str(&table) else { break };
-        let Some(mtime_ns) = r.u64() else { break };
-        let Some(deps) = r.intern_vec(&table) else { break };
-        let Some(elen) = r.varu32().map(|n| n as usize) else { break };
-        let mut env = Vec::with_capacity(elen.min(r.remaining()));
-        let mut ok = true;
-        for _ in 0..elen {
-            let (Some(name), Some(is_set)) = (r.intern_str(&table), r.u8()) else {
-                ok = false;
-                break;
-            };
-            let val = if is_set != 0 {
-                let Some(v) = r.intern_str(&table) else {
-                    ok = false;
+    if rec_count >= 64 {
+        // Fast allocation-free byte-offset prescan -> parallel decode across persistent worker pool.
+        let chunk_count = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 8);
+        let per_chunk = rec_count.div_ceil(chunk_count);
+        let mut chunks: Vec<(usize, usize)> = Vec::with_capacity(chunk_count);
+        let mut scan = BinReader { data: r.data, pos: r.pos };
+        let mut done = 0usize;
+        let mut prescan_ok = true;
+        while done < rec_count {
+            let start_pos = scan.pos;
+            let count = (rec_count - done).min(per_chunk);
+            for _ in 0..count {
+                if skip_kdep_v4_record(&mut scan).is_none() {
+                    prescan_ok = false;
                     break;
-                };
-                Some(v)
-            } else {
-                None
-            };
-            env.push((name, val));
+                }
+            }
+            if !prescan_ok {
+                break;
+            }
+            chunks.push((start_pos, count));
+            done += count;
         }
-        if !ok {
-            break;
+        if prescan_ok {
+            r.pos = scan.pos;
+            let table_ref: &[&str] = &table;
+            let batches: Vec<Vec<(String, DepsEntry)>> = crate::cas::parallel_map_bounded(&chunks, |&(pos, cnt)| {
+                let mut cr = BinReader { data, pos };
+                let mut local = Vec::with_capacity(cnt);
+                for _ in 0..cnt {
+                    let Some(pair) = decode_kdep_v4_record(&mut cr, table_ref) else { break };
+                    local.push(pair);
+                }
+                local
+            });
+            for batch in batches {
+                for (out, e) in batch {
+                    map.insert(out, e);
+                }
+            }
+        } else {
+            for _ in 0..rec_count {
+                let Some((out, e)) = decode_kdep_v4_record(&mut r, &table) else { break };
+                map.insert(out, e);
+            }
         }
-        let Some(shadows) = r.intern_vec(&table) else { break };
-        map.insert(out, DepsEntry { mtime_ns, deps, env, shadows });
+    } else {
+        for _ in 0..rec_count {
+            let Some((out, e)) = decode_kdep_v4_record(&mut r, &table) else { break };
+            map.insert(out, e);
+        }
     }
     // Replay any crash-safe trailing journal records appended mid-build.
     while r.u8() == Some(DEPS_JOURNAL_TAG) {
@@ -2296,8 +2593,12 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
         }
     }
 
-    let log = load_build_log(build_dir);
-    let deps_db = load_deps_db(build_dir);
+    // Load .kaon_log and .kaon_deps concurrently to overlap disk I/O and binary decoding.
+    let (log, deps_db) = std::thread::scope(|s| {
+        let log_h = s.spawn(|| load_build_log(build_dir));
+        let deps_db = load_deps_db(build_dir);
+        (log_h.join().unwrap_or_default(), deps_db)
+    });
 
     // What was found out in an earlier build may contradict the project as it is now.
     let Plan { prereqs, dependents, order: topo_order } = Plan::new(graph, &root_ids, &deps_db)
@@ -3792,5 +4093,92 @@ default obj/a.o
         assert_eq!(diags[2].get("severity").and_then(|v| v.as_str()), Some("warning"));
         assert_eq!(diags[3].get("severity").and_then(|v| v.as_str()), Some("error"));
         assert_eq!(diags[3].get("file").and_then(|v| v.as_str()), Some("include/a.h"));
+    }
+
+    #[test]
+    fn parallel_kdep_v4_zero_copy_view_and_parallel_kgrf_v3_roundtrip() {
+        // 1. Parallel KDEP v4 path (>= 64 records) + zero-copy KdepView + journal replay
+        let mut db: HashMap<String, DepsEntry> = HashMap::new();
+        let shared: Vec<String> = (0..40).map(|i| format!("inc/sys/hdr_{i:02}.hpp")).collect();
+        for t in 0..160usize {
+            db.insert(
+                format!("obj/u_{t:03}.o"),
+                DepsEntry {
+                    mtime_ns: 1_700_000_000_000 + t as u64,
+                    deps: shared.clone(),
+                    env: if t % 5 == 0 { vec![("OPT".into(), Some("3".into()))] } else { Vec::new() },
+                    shadows: if t % 10 == 0 { vec!["inc/alt.hpp".into()] } else { Vec::new() },
+                },
+            );
+        }
+        let mut enc = encode_deps_db_v4(&db);
+        let view = decode_deps_db_view(&enc).expect("zero-copy KdepView");
+        assert_eq!(view.records.len(), 160);
+        let v_deps: Vec<&str> = view.deps_of("obj/u_042.o").unwrap().collect();
+        assert_eq!(v_deps.len(), 40);
+        assert_eq!(v_deps[0], "inc/sys/hdr_00.hpp");
+        assert_eq!(v_deps[39], "inc/sys/hdr_39.hpp");
+
+        // Append trailing journal record on top of parallel KDEP v4 payload
+        enc.push(DEPS_JOURNAL_TAG);
+        put_deps(
+            &mut enc,
+            "obj/u_000.o",
+            &DepsEntry { mtime_ns: 777_777, deps: vec!["inc/patched.hpp".into()], env: vec![], shadows: vec![] },
+        );
+        let dec = decode_deps_db_bytes(&enc);
+        assert_eq!(dec.len(), 160);
+        assert_eq!(dec["obj/u_000.o"].mtime_ns, 777_777);
+        assert_eq!(dec["obj/u_000.o"].deps, vec!["inc/patched.hpp".to_string()]);
+        assert_eq!(dec["obj/u_155.o"].deps.len(), 40);
+        assert_eq!(dec["obj/u_155.o"].env, vec![("OPT".into(), Some("3".into()))]);
+
+        // 2. Parallel KGRF v3 path (>= 128 edges) + truncation safety
+        let mut edges = Vec::with_capacity(200);
+        let mut out_to_edge = HashMap::with_capacity(200);
+        for i in 0..200usize {
+            let out = format!("obj/e_{i:03}.o");
+            out_to_edge.insert(out.clone(), i);
+            edges.push(Edge {
+                id: i,
+                rule: "cxx".into(),
+                outputs: vec![out],
+                implicit_outputs: Vec::new(),
+                inputs: vec![format!("src/e_{i:03}.cpp")],
+                implicit_inputs: vec!["inc/common.hpp".into()],
+                order_only: Vec::new(),
+                command: format!("clang++ -c src/e_{i:03}.cpp -o obj/e_{i:03}.o"),
+                description: format!("CXX e_{i:03}.o"),
+                depfile: format!("obj/e_{i:03}.o.d"),
+                deps_kind: "gcc".into(),
+                rspfile: String::new(),
+                rspfile_content: String::new(),
+                restat: i % 2 == 0,
+                generator: i == 0,
+                pool: if i % 4 == 0 { "link".into() } else { String::new() },
+                dyndep: String::new(),
+                env_deps: vec!["CXXFLAGS".into()],
+                cmd_hash: (i as u64 + 1) * 0x1234_5678,
+            });
+        }
+        let g = BuildGraph {
+            source_hash: 42,
+            source_len: 999,
+            source_mtime_ns: 123456,
+            includes: vec![("sub.ninja".into(), 10, 20)],
+            pools: HashMap::from([("link".into(), 2)]),
+            edges,
+            defaults: vec!["obj/e_199.o".into()],
+            out_to_edge,
+        };
+        let bytes = encode_graph_snapshot_bytes(&g);
+        let g2 = decode_graph_snapshot_bytes(&bytes).expect("parallel KGRF v3 decode");
+        assert_eq!(g2.edges.len(), 200);
+        assert_eq!(g2.edges[0].generator, true);
+        assert_eq!(g2.edges[199].id, 199);
+        assert_eq!(g2.edges[199].command, g.edges[199].command);
+        assert_eq!(g2.edges[199].cmd_hash, g.edges[199].cmd_hash);
+        assert_eq!(g2.out_to_edge.get("obj/e_123.o"), Some(&123));
+        assert!(decode_graph_snapshot_bytes(&bytes[..bytes.len() / 2]).is_none());
     }
 }
