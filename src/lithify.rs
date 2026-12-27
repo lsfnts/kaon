@@ -120,13 +120,83 @@ fn splice_end(b: &[u8], i: usize) -> Option<usize> {
     }
 }
 
-/// Whether a compiler may look into a comment: GCC warns about fallthrough without one that says so, and compilers warn
-/// about comments that seem to go on or to start again, and about characters that change the direction of text.
+static PREFLIGHT_SPECIAL: crate::simd::ByteSet = crate::simd::ByteSet::new(&[
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x0d, 0x0e, 0x0f,
+    0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b,
+    0x1c, 0x1d, 0x1e, 0x1f, b'?', b'\\',
+]);
+static SPACES_SET: crate::simd::ByteSet = crate::simd::ByteSet::new(&[b' ', b'\t', b'\r', 0x0b, 0x0c]);
+static LINE_COMMENT_STOP: crate::simd::ByteSet = crate::simd::ByteSet::new(b"\n\\");
+static DQ_STOP: crate::simd::ByteSet = crate::simd::ByteSet::new(b"\"\\\n");
+static SQ_STOP: crate::simd::ByteSet = crate::simd::ByteSet::new(b"'\\\n");
+static COMMENT_TRIGGER: crate::simd::ByteSet = crate::simd::ByteSet::new(b"fF/\\");
+static ASCII_IDENT: crate::simd::ByteSet =
+    crate::simd::ByteSet::new(b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_$");
+static PUNCT_SAFE: crate::simd::ByteSet = crate::simd::ByteSet::new(b"()[]{};,:+-*%&|^~!@=?>#");
+
+/// SIMD-accelerated check for whether a compiler may look into a comment: GCC warns about fallthrough without one
+/// that says so, and compilers warn about comments that seem to go on or start again, or bidi control characters.
+#[inline]
 fn comment_matters(c: &[u8]) -> bool {
-    c.windows(4).any(|w| w.eq_ignore_ascii_case(b"fall"))
-        || c[2..].windows(2).any(|w| w == b"/*")
-        || c.contains(&b'\\')
-        || c.windows(3).any(|w| matches!(w, [0xe2, 0x80, 0x8e | 0x8f | 0xaa..=0xae] | [0xe2, 0x81, 0xa6..=0xa9]))
+    let mut pos = 0;
+    while pos < c.len() {
+        let rel = COMMENT_TRIGGER.find(&c[pos..]);
+        pos += rel;
+        if pos >= c.len() {
+            break;
+        }
+        match c[pos] {
+            b'\\' => return true,
+            b'/' if pos >= 2 && c.get(pos + 1) == Some(&b'*') => return true,
+            b'f' | b'F' if c.get(pos..pos + 4).is_some_and(|w| w.eq_ignore_ascii_case(b"fall")) => return true,
+            _ => {}
+        }
+        pos += 1;
+    }
+    // Check UTF-8 bidi override sequences (0xE2 0x80/0x81 ...) via SIMD find_byte.
+    let mut pos = 0;
+    while pos + 3 <= c.len() {
+        let rel = crate::simd::find_byte(&c[pos..], 0xe2);
+        pos += rel;
+        if pos + 3 > c.len() {
+            break;
+        }
+        if matches!(&c[pos..pos + 3], [0xe2, 0x80, 0x8e | 0x8f | 0xaa..=0xae] | [0xe2, 0x81, 0xa6..=0xa9]) {
+            return true;
+        }
+        pos += 1;
+    }
+    false
+}
+
+/// SIMD-accelerated check for whether a line may contain an `include`, `import`, or `embed` directive.
+#[inline]
+fn line_names_file(line: &[u8]) -> bool {
+    let mut pos = 0;
+    while pos + 6 <= line.len() {
+        let rel = crate::simd::find_byte(&line[pos..], b'i');
+        pos += rel;
+        if pos + 6 > line.len() {
+            break;
+        }
+        if line[pos..].starts_with(b"include") || line[pos..].starts_with(b"import") {
+            return true;
+        }
+        pos += 1;
+    }
+    let mut pos = 0;
+    while pos + 5 <= line.len() {
+        let rel = crate::simd::find_byte(&line[pos..], b'e');
+        pos += rel;
+        if pos + 5 > line.len() {
+            break;
+        }
+        if line[pos..].starts_with(b"embed") {
+            return true;
+        }
+        pos += 1;
+    }
+    false
 }
 
 /// The text of a file with spaces for its comments, so that all code keeps its line and its column: they get into objects
@@ -136,47 +206,58 @@ fn comment_matters(c: &[u8]) -> bool {
 /// None if it isn't certain that every compiler finds the same comments. Then the file counts as it is.
 fn code_of(b: &[u8]) -> Option<Code> {
     std::str::from_utf8(b).ok()?;
-    for (i, &c) in b.iter().enumerate() {
+    // SIMD preflight: jump across clean ASCII/UTF-8 runs at vector speed, inspecting only control bytes, `?`, and `\`.
+    let mut p = 0;
+    while p < b.len() {
+        let rel = PREFLIGHT_SPECIAL.find(&b[p..]);
+        p += rel;
+        if p >= b.len() {
+            break;
+        }
+        let c = b[p];
         match c {
-            b'\n' | b'\t' | 0x0b | 0x0c | 0x20.. => {}
-            b'\r' if b.get(i + 1) == Some(&b'\n') => {}
-            _ => return None,
-        }
-        // Trigraphs of a backslash, and of `^`, which has a quote.
-        if c == b'?' && matches!(&b[i..], [_, b'?', b'/' | b'\'', ..]) {
-            return None;
-        }
-        if c == b'\\' {
-            if let Some(end) = splice_end(b, i) {
-                // It may be in the middle of a token, or of what starts or ends a comment.
-                let is_apart = |c: Option<&u8>| c.is_none_or(|c| is_space(*c) || *c == b'\n');
-                if !is_apart(i.checked_sub(1).map(|p| &b[p])) && !is_apart(b.get(end)) {
-                    return None;
-                }
-            } else if b.get(i + 1).is_some_and(|c| is_space(*c)) {
-                // Some compilers also continue the line if spaces follow.
-                let after = b[i + 1..].iter().find(|c| !is_space(**c));
-                if after.is_none_or(|c| *c == b'\n') {
+            b'\r' => {
+                if b.get(p + 1) != Some(&b'\n') {
                     return None;
                 }
             }
+            b'?' => {
+                // Trigraphs of a backslash, and of `^`, which has a quote.
+                if matches!(&b[p..], [_, b'?', b'/' | b'\'', ..]) {
+                    return None;
+                }
+            }
+            b'\\' => {
+                if let Some(end) = splice_end(b, p) {
+                    // It may be in the middle of a token, or of what starts or ends a comment.
+                    let is_apart = |c: Option<&u8>| c.is_none_or(|c| is_space(*c) || *c == b'\n');
+                    if !is_apart(p.checked_sub(1).map(|q| &b[q])) && !is_apart(b.get(end)) {
+                        return None;
+                    }
+                } else if b.get(p + 1).is_some_and(|c| is_space(*c)) {
+                    // Some compilers also continue the line if spaces follow.
+                    let after = b[p + 1..].iter().find(|c| !is_space(**c));
+                    if after.is_none_or(|c| *c == b'\n') {
+                        return None;
+                    }
+                }
+            }
+            _ => return None,
         }
+        p += 1;
     }
 
     let mut out: Vec<u8> = Vec::with_capacity(b.len());
     let mut spaces: Vec<u8> = Vec::new();
     let mut needs_cxx = false;
     let mut line_start = 0;
-    // A line that may have the name of a file in `<>`, where nothing is a comment, or with backslashes.
-    let names_file = |line: &[u8]| {
-        [&b"include"[..], b"import", b"embed"].iter().any(|w| line.windows(w.len()).any(|l| l == *w))
-    };
     let mut i = 0;
     while i < b.len() {
         let c = b[i];
         if is_space(c) {
-            spaces.push(c);
-            i += 1;
+            let n = SPACES_SET.skip(&b[i..]);
+            spaces.extend_from_slice(&b[i..i + n]);
+            i += n;
             continue;
         }
         if c == b'\n' {
@@ -186,30 +267,52 @@ fn code_of(b: &[u8]) -> Option<Code> {
             i += 1;
             continue;
         }
-        if b[i..].starts_with(b"//") {
-            let mut end = i;
-            while end < b.len() && b[end] != b'\n' {
+        if c == b'/' && b.get(i + 1) == Some(&b'/') {
+            let mut end = i + 2;
+            while end < b.len() {
+                let rel = LINE_COMMENT_STOP.find(&b[end..]);
+                end += rel;
+                if end >= b.len() || b[end] == b'\n' {
+                    break;
+                }
                 end = splice_end(b, end).unwrap_or(end + 1);
             }
             if comment_matters(&b[i..end]) {
-                out.append(&mut spaces);
-                out.extend(&b[i..end]);
+                out.extend_from_slice(&spaces);
+                spaces.clear();
+                out.extend_from_slice(&b[i..end]);
             }
             i = end;
             continue;
         }
-        if b[i..].starts_with(b"/*") {
-            let end = i + 4 + b[i + 2..].windows(2).position(|w| w == b"*/")?;
+        if c == b'/' && b.get(i + 1) == Some(&b'*') {
+            let mut j = i + 2;
+            let end = loop {
+                let rel = crate::simd::find_byte(&b[j..], b'*');
+                j += rel;
+                if j + 1 >= b.len() {
+                    return None;
+                }
+                if b[j + 1] == b'/' {
+                    break j + 2;
+                }
+                j += 1;
+            };
             if comment_matters(&b[i..end]) {
-                out.append(&mut spaces);
-                out.extend(&b[i..end]);
+                out.extend_from_slice(&spaces);
+                spaces.clear();
+                out.extend_from_slice(&b[i..end]);
             } else {
-                for c in &b[i..end] {
-                    if *c == b'\n' {
+                let mut k = i;
+                while k < end {
+                    let rel = crate::simd::find_byte(&b[k..end], b'\n');
+                    if k + rel < end {
                         spaces.clear();
                         out.push(1);
+                        k += rel + 1;
                     } else {
-                        spaces.push(b' ');
+                        spaces.resize(spaces.len() + (end - k), b' ');
+                        break;
                     }
                 }
             }
@@ -217,7 +320,10 @@ fn code_of(b: &[u8]) -> Option<Code> {
             continue;
         }
 
-        out.append(&mut spaces);
+        if !spaces.is_empty() {
+            out.extend_from_slice(&spaces);
+            spaces.clear();
+        }
         let start = i;
         match c {
             b'\\' => {
@@ -228,20 +334,21 @@ fn code_of(b: &[u8]) -> Option<Code> {
                 }
             }
             b'"' | b'\'' => {
+                let stop = if c == b'"' { &DQ_STOP } else { &SQ_STOP };
                 i += 1;
                 loop {
+                    let rel = stop.find(&b[i..]);
+                    i += rel;
                     match *b.get(i)? {
                         b'\n' => return None,
                         b'\\' => match splice_end(b, i) {
                             Some(end) => i = end,
-                            None if names_file(&out[line_start..]) => return None,
+                            None if line_names_file(&out[line_start..]) => return None,
                             None => i += 2,
                         },
-                        q => {
+                        _ => {
                             i += 1;
-                            if q == c {
-                                break;
-                            }
+                            break;
                         }
                     }
                 }
@@ -260,8 +367,15 @@ fn code_of(b: &[u8]) -> Option<Code> {
                 }
             }
             b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$' | 0x80.. => {
-                let in_word = |c: &u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$' | 0x80..);
-                i += b[i..].iter().take_while(|c| in_word(c)).count();
+                loop {
+                    let n = ASCII_IDENT.skip(&b[i..]);
+                    i += n;
+                    if b.get(i).is_some_and(|&ch| ch >= 0x80) {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
                 let word = &b[start..i];
                 if matches!(b.get(i), Some(b'"' | b'\'')) && word.iter().any(|c| matches!(c, b'$' | 0x80..)) {
                     // Not all compilers agree on what is in a name.
@@ -279,13 +393,25 @@ fn code_of(b: &[u8]) -> Option<Code> {
                         return None;
                     }
                     let close = [b")", delimiter, b"\""].concat();
-                    let body = i + 2 + n;
-                    i = body + b[body..].windows(close.len()).position(|w| w == close)? + close.len();
+                    let mut body = i + 2 + n;
+                    let found = loop {
+                        let rel = crate::simd::find_byte(&b[body..], b')');
+                        body += rel;
+                        if body + close.len() > b.len() {
+                            return None;
+                        }
+                        if &b[body..body + close.len()] == close.as_slice() {
+                            break body + close.len();
+                        }
+                        body += 1;
+                    };
+                    i = found;
                 }
             }
-            b'<' if names_file(&out[line_start..]) => {
+            b'<' if line_names_file(&out[line_start..]) => {
                 let line = &b[i..i + crate::simd::find_byte(&b[i..], b'\n')];
-                if let Some(end) = line.iter().position(|c| *c == b'>') {
+                let end = crate::simd::find_byte(line, b'>');
+                if end < line.len() {
                     let name = &line[..end];
                     if name.windows(2).any(|w| w == b"//" || w == b"/*") || name.iter().any(|c| matches!(c, b'"' | b'\'')) {
                         return None;
@@ -293,11 +419,19 @@ fn code_of(b: &[u8]) -> Option<Code> {
                 }
                 i += 1;
             }
+            _ if PUNCT_SAFE.has(c) => {
+                i += PUNCT_SAFE.skip(&b[i..]);
+            }
             _ => i += 1,
         }
-        out.extend(b.get(start..i)?);
+        out.extend_from_slice(b.get(start..i)?);
     }
     Some(Code { text: out, needs_cxx })
+}
+
+/// Public benchmark entry point exercising Lithify's SIMD C/C++ comment stripper.
+pub fn strip_comments_bench(src: &[u8]) -> Option<usize> {
+    code_of(src).map(|c| c.text.len())
 }
 
 /// Whether debug information in the object depends on more of the source than its code: it may have a checksum of it.
@@ -814,13 +948,33 @@ fn has_embed_token(bytes: &[u8]) -> bool {
     false
 }
 
-/// The headers from the output of `/showIncludes`. In another language than English there are none.
+/// SIMD-scanned parser for MSVC `/showIncludes` output, deduplicating raw slices before path normalization.
 fn parse_show_includes(stdout: &str) -> Vec<String> {
-    let mut found: Vec<String> = stdout
-        .lines()
-        .filter_map(|l| l.trim_start().strip_prefix("Note: including file:"))
-        .map(|p| normalize(&slashes(p.trim())))
-        .collect();
+    const PREFIX: &[u8] = b"Note: including file:";
+    let bytes = stdout.as_bytes();
+    let mut seen: crate::exec::FxHashMap<&str, ()> = crate::exec::FxHashMap::default();
+    let mut found: Vec<String> = Vec::new();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        let rel = crate::simd::find_byte(&bytes[pos..], b'\n');
+        let end = pos + rel;
+        let mut line = &bytes[pos..end];
+        if line.ends_with(b"\r") {
+            line = &line[..line.len() - 1];
+        }
+        let start = SPACES_SET.skip(line);
+        let trimmed = &line[start..];
+        if trimmed.starts_with(PREFIX) {
+            let rest = &trimmed[PREFIX.len()..];
+            if let Ok(raw_path) = std::str::from_utf8(rest) {
+                let p = raw_path.trim();
+                if !p.is_empty() && seen.insert(p, ()).is_none() {
+                    found.push(normalize(&slashes(p)));
+                }
+            }
+        }
+        pos = end + 1;
+    }
     found.sort();
     found.dedup();
     found

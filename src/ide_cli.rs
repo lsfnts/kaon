@@ -1617,6 +1617,34 @@ pub fn bench_cmd(args: &[String]) -> Result<u8, String> {
     }
     let kgrf_dec_us = (t0.elapsed().as_secs_f64() * 1_000_000.0) / 16.0;
 
+    // 9. Lithify SIMD C/C++ comment stripper throughput (~256 KiB realistic C++23 source).
+    let cpp_unit = concat!(
+        "// Header comment with copyright and explanation\n",
+        "#include <vector>\n",
+        "#include \"engine/core_math.hpp\" // inline comment\n",
+        "namespace kaon::simd {\n",
+        "/* Multi-line block comment explaining SIMD lane layout\n",
+        " * across AVX2 and NEON targets without fall-through */\n",
+        "constexpr int kStride = 1'024;\n",
+        "inline double compute_weight(const char* tag, int n) {\n",
+        "    const char* raw = R\"delim(hello // not a comment /* nope */)delim\";\n",
+        "    double sum = 0.0; // accumulate weighted terms\n",
+        "    for (int i = 0; i < n; ++i) { sum += static_cast<double>(i) * 1.5e-2; }\n",
+        "    return tag && raw ? sum : 0.0;\n",
+        "}\n",
+        "} // namespace kaon::simd\n",
+    );
+    let mut cpp_buf = Vec::with_capacity(262_144);
+    while cpp_buf.len() < 262_144 {
+        cpp_buf.extend_from_slice(cpp_unit.as_bytes());
+    }
+    let t0 = Instant::now();
+    for _ in 0..16 {
+        let len = crate::lithify::strip_comments_bench(&cpp_buf).unwrap_or(0);
+        acc = acc.wrapping_add(len);
+    }
+    let lithify_strip_mibs = ((cpp_buf.len() * 16) as f64 / (1024.0 * 1024.0)) / t0.elapsed().as_secs_f64();
+
     if as_json {
         println!(
             "{:#}",
@@ -1641,6 +1669,7 @@ pub fn bench_cmd(args: &[String]) -> Result<u8, String> {
                 "kdep_v4_dec_20k_us": (kdep_dec_us * 10.0).round() / 10.0,
                 "kdep_v4_view_20k_us": (kdep_view_us * 10.0).round() / 10.0,
                 "kgrf_v3_dec_500_us": (kgrf_dec_us * 10.0).round() / 10.0,
+                "lithify_strip_mibs": (lithify_strip_mibs * 10.0).round() / 10.0,
                 "checksum": acc
             })
         );
@@ -1654,7 +1683,8 @@ pub fn bench_cmd(args: &[String]) -> Result<u8, String> {
         println!("  TrigramIndex (200f) : build {tri_build_us:6.1} us | query {tri_query_us:5.2} us ({hits} hits)");
         println!("  Tarjan SCC (200f)   : {tarjan_us:6.1} us ({} cycle(s))", arch.cycles.len());
         println!("  KDEP v4 (20k edges) : ratio {kdep_ratio:5.2}x | par-dec {kdep_dec_us:6.1} us | zero-copy {kdep_view_us:5.1} us");
-        println!("  KGRF v3 (500 edges) : par-dec {kgrf_dec_us:6.1} us [chk={acc}]");
+        println!("  KGRF v3 (500 edges) : par-dec {kgrf_dec_us:6.1} us");
+        println!("  Lithify SIMD strip  : {lithify_strip_mibs:6.1} MiB/s [chk={acc}]");
     }
     Ok(0)
 }
