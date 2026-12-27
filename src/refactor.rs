@@ -1776,6 +1776,94 @@ pub fn check_godot_bind_consistency(text: &str) -> Vec<String> {
     warnings
 }
 
+// ---------------------------------------------------------------------------
+// 16. Godot Engine Hot-Path, Binding & ABI Padding Auditor
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GodotAuditFinding {
+    pub category: String, // "hotpath-alloc" | "hotpath-lock" | "bind-consistency" | "abi-padding"
+    pub line: usize,      // 0-based
+    pub symbol: String,
+    pub message: String,
+}
+
+/// Audits a Godot C++23 source/header for real-time frame-budget violations (transitive heap
+/// allocations or mutex locks inside `_process` / `_physics_process` / `_integrate_forces` / DSP
+/// callbacks), unbound `ADD_PROPERTY` getters/setters, missing `_bind_methods()`, and ABI padding waste.
+pub fn audit_godot_hotpath(ws: &CppWorkspaceIndex, file: &str, text: &str) -> Vec<GodotAuditFinding> {
+    let mut findings = Vec::new();
+
+    // 1. Transitive call-graph effect violations inside real-time Godot / DSP hot-path hooks
+    let is_hotpath = |name: &str| {
+        matches!(
+            name,
+            "_process" | "_physics_process" | "_integrate_forces" | "mix" | "process_frame" | "render_frame"
+        )
+    };
+    for eff in ws.analyze_effects(file) {
+        if !is_hotpath(&eff.name) {
+            continue;
+        }
+        let via_note = if eff.via.is_empty() {
+            String::new()
+        } else {
+            format!(" (transitively via `{}`)", eff.via.join("`, `"))
+        };
+        if eff.allocates {
+            findings.push(GodotAuditFinding {
+                category: "hotpath-alloc".into(),
+                line: eff.line,
+                symbol: eff.qualified.clone(),
+                message: format!("Heap allocation in real-time hook `{}`{via_note}", eff.name),
+            });
+        }
+        if eff.locks {
+            findings.push(GodotAuditFinding {
+                category: "hotpath-lock".into(),
+                line: eff.line,
+                symbol: eff.qualified.clone(),
+                message: format!("Mutex lock in real-time hook `{}`{via_note}", eff.name),
+            });
+        }
+    }
+
+    // 2. Godot ADD_PROPERTY / D_METHOD consistency + missing _bind_methods()
+    for w in check_godot_bind_consistency(text) {
+        findings.push(GodotAuditFinding {
+            category: "bind-consistency".into(),
+            line: 0,
+            symbol: "_bind_methods".into(),
+            message: w,
+        });
+    }
+    if text.contains("GDCLASS(") && !text.contains("_bind_methods") {
+        let ln = text.lines().position(|l| l.contains("GDCLASS(")).unwrap_or(0);
+        findings.push(GodotAuditFinding {
+            category: "bind-consistency".into(),
+            line: ln,
+            symbol: "GDCLASS".into(),
+            message: "Class declares `GDCLASS(...)` without a `_bind_methods()` declaration".into(),
+        });
+    }
+
+    // 3. Clang ABI record layout padding waste check
+    for lay in crate::clang_sema::query_record_layouts(ws, file, text) {
+        if lay.savings_bytes > 0 {
+            findings.push(GodotAuditFinding {
+                category: "abi-padding".into(),
+                line: 0,
+                symbol: lay.name.clone(),
+                message: format!(
+                    "`{}` wastes {} B of ABI padding ({} B -> {} B optimal; run `kaon refactor pack-struct`)",
+                    lay.name, lay.savings_bytes, lay.sizeof_bytes, lay.optimal_sizeof
+                ),
+            });
+        }
+    }
+    findings
+}
+
 /// Collects all applicable interactive refactoring actions for an LSP `codeAction` range.
 pub fn collect_refactor_actions(
     ws: &CppWorkspaceIndex,
@@ -2053,6 +2141,15 @@ int compute(int scale) {
             let broken_used = "#pragma once\ninline int renamed_fn() { return 42; }\n";
             let xtu = verify_refactor_cross_tu(&ws2, &used_h, orig_used, broken_used);
             assert!(!xtu.passed, "cross-TU verify must catch broken includer main.cpp: {:?}", xtu);
+
+            // 11. Godot hot-path & thread-safety auditor (catches transitive alloc in _physics_process + missing _bind_methods)
+            let gd_hot = join(&dir, "car_node.cpp");
+            let gd_hot_src = "class CarNode {\n  GDCLASS(CarNode, Node3D)\n};\nvoid alloc_helper() { auto p = std::make_unique<int>(1); }\nvoid _physics_process(double dt) { alloc_helper(); }\n";
+            fs::write(&gd_hot, gd_hot_src).unwrap();
+            ws2.update_file(&gd_hot, gd_hot_src);
+            let audit = audit_godot_hotpath(&ws2, &gd_hot, gd_hot_src);
+            assert!(audit.iter().any(|f| f.category == "hotpath-alloc"), "audit: {:?}", audit);
+            assert!(audit.iter().any(|f| f.category == "bind-consistency"), "audit: {:?}", audit);
             let _ = fs::remove_dir_all(&dir);
         }
     }

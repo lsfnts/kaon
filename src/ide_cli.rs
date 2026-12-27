@@ -30,7 +30,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-/// Finds workspace root by walking upward for `kaon.toml`, `clice.toml`, `kaon.build`,
+/// Finds workspace root by walking upward for `kaon.toml`, `kaon.build`,
 /// `compile_commands.json`, or `.git`.
 pub fn detect_workspace(explicit: Option<&str>) -> String {
     if let Some(w) = explicit {
@@ -42,7 +42,7 @@ pub fn detect_workspace(explicit: Option<&str>) -> String {
     let mut cur = Path::new(&cwd);
     loop {
         let s = normalize(&slashes(&cur.to_string_lossy()));
-        for marker in ["kaon.toml", "clice.toml", "kaon.build", "compile_commands.json", ".git"] {
+        for marker in ["kaon.toml", "kaon.build", "compile_commands.json", ".git"] {
             if Path::new(&join(&s, marker)).exists() {
                 return s;
             }
@@ -926,9 +926,25 @@ pub fn modularize_cmd(args: &[String]) -> Result<u8, String> {
 pub fn inspect_cmd(args: &[String]) -> Result<u8, String> {
     if args.len() < 2 {
         return Err(
-            "usage: kaon inspect <hover|symbols|references|tokens|inlay|links|modules|sema|macros|tidy|layout|includes|remarks|time|effects|godot-bind|toolchain> <FILE> [LINE:COL] [--workspace DIR]"
+            "usage: kaon inspect <hover|symbols|references|tokens|inlay|links|modules|module-plan|sema|macros|tidy|analyze|layout|includes|remarks|time|effects|godot-bind|godot-audit|api-diff|toolchain> <FILE> [FILE2|LINE:COL] [--workspace DIR]"
                 .into(),
         );
+    }
+    if args[0] == "api-diff" {
+        if args.len() < 3 {
+            return Err("usage: kaon inspect api-diff <OLD_FILE> <NEW_FILE>".into());
+        }
+        let old_src = fs::read_to_string(&args[1]).map_err(|e| format!("read {}: {e}", args[1]))?;
+        let new_src = fs::read_to_string(&args[2]).map_err(|e| format!("read {}: {e}", args[2]))?;
+        let d = crate::cpp_index::diff_cpp_api_surface(&old_src, &new_src);
+        let j = json!({
+            "breaking": d.breaking,
+            "added": d.added,
+            "removed": d.removed,
+            "changed": d.changed.iter().map(|c| json!({"symbol": c.symbol, "old": c.old_sig, "new": c.new_sig})).collect::<Vec<_>>()
+        });
+        println!("{j:#}");
+        return Ok(0);
     }
     let op = args[0].as_str();
     let file = normalize(&slashes(&absolute(&args[1])));
@@ -1107,6 +1123,47 @@ pub fn inspect_cmd(args: &[String]) -> Result<u8, String> {
         "godot-bind" => {
             let warns = crate::refactor::check_godot_bind_consistency(&text);
             json!({"file": file, "warnings": warns})
+        }
+        "godot-audit" => {
+            let findings = crate::refactor::audit_godot_hotpath(&ws, &file, &text);
+            Json::Array(
+                findings
+                    .into_iter()
+                    .map(|f| json!({"category": f.category, "line": f.line + 1, "symbol": f.symbol, "message": f.message}))
+                    .collect(),
+            )
+        }
+        "analyze" => match crate::clang_sema::query_static_analysis(&ws, &file, &text) {
+            Some(rep) => json!({
+                "from_cache": rep.from_cache,
+                "findings": rep.findings.iter().map(|f| json!({
+                    "line": f.line + 1, "col": f.col + 1, "checker": f.checker, "message": f.message, "notes": f.notes
+                })).collect::<Vec<_>>()
+            }),
+            None => json!({"error": "clang++ --analyze unavailable"}),
+        },
+        "module-plan" => {
+            let srcs: Vec<(String, String)> = ws
+                .files
+                .keys()
+                .filter(|f| cpp_modules::is_module_interface_ext(f) || ws.files.get(*f).is_some_and(|fi| fi.module_name.is_some()))
+                .map(|f| (f.clone(), f.clone()))
+                .collect();
+            match cpp_modules::analyze_target_modules(&srcs) {
+                Ok(mg) => {
+                    let waves = mg.plan_waves(&join(&root, ".kaon/pcm"));
+                    json!({
+                        "wave_count": waves.len(),
+                        "waves": waves.iter().enumerate().map(|(wi, w)| json!({
+                            "wave": wi,
+                            "modules": w.iter().map(|m| json!({
+                                "module": m.module, "source": m.source, "pcm": m.pcm, "requires": m.requires, "command": m.command
+                            })).collect::<Vec<_>>()
+                        })).collect::<Vec<_>>()
+                    })
+                }
+                Err(e) => json!({"error": e}),
+            }
         }
         "tidy" => match crate::clang_sema::run_clang_tidy(&ws, &file, None) {
             Some(r) => json!({
@@ -1288,7 +1345,7 @@ mod tests {
     #[test]
     fn resumable_kidx_cpp23_modules_concepts_deducing_this_and_header_contexts() {
         let dir = normalize(&slashes(&format!(
-            "{}/kaon_clice_parity_{}",
+            "{}/kaon_ide_parity_{}",
             std::env::temp_dir().display(),
             std::process::id()
         )));

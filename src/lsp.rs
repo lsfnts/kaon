@@ -1,6 +1,6 @@
 //! Zero-dependency Polyglot LSP 3.18 Server + Single-Process Multi-Client Daemon.
 //!
-//! Serves BOTH C/C++/ObjC/Headers (replacing `clice`/`clangd`) AND `kaon.build`/`meson.build`:
+//! Serves BOTH C/C++/ObjC/Headers (replacing `clangd`) AND `kaon.build`:
 //! - **LSP 3.18**: `positionEncoding` negotiation (`utf-8`/`utf-16`/`utf-32`), incremental sync (`2`),
 //!   Pull Diagnostics (`textDocument/diagnostic` & `workspace/diagnostic` with `resultId` caching),
 //!   Semantic Tokens (`full` + `range`), Inlay Hints, Call Hierarchy, Type Hierarchy, Document
@@ -362,7 +362,7 @@ impl SharedHub {
         let ws = self.workspaces.get(&self.workspace_key_for(&path, &d.roots)).filter(|_| self.enable_compiler_diag);
         let clang = ws.and_then(|ws| crate::clang_sema::clang_cmd(ws, &path));
         Job {
-            modules: ws.filter(|_| clang.is_some()).and_then(|ws| crate::clice_cli::module_plan(ws, &path, open)),
+            modules: ws.filter(|_| clang.is_some()).and_then(|ws| crate::ide_cli::module_plan(ws, &path, open)),
             clang,
             gcc: ws.and_then(|ws| syntax_cmd(&path, ws)).filter(|c| c.is_gcc),
             edited,
@@ -678,7 +678,7 @@ pub fn check_syntax(file_path: &str, text: &str, cpp: &CppWorkspaceIndex) -> Res
     let Some(mut cmd) = syntax_cmd(file_path, cpp) else { return Ok(None) };
     let compiler = cmd.compiler.clone();
     let stop = Stop::default();
-    if !cmd.is_gcc && let Some(p) = crate::clice_cli::module_plan(cpp, file_path, &Open::new()) {
+    if !cmd.is_gcc && let Some(p) = crate::ide_cli::module_plan(cpp, file_path, &Open::new()) {
         cmd.add_modules(&p.build(None, &stop));
     }
     let said = crate::live::messages(&cmd, text, &stop, false).map_err(|e| format!("can't run {compiler}: {e}"))?;
@@ -1554,7 +1554,7 @@ fn handle_in_bytes(
             }
             out.push(json!({"jsonrpc": "2.0", "id": id.clone(), "result": links}));
         }
-        // Switch Source / Header (clangd/clice compatible)
+        // Switch Source / Header (clangd compatible)
         "textDocument/switchSourceHeader" => {
             let uri = msg["params"]["uri"]
                 .as_str()
@@ -1571,8 +1571,8 @@ fn handle_in_bytes(
                 .unwrap_or(Json::Null);
             out.push(json!({"jsonrpc": "2.0", "id": id.clone(), "result": target}));
         }
-        // Switch Header Compilation Context (kaon/clice compatible)
-        "kaon/switchContext" | "clice/switchContext" => {
+        // Switch Header Compilation Context
+        "kaon/switchContext" => {
             let uri = msg["params"]["uri"]
                 .as_str()
                 .or_else(|| msg["params"]["textDocument"]["uri"].as_str())
@@ -1603,8 +1603,8 @@ fn handle_in_bytes(
             h.diag_cache.retain(|(p, _), _| p != &path);
             out.push(json!({"jsonrpc": "2.0", "id": id.clone(), "result": result}));
         }
-        // Switch Active compile_commands.json Build Config (kaon/clice compatible)
-        "kaon/switchConfig" | "clice/switchConfig" => {
+        // Switch Active compile_commands.json Build Config
+        "kaon/switchConfig" => {
             let config_name = msg["params"]["config"].as_str().or_else(|| msg["params"]["name"].as_str());
             let root_hint = msg["params"]["uri"].as_str().map(uri_to_path).unwrap_or_default();
             let mut h = hub.write().unwrap();

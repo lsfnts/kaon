@@ -161,6 +161,14 @@ impl zed::Extension for KaonExtension {
                 "Kaon LLVM SIMD & Inline Remarks".to_string(),
                 vec!["inspect".to_string(), "remarks".to_string(), file_arg()?, "--workspace".to_string(), root],
             ),
+            "kaon-analyze" => (
+                "Kaon Clang Static Analyzer".to_string(),
+                vec!["inspect".to_string(), "analyze".to_string(), file_arg()?, "--workspace".to_string(), root],
+            ),
+            "kaon-godot" => (
+                "Kaon Godot Hot-Path & Binding Audit".to_string(),
+                vec!["inspect".to_string(), "godot-audit".to_string(), file_arg()?, "--workspace".to_string(), root],
+            ),
             other => return Err(format!("unknown slash command `{other}`")),
         };
 

@@ -2,7 +2,7 @@
 //! what is known, and an edit stops the check of the text before it.
 
 use crate::clang_sema::{MacroInfo, SemaInfo, SemaSymbol, TidyJob, macro_info, tidy_job};
-use crate::clice_cli::ModulePlan;
+use crate::ide_cli::ModulePlan;
 use crate::cpp_index::{Open, OpenFile, file_hash, path_key};
 use crate::json;
 use crate::json::Value as Json;

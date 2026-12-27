@@ -1180,7 +1180,7 @@ impl CppWorkspaceIndex {
             discovered.push(("root".into(), root_cc));
         }
 
-        // Auto-discover `compile_commands.json` in all immediate subdirectories (respecting nested kaon.toml/clice.toml boundaries)
+        // Auto-discover `compile_commands.json` in all immediate subdirectories (respecting nested kaon.toml boundaries)
         // and inside `build/<config>/compile_commands.json`.
         if let Ok(entries) = fs::read_dir(&self.root) {
             for e in entries.flatten() {
@@ -1188,12 +1188,12 @@ impl CppWorkspaceIndex {
                     continue;
                 }
                 let name = e.file_name().to_string_lossy().into_owned();
-                if matches!(name.as_str(), ".git" | ".kaon" | ".clice" | "target" | "node_modules") {
+                if matches!(name.as_str(), ".git" | ".kaon" | "target" | "node_modules") {
                     continue;
                 }
                 let sub = join(&self.root, &name);
-                // Nested subproject boundary (like clice.toml / kaon.toml)
-                if is_file(&join(&sub, "clice.toml")) || is_file(&join(&sub, "kaon.toml")) {
+                // Nested subproject boundary (kaon.toml)
+                if is_file(&join(&sub, "kaon.toml")) {
                     continue;
                 }
                 let cc = join(&sub, "compile_commands.json");
@@ -1611,7 +1611,7 @@ fn collect_cpp_files(dir: &str, out: &mut Vec<String>) {
         let name = e.file_name().to_string_lossy().into_owned();
         let path = normalize(&slashes(&join(dir, &name)));
         if e.file_type().is_ok_and(|t| t.is_dir()) {
-            if !matches!(name.as_str(), ".git" | ".kaon" | ".clice" | "build" | "builddir" | "target" | "node_modules" | ".cache") {
+            if !matches!(name.as_str(), ".git" | ".kaon" | "build" | "builddir" | "target" | "node_modules" | ".cache") {
                 collect_cpp_files(&path, out);
             }
         } else if is_cpp_file(&path) {
@@ -2415,6 +2415,159 @@ impl CppWorkspaceIndex {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Semantic C++23 Public API Surface Diff
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ApiChange {
+    pub symbol: String,
+    pub old_sig: String,
+    pub new_sig: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ApiDiff {
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    pub changed: Vec<ApiChange>,
+    pub breaking: bool,
+}
+
+fn canonicalize_for_api_diff(src: &str) -> String {
+    let b = src.as_bytes();
+    let mut out = String::with_capacity(src.len() + 64);
+    let mut i = 0;
+    let mut parens = 0i32;
+    while i < b.len() {
+        if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(b.len());
+            out.push(' ');
+            continue;
+        }
+        if b[i] == b'"' || b[i] == b'\'' {
+            let q = b[i];
+            out.push(q as char);
+            i += 1;
+            while i < b.len() {
+                let c = b[i];
+                out.push(c as char);
+                i += 1;
+                if c == b'\\' && i < b.len() {
+                    out.push(b[i] as char);
+                    i += 1;
+                } else if c == q {
+                    break;
+                }
+            }
+            continue;
+        }
+        if b[i] == b'#' {
+            if !out.ends_with('\n') && !out.is_empty() {
+                out.push('\n');
+            }
+            while i < b.len() && b[i] != b'\n' {
+                out.push(b[i] as char);
+                i += 1;
+            }
+            out.push('\n');
+            if i < b.len() {
+                i += 1;
+            }
+            continue;
+        }
+        let ch = src[i..].chars().next().unwrap();
+        let clen = ch.len_utf8();
+        match ch {
+            '(' => {
+                parens += 1;
+                out.push('(');
+            }
+            ')' => {
+                parens = (parens - 1).max(0);
+                out.push(')');
+            }
+            '{' | ';' if parens == 0 => {
+                out.push(ch);
+                out.push('\n');
+            }
+            '}' if parens == 0 => {
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push('}');
+                if i + 1 < b.len() && b[i + 1] != b';' {
+                    out.push('\n');
+                }
+            }
+            ':' if parens == 0 && (i + 1 >= b.len() || b[i + 1] != b':') => {
+                out.push(':');
+                let trimmed = out.trim_end();
+                if trimmed.ends_with("public:") || trimmed.ends_with("protected:") || trimmed.ends_with("private:") {
+                    out.push('\n');
+                }
+            }
+            _ => out.push(ch),
+        }
+        i += clen;
+    }
+    out
+}
+
+/// Compares the semantic C++23 API surface of two header/module revisions, ignoring
+/// comments, formatting, and function-body edits. Flags removed symbols or changed
+/// signatures/inheritance as `breaking = true`.
+pub fn diff_cpp_api_surface(old_src: &str, new_src: &str) -> ApiDiff {
+    let extract = |src: &str| -> BTreeMap<String, String> {
+        let canon = canonicalize_for_api_diff(src);
+        let idx = index_cpp_text("api.hpp", &canon, &[], ".");
+        let mut map = BTreeMap::new();
+        for s in idx.symbols {
+            if matches!(s.kind, SYM_CLASS | SYM_STRUCT | SYM_ENUM | SYM_FUNCTION | SYM_METHOD | SYM_MODULE) {
+                let norm_sig: String = s.signature.split_whitespace().collect::<Vec<_>>().join(" ");
+                let bases = if s.base_types.is_empty() {
+                    String::new()
+                } else {
+                    format!(" : {}", s.base_types.join(", "))
+                };
+                map.insert(s.qualified, format!("{norm_sig}{bases}"));
+            }
+        }
+        map
+    };
+    let old_map = extract(old_src);
+    let new_map = extract(new_src);
+    let mut diff = ApiDiff::default();
+    for (k, v) in &new_map {
+        match old_map.get(k) {
+            None => diff.added.push(format!("{k}: {v}")),
+            Some(ov) if ov != v => diff.changed.push(ApiChange {
+                symbol: k.clone(),
+                old_sig: ov.clone(),
+                new_sig: v.clone(),
+            }),
+            _ => {}
+        }
+    }
+    for (k, v) in &old_map {
+        if !new_map.contains_key(k) {
+            diff.removed.push(format!("{k}: {v}"));
+        }
+    }
+    diff.breaking = !diff.removed.is_empty() || !diff.changed.is_empty();
+    diff
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2581,6 +2734,19 @@ int pure_add(int a, int b) { return a + b; }
         assert!(outer.via.iter().any(|v| v == "mid_step"), "via: {:?}", outer.via);
         let pure = effects.iter().find(|e| e.name == "pure_add").expect("pure_add");
         assert!(!pure.allocates && !pure.locks && !pure.throws);
+
+        // Semantic API surface diff: formatting/body edits are non-breaking; signature changes are breaking.
+        let v1 = "class Engine { public: int tick(float dt) { return 1; } };\n";
+        let v1_fmt = "// comment\nclass   Engine {\npublic:\n  int tick(float dt) { return 999; }\n};\n";
+        let v2_break = "class Engine { public: int tick(double dt) { return 1; } };\n";
+        let d_same = diff_cpp_api_surface(v1, v1_fmt);
+        assert!(
+            !d_same.breaking && d_same.added.is_empty() && d_same.removed.is_empty() && d_same.changed.is_empty(),
+            "d_same: {:?}",
+            d_same
+        );
+        let d_break = diff_cpp_api_surface(v1, v2_break);
+        assert!(d_break.breaking && d_break.changed.len() == 1, "d_break: {:?}", d_break);
         let _ = fs::remove_dir_all(&dir);
     }
 

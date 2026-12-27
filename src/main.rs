@@ -3,7 +3,7 @@
 mod backend;
 mod cas;
 mod clang_sema;
-mod clice_cli;
+mod ide_cli;
 mod cpp_index;
 mod cpp_modules;
 mod exec;
@@ -167,14 +167,14 @@ fn command(args: &[String]) -> Result<u8, String> {
         Some("cache") => lithify::cache_cmd(&args[1..]),
         Some("lsif") => lsif::lsif_cmd(&args[1..]),
         Some("lsp") => lsp::run_lsp_cmd(&args[1..]),
-        Some("index") => clice_cli::index_cmd(&args[1..]),
-        Some("query") => clice_cli::query_cmd(&args[1..]),
-        Some("refactor") => clice_cli::refactor_cmd(&args[1..]),
-        Some("lint") => clice_cli::lint_cmd(&args[1..]),
-        Some("modularize") => clice_cli::modularize_cmd(&args[1..]),
-        Some("inspect") => clice_cli::inspect_cmd(&args[1..]),
-        Some("command") => clice_cli::command_cmd(&args[1..]),
-        Some("scan") => clice_cli::scan_cmd(&args[1..]),
+        Some("index") => ide_cli::index_cmd(&args[1..]),
+        Some("query") => ide_cli::query_cmd(&args[1..]),
+        Some("refactor") => ide_cli::refactor_cmd(&args[1..]),
+        Some("lint") => ide_cli::lint_cmd(&args[1..]),
+        Some("modularize") => ide_cli::modularize_cmd(&args[1..]),
+        Some("inspect") => ide_cli::inspect_cmd(&args[1..]),
+        Some("command") => ide_cli::command_cmd(&args[1..]),
+        Some("scan") => ide_cli::scan_cmd(&args[1..]),
         Some("toolchain") => xclang::toolchain_cmd(&args[1..]),
         Some("profiles") => profile::list(&args[1..]),
         Some("regenerate") if args.len() == 2 => {

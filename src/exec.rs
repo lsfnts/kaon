@@ -2263,6 +2263,14 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
     }
     let mut st = shared.0.lock().unwrap();
     st.journal = None;
+    let mut ts_live = TimingStore::load(build_dir);
+    for (out, le) in &st.log {
+        let dur = le.end_ms.saturating_sub(le.start_ms);
+        if dur > 0 {
+            ts_live.record(out, dur, 0);
+        }
+    }
+    ts_live.save(build_dir);
     let _ = save_build_log(build_dir, &st.log);
     let _ = save_deps_db(build_dir, &st.deps_db);
     if let Some(ref trace_path) = opt.trace_file {
@@ -2577,7 +2585,6 @@ impl TimingStore {
         Self { entries }
     }
 
-    #[allow(dead_code)]
     pub fn record(&mut self, target: &str, duration_ms: u64, peak_rss_mb: u64) {
         let e = self.entries.entry(target.to_string()).or_default();
         // Exponential moving average so recent timings adapt smoothly without jitter.
@@ -2585,7 +2592,6 @@ impl TimingStore {
         e.peak_rss_mb = e.peak_rss_mb.max(peak_rss_mb);
     }
 
-    #[allow(dead_code)]
     pub fn save(&self, build_dir: &str) {
         let dir = join(build_dir, ".kaon");
         let _ = mkdir(&dir);

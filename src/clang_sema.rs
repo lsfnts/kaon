@@ -239,7 +239,7 @@ fn build_clang_args(ws: &CppWorkspaceIndex, file_path: &str) -> (String, Vec<Str
     (compiler, args, cwd, lang_flag)
 }
 
-/// How to check a file with Clang, if there is one. The modules that it imports come from `clice_cli::module_plan`.
+/// How to check a file with Clang, if there is one. The modules that it imports come from `ide_cli::module_plan`.
 pub fn clang_cmd(ws: &CppWorkspaceIndex, file_path: &str) -> Option<CheckCmd> {
     ClangToolchain::discover().clang_pp.as_ref()?;
     let (compiler, args, cwd, lang) = build_clang_args(ws, file_path);
@@ -377,7 +377,7 @@ pub fn query_sema_ast(ws: &CppWorkspaceIndex, file_path: &str, text: &str) -> Op
         }
     }
 
-    if let Some(p) = crate::clice_cli::module_plan(ws, file_path, &Default::default()) {
+    if let Some(p) = crate::ide_cli::module_plan(ws, file_path, &Default::default()) {
         cmd.add_modules(&p.build(None, &Stop::default()));
     }
     let symbols = crate::live::declarations(&cmd, text)?;
@@ -1629,6 +1629,102 @@ fn parse_time_trace_json(raw: &str) -> Option<TimeTraceReport> {
     Some(rep)
 }
 
+// ---------------------------------------------------------------------------
+// 9. Path-Sensitive Clang Static Analyzer (`--analyze`) (KCAS-Cached)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct StaticFinding {
+    pub line: usize, // 0-based
+    pub col: usize,  // 0-based
+    pub checker: String,
+    pub message: String,
+    pub notes: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct StaticAnalysisReport {
+    pub findings: Vec<StaticFinding>,
+    pub from_cache: bool,
+}
+
+/// Runs Clang's path-sensitive symbolic execution engine (`clang++ --analyze -Xanalyzer -analyzer-output=text`)
+/// cached in KCAS v3 to detect null dereferences, use-after-free, memory leaks, division by zero, and UB.
+pub fn query_static_analysis(ws: &CppWorkspaceIndex, file_path: &str, text: &str) -> Option<StaticAnalysisReport> {
+    let tc = ClangToolchain::discover();
+    let clang_pp = tc.clang_pp.as_ref()?;
+    let (_, args, cwd, _) = build_clang_args(ws, file_path);
+    let key = cache_key_for(ws, tc, file_path, text, &args, "static-analysis-v1");
+    if let Some(cached) = sema_cache_get(&ws.root, "static", key) {
+        return Some(StaticAnalysisReport {
+            findings: parse_static_analysis(&cached, file_path),
+            from_cache: true,
+        });
+    }
+
+    let null_out = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let mut cmd = Command::new(clang_pp);
+    cmd.args(["--analyze", "-Xanalyzer", "-analyzer-output=text", "-o", null_out]);
+    if !args.iter().any(|a| a.starts_with("-std=")) {
+        cmd.arg("-std=c++23");
+    }
+    for a in &args {
+        if !a.starts_with("-o") && a != "-c" && a != file_path {
+            cmd.arg(a);
+        }
+    }
+    cmd.arg(file_path);
+    if !cwd.is_empty() {
+        cmd.current_dir(&cwd);
+    }
+    let out = cmd.output().ok()?;
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    sema_cache_put(&ws.root, "static", key, &stderr);
+    Some(StaticAnalysisReport {
+        findings: parse_static_analysis(&stderr, file_path),
+        from_cache: false,
+    })
+}
+
+fn parse_static_analysis(stderr: &str, file_path: &str) -> Vec<StaticFinding> {
+    let target_name = slashes(file_path).rsplit('/').next().unwrap_or(file_path).to_ascii_lowercase();
+    let mut findings: Vec<StaticFinding> = Vec::new();
+    for line in stderr.lines() {
+        if let Some(wi) = line.find(": warning: ") {
+            let loc = &line[..wi];
+            let rest = &line[wi + ": warning: ".len()..];
+            let (msg, checker) = if let Some(bi) = rest.rfind(" [") {
+                let chk = rest[bi + 2..].trim_end_matches(']').to_string();
+                (rest[..bi].trim().to_string(), chk)
+            } else {
+                (rest.trim().to_string(), "clang-analyzer".to_string())
+            };
+            let mut parts = loc.rsplitn(3, ':');
+            let Some(col_s) = parts.next() else { continue };
+            let Some(line_s) = parts.next() else { continue };
+            let Some(file_s) = parts.next() else { continue };
+            let Ok(ln) = line_s.trim().parse::<usize>() else { continue };
+            let col = col_s.trim().parse::<usize>().unwrap_or(1);
+            let fbase = slashes(file_s).rsplit('/').next().unwrap_or(file_s).to_ascii_lowercase();
+            if !target_name.is_empty() && fbase != target_name {
+                continue;
+            }
+            findings.push(StaticFinding {
+                line: ln.saturating_sub(1),
+                col: col.saturating_sub(1),
+                checker,
+                message: msg,
+                notes: Vec::new(),
+            });
+        } else if let Some(ni) = line.find(": note: ") {
+            if let Some(last) = findings.last_mut() {
+                last.notes.push(line[ni + ": note: ".len()..].trim().to_string());
+            }
+        }
+    }
+    findings
+}
+
 pub fn toolchain_summary() -> BTreeMap<String, String> {
     let tc = ClangToolchain::discover();
     let mut m = BTreeMap::new();
@@ -1763,6 +1859,20 @@ int call_add(int v) { return add1(v); }
         assert!(!trace1.from_cache);
         let trace2 = query_time_trace(&ws, &inc_path).expect("cached -ftime-trace");
         assert!(trace2.from_cache);
+
+        // 9. Path-sensitive Clang Static Analyzer (`--analyze`) + KCAS cache
+        let sa_path = join(&dir, "null_bug.cpp");
+        let sa_src = "int crash(bool flag) {\n  int* p = nullptr;\n  if (flag) {\n    return *p;\n  }\n  return 0;\n}\n";
+        fs::write(&sa_path, sa_src).unwrap();
+        let sa1 = query_static_analysis(&ws, &sa_path, sa_src).expect("clang++ --analyze");
+        assert!(!sa1.from_cache);
+        assert!(
+            sa1.findings.iter().any(|f| f.message.to_ascii_lowercase().contains("null")),
+            "expected null dereference finding, got: {:?}",
+            sa1.findings
+        );
+        let sa2 = query_static_analysis(&ws, &sa_path, sa_src).expect("cached --analyze");
+        assert!(sa2.from_cache);
 
         let _ = fs::remove_dir_all(&dir);
     }

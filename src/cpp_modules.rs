@@ -286,6 +286,72 @@ impl ModuleGraph {
         found.sort();
         found
     }
+
+    /// Levelizes module interface units into parallel compilation waves (`wave 0`, `wave 1`, ...)
+    /// where every module in wave `k` only imports modules from waves `< k`, along with ready-to-run
+    /// `clang++ -std=c++23 --precompile` arguments.
+    pub fn plan_waves(&self, pcm_dir: &str) -> Vec<Vec<ModuleWaveItem>> {
+        let mut depth: HashMap<String, usize> = HashMap::new();
+        for src in &self.topo_interfaces {
+            let mut d = 0usize;
+            if let Some(sc) = self.scans.get(src) {
+                for req in &sc.requires {
+                    if let Some(prov) = self.providers.get(req) {
+                        if let Some(&pd) = depth.get(prov) {
+                            d = d.max(pd + 1);
+                        }
+                    }
+                }
+            }
+            depth.insert(src.clone(), d);
+        }
+        let max_d = depth.values().copied().max().unwrap_or(0);
+        let mut waves: Vec<Vec<ModuleWaveItem>> = if self.topo_interfaces.is_empty() {
+            Vec::new()
+        } else {
+            vec![Vec::new(); max_d + 1]
+        };
+        let pcm_for = |m: &str| format!("{pcm_dir}/{}.pcm", m.replace(':', "_").replace('.', "_"));
+        for src in &self.topo_interfaces {
+            let w = depth[src];
+            let mod_name = self.scans.get(src).and_then(|s| s.provides.clone()).unwrap_or_default();
+            let reqs = self.all_requires(src);
+            let pcm_out = pcm_for(&mod_name);
+            let mut flags = vec![
+                "clang++".to_string(),
+                "-std=c++23".to_string(),
+                "--precompile".to_string(),
+                "-x".to_string(),
+                "c++-module".to_string(),
+            ];
+            for r in &reqs {
+                flags.push(format!("-fmodule-file={r}={}", pcm_for(r)));
+            }
+            flags.push(src.clone());
+            flags.push("-o".to_string());
+            flags.push(pcm_out.clone());
+            waves[w].push(ModuleWaveItem {
+                module: mod_name,
+                source: src.clone(),
+                pcm: pcm_out,
+                requires: reqs,
+                command: flags.join(" "),
+            });
+        }
+        for wave in &mut waves {
+            wave.sort_by(|a, b| a.module.cmp(&b.module));
+        }
+        waves
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModuleWaveItem {
+    pub module: String,
+    pub source: String,
+    pub pcm: String,
+    pub requires: Vec<String>,
+    pub command: String,
 }
 
 /// Builds a topological C++20/23 module graph from a list of `(rel_or_key, abs_disk_path)` sources.
@@ -380,6 +446,11 @@ const char* r = R"xyz(export module raw_fake;)xyz";
         std::fs::write(&b, "export module b;\nimport a;\n").unwrap();
         let g = analyze_target_modules(&[("a.cppm".into(), a.clone()), ("b.cppm".into(), b.clone())]).unwrap();
         assert_eq!(g.topo_interfaces, vec!["a.cppm", "b.cppm"]);
+        let waves = g.plan_waves("build/pcm");
+        assert_eq!(waves.len(), 2);
+        assert_eq!(waves[0][0].module, "a");
+        assert_eq!(waves[1][0].module, "b");
+        assert!(waves[1][0].command.contains("-fmodule-file=a=build/pcm/a.pcm"));
 
         // Now introduce a cycle.
         std::fs::write(&a, "export module a;\nimport b;\n").unwrap();
