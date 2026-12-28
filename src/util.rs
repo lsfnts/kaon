@@ -68,12 +68,27 @@ pub fn relative(path: &str, base: &str) -> Option<String> {
     Some(if out.is_empty() { ".".into() } else { out.join("/") })
 }
 
-/// The name of the build file in a folder: `kaon.build` or `CMakeLists.txt`.
+/// The name of the build file in a folder: `kaon.build`, `meson.build`, or `CMakeLists.txt`.
 pub fn build_file(dir: &str) -> Option<&'static str> {
     if is_file(&join(dir, "kaon.build")) {
         Some("kaon.build")
+    } else if is_file(&join(dir, "meson.build")) {
+        Some("meson.build")
     } else if is_file(&join(dir, "CMakeLists.txt")) {
         Some("CMakeLists.txt")
+    } else {
+        None
+    }
+}
+
+/// The name of the options file in a folder: `kaon.options`, `meson.options`, or `meson_options.txt`.
+pub fn options_file(dir: &str) -> Option<&'static str> {
+    if is_file(&join(dir, "kaon.options")) {
+        Some("kaon.options")
+    } else if is_file(&join(dir, "meson.options")) {
+        Some("meson.options")
+    } else if is_file(&join(dir, "meson_options.txt")) {
+        Some("meson_options.txt")
     } else {
         None
     }

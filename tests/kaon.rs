@@ -848,7 +848,7 @@ test('dylib', executable('use-dyn', 'use_dyn.rs', link_with: dyn))
     assert!(!ok && out.contains("only Rust can use the library `my-lib`"), "{out}");
 }
 
-/// Only `kaon.build` and `kaon.options` are read, not `meson.build` and `meson.options`.
+/// `kaon.build` and `kaon.options` take precedence when both exist; `meson.build` and `meson.options` are read as fallback.
 #[test]
 fn kaon_files() {
     let p = Project::new(
@@ -859,6 +859,7 @@ fn kaon_files() {
                 "project('own', version: '2.5', kaon_version: '>=0.1')\n\
                  assert(kaon.project_version() == '2.5' and get_option('from') == 'kaon')\n\
                  assert(kaon.version() != meson.version())\nsubdir('a')\nassert(a == 'kaon')\n\
+                 subdir('b')\nassert(b == 'meson')\n\
                  assert(subproject('sub').get_variable('from') == 'sub')\nmessage('all read')\n",
             ),
             ("kaon.options", "option('from', type: 'string', value: 'kaon')\n"),
@@ -872,14 +873,399 @@ fn kaon_files() {
         ],
     );
     assert!(p.ok(&["setup", "build"]).contains("all read"));
-    p.write("kaon.build", "project('own')\nsubdir('b')\n");
+    p.write("kaon.build", "project('own')\nsubdir('missing')\n");
     let (ok, out) = p.kaon(&["setup", "build"], &[]);
-    assert!(!ok && out.contains("the folder `b` has no kaon.build"), "{out}");
+    assert!(!ok && out.contains("the folder `missing` has no kaon.build or meson.build"), "{out}");
     p.write("kaon.build", "project('own', kaon_version: '>=99')\n");
     let (ok, out) = p.kaon(&["setup", "build"], &[]);
     assert!(!ok && out.contains("kaon.build:1") && out.contains("needs Kaon >=99"), "{out}");
     p.write("kaon.build", "project('own')\nkaon = 1\n");
     assert!(p.kaon(&["setup", "build"], &[]).1.contains("`kaon` can't be assigned"));
+}
+
+/// Pure `meson.build` + `meson.options` / `meson_options.txt` configurations and compatible optimizations.
+#[test]
+fn meson_configurations_and_compatible_optimizations() {
+    let p = Project::new(
+        "meson config",
+        &[
+            (
+                "meson.build",
+                "project('mproj', 'c', version: '1.0', meson_version: '>=1.0')\n\
+                 kaon = 'user_var'\n\
+                 assert(kaon == 'user_var')\n\
+                 assert(get_option('greeting') == 'hi')\n\
+                 exe = executable('app', 'main.c', 'helper.c')\n\
+                 test('smoke', exe)\n",
+            ),
+            ("meson_options.txt", "option('greeting', type: 'string', value: 'hi')\n"),
+            ("main.c", "int helper(void);\nint main(void) { return helper() == 42 ? 0 : 1; }\n"),
+            ("helper.c", "int helper(void) { return 42; }\n"),
+        ],
+    );
+    if !can_build() {
+        return;
+    }
+    p.ok(&["setup", "build", "-Dunity=smart", "-Dgreeting=hi"]);
+    p.ok(&["compile", "-C", "build", "--cas"]);
+    assert!(p.ok(&["test", "-C", "build"]).contains("smoke"));
+    assert!(p.ok(&["introspect", "-C", "build", "--projectinfo"]).contains("mproj"));
+    assert!(p.ok(&["optimize", "-C", "build", "--json"]).contains("\"kaon\": \"optimize\""));
+}
+
+/// Native `CMakeLists.txt` configuration and compatible optimizations.
+#[test]
+fn cmake_configurations_and_compatible_optimizations() {
+    let p = Project::new(
+        "cmake config",
+        &[
+            (
+                "CMakeLists.txt",
+                "cmake_minimum_required(VERSION 3.20)\n\
+                 project(cproj VERSION 1.0 LANGUAGES C)\n\
+                 enable_testing()\n\
+                 add_executable(app main.c helper.c)\n\
+                 add_test(NAME smoke COMMAND app)\n",
+            ),
+            ("main.c", "int helper(void);\nint main(void) { return helper() == 42 ? 0 : 1; }\n"),
+            ("helper.c", "int helper(void) { return 42; }\n"),
+        ],
+    );
+    if !can_build() {
+        return;
+    }
+    p.ok(&["setup", "build", "-Dunity=smart"]);
+    p.ok(&["compile", "-C", "build", "--cas"]);
+    assert!(p.ok(&["test", "-C", "build"]).contains("smoke"));
+    assert!(p.ok(&["introspect", "-C", "build", "--projectinfo"]).contains("cproj"));
+    assert!(p.ok(&["optimize", "-C", "build", "--json"]).contains("\"kaon\": \"optimize\""));
+}
+
+/// Advanced LLVM-style CMake options: preload initial cache, typed `-DVAR:TYPE=VAL`,
+/// `cmake_dependent_option`, per-config flags, and parallel link job pools.
+#[test]
+fn cmake_advanced_llvm_options() {
+    let p = Project::new(
+        "cmake llvm opts",
+        &[
+            (
+                "caches/Release.cmake",
+                "set(CMAKE_BUILD_TYPE Release CACHE STRING \"\")\n\
+                 set(LLVM_ENABLE_ASSERTIONS OFF CACHE BOOL \"\")\n\
+                 set(LLVM_PARALLEL_LINK_JOBS 2 CACHE STRING \"\")\n",
+            ),
+            (
+                "CMakeLists.txt",
+                "cmake_minimum_required(VERSION 3.20)\n\
+                 project(llvm_mini VERSION 1.0 LANGUAGES C)\n\
+                 include(CMakeDependentOption)\n\
+                 option(LLVM_ENABLE_ASSERTIONS \"Enable assertions\" ON)\n\
+                 option(LLVM_OPTIMIZED_TABLEGEN \"Optimize tablegen\" OFF)\n\
+                 cmake_dependent_option(LLVM_EXTRA_CHECKS \"Extra checks\" ON \"LLVM_ENABLE_ASSERTIONS;NOT LLVM_OPTIMIZED_TABLEGEN\" OFF)\n\
+                 enable_testing()\n\
+                 add_executable(tool main.c)\n\
+                 if(LLVM_EXTRA_CHECKS)\n\
+                   target_compile_definitions(tool PRIVATE EXTRA_CHECKS=1)\n\
+                 endif()\n\
+                 if(LLVM_OPTIMIZED_TABLEGEN)\n\
+                   target_compile_definitions(tool PRIVATE OPT_TBLGEN=1)\n\
+                 endif()\n\
+                 add_test(NAME llvm_smoke COMMAND tool)\n",
+            ),
+            (
+                "main.c",
+                "#include <stdio.h>\n\
+                 int main(void) {\n\
+                 #if defined(EXTRA_CHECKS)\n\
+                   return 1;\n\
+                 #endif\n\
+                 #if !defined(OPT_TBLGEN) || !defined(K_REL_FLAG) || !defined(NDEBUG)\n\
+                   return 2;\n\
+                 #endif\n\
+                 #if !defined(LLVM_ENABLE_REVERSE_ITERATION) || LLVM_ENABLE_ABI_BREAKING_CHECKS != 0\n\
+                   return 3;\n\
+                 #endif\n\
+                   return 0;\n\
+                 }\n",
+            ),
+        ],
+    );
+    if !can_build() {
+        return;
+    }
+    p.ok(&[
+        "setup",
+        "build",
+        "-C",
+        "caches/Release.cmake",
+        "-DLLVM_OPTIMIZED_TABLEGEN:BOOL=ON",
+        "-DCMAKE_C_FLAGS_RELEASE:STRING=-DK_REL_FLAG=1",
+        "-DLLVM_REVERSE_ITERATION:BOOL=ON",
+        "-DLLVM_ABI_BREAKING_CHECKS:STRING=FORCE_OFF",
+        "-DLLVM_ENABLE_UNWIND_TABLES:BOOL=OFF",
+        "-DUNUSED_VAR=1",
+        "-UUNUSED_VAR",
+    ]);
+    p.ok(&["compile", "-C", "build"]);
+    assert!(p.ok(&["test", "-C", "build"]).contains("llvm_smoke"));
+}
+
+/// End-to-end multi-component LLVM-style CMake tree:
+/// chained `-C` caches, `PARSE_ARGV`, `separate_arguments`, `list(FILTER)`,
+/// `configure_file`, generator expressions, static lib + exe, `configure` reconfigure,
+/// `introspect`, and `optimize`.
+#[test]
+fn cmake_llvm_multi_component_tree() {
+    let p = Project::new(
+        "cmake llvm tree",
+        &[
+            (
+                "caches/Base.cmake",
+                "set(LOCAL_ONLY_VAR \"should_not_leak\")\n\
+                 set(CMAKE_BUILD_TYPE Release CACHE STRING \"\")\n\
+                 set(LLVM_ENABLE_ASSERTIONS OFF CACHE BOOL \"\")\n\
+                 set(LLVM_TARGETS_TO_BUILD \"X86\" CACHE STRING \"\")\n",
+            ),
+            (
+                "caches/Stage2.cmake",
+                "set(LLVM_PARALLEL_LINK_JOBS 2 CACHE STRING \"\")\n\
+                 set(LLVM_ENABLE_WERROR OFF CACHE BOOL \"\")\n",
+            ),
+            (
+                "cmake/modules/AddMiniLLVM.cmake",
+                "include(CMakeParseArguments)\n\
+                 function(add_mini_llvm_library NAME)\n\
+                   cmake_parse_arguments(PARSE_ARGV 1 ARG \"\" \"\" \"SRCS;LINK_COMPONENTS\")\n\
+                   add_library(${NAME} STATIC ${ARG_SRCS})\n\
+                   if(ARG_LINK_COMPONENTS)\n\
+                     target_link_libraries(${NAME} PUBLIC ${ARG_LINK_COMPONENTS})\n\
+                   endif()\n\
+                 endfunction()\n",
+            ),
+            (
+                "config.h.in",
+                "#define MINI_LLVM_IDENT \"@MINI_IDENT@\"\n\
+                 #cmakedefine01 HAVE_X86_TARGET\n",
+            ),
+            (
+                "CMakeLists.txt",
+                "cmake_minimum_required(VERSION 3.20)\n\
+                 project(MiniLLVM VERSION 19.1.0 LANGUAGES C)\n\
+                 list(APPEND CMAKE_MODULE_PATH \"${CMAKE_CURRENT_SOURCE_DIR}/cmake/modules\")\n\
+                 include(AddMiniLLVM)\n\
+                 include(CheckIPOSupported)\n\
+                 check_ipo_supported(RESULT IPO_OK)\n\
+                 set(HAVE_X86_TARGET OFF)\n\
+                 if(\"X86\" IN_LIST LLVM_TARGETS_TO_BUILD)\n\
+                   set(HAVE_X86_TARGET ON)\n\
+                 endif()\n\
+                 string(MAKE_C_IDENTIFIER \"mini-llvm-19\" MINI_IDENT)\n\
+                 configure_file(config.h.in config.h @ONLY)\n\
+                 enable_testing()\n\
+                 add_subdirectory(lib/Support)\n\
+                 add_subdirectory(lib/Target/X86)\n\
+                 add_subdirectory(tools/opt)\n",
+            ),
+            (
+                "lib/Support/CMakeLists.txt",
+                "add_mini_llvm_library(MiniLLVMSupport SRCS support.c)\n\
+                 target_include_directories(MiniLLVMSupport PUBLIC \"${CMAKE_CURRENT_SOURCE_DIR}\")\n",
+            ),
+            (
+                "lib/Support/support.h",
+                "int mini_support_val(void);\n",
+            ),
+            (
+                "lib/Support/support.c",
+                "#include \"support.h\"\nint mini_support_val(void) { return 20; }\n",
+            ),
+            (
+                "lib/Target/X86/CMakeLists.txt",
+                "add_mini_llvm_library(MiniLLVMX86 SRCS x86.c LINK_COMPONENTS MiniLLVMSupport)\n\
+                 target_include_directories(MiniLLVMX86 PUBLIC \"${CMAKE_CURRENT_SOURCE_DIR}\")\n",
+            ),
+            (
+                "lib/Target/X86/x86.h",
+                "int mini_x86_val(void);\n",
+            ),
+            (
+                "lib/Target/X86/x86.c",
+                "#include \"x86.h\"\n#include \"support.h\"\nint mini_x86_val(void) { return mini_support_val() + 22; }\n",
+            ),
+            (
+                "tools/opt/CMakeLists.txt",
+                "add_executable(mini-opt main.c)\n\
+                 target_include_directories(mini-opt PRIVATE \"${CMAKE_BINARY_DIR}\")\n\
+                 target_link_libraries(mini-opt PRIVATE MiniLLVMX86)\n\
+                 set(EXTRA_DEFS \"-DOPT_MAGIC=42 -DOPT_TAG=1\")\n\
+                 separate_arguments(EXTRA_DEFS_LIST NATIVE_COMMAND \"${EXTRA_DEFS}\")\n\
+                 target_compile_options(mini-opt PRIVATE ${EXTRA_DEFS_LIST})\n\
+                 target_compile_definitions(mini-opt PRIVATE $<$<COMPILE_LANG_AND_ID:C,Clang,GNU>:CLANG_OR_GNU=1>)\n\
+                 if(DEFINED LOCAL_ONLY_VAR)\n\
+                   target_compile_definitions(mini-opt PRIVATE CACHE_LEAKED=1)\n\
+                 endif()\n\
+                 add_test(NAME mini_opt_smoke COMMAND mini-opt)\n",
+            ),
+            (
+                "tools/opt/main.c",
+                "#include <string.h>\n\
+                 #include \"config.h\"\n\
+                 #include \"x86.h\"\n\
+                 int main(void) {\n\
+                 #if defined(CACHE_LEAKED)\n\
+                   return 1;\n\
+                 #endif\n\
+                 #if !defined(OPT_MAGIC) || OPT_MAGIC != 42 || !defined(CLANG_OR_GNU) || HAVE_X86_TARGET != 1\n\
+                   return 2;\n\
+                 #endif\n\
+                   if (strcmp(MINI_LLVM_IDENT, \"mini_llvm_19\") != 0) return 3;\n\
+                   return mini_x86_val() == OPT_MAGIC ? 0 : 4;\n\
+                 }\n",
+            ),
+        ],
+    );
+    if !can_build() {
+        return;
+    }
+    p.ok(&[
+        "setup",
+        "build",
+        "-C",
+        "caches/Base.cmake",
+        "-C",
+        "caches/Stage2.cmake",
+        "-DLLVM_TARGETS_TO_BUILD:STRING=X86;AArch64",
+        "-Dunity=smart",
+    ]);
+    p.ok(&["compile", "-C", "build"]);
+    assert!(p.ok(&["test", "-C", "build"]).contains("mini_opt_smoke"));
+    let targets = p.ok(&["introspect", "-C", "build", "--targets"]);
+    assert!(targets.contains("MiniLLVMSupport"));
+    assert!(targets.contains("MiniLLVMX86"));
+    assert!(targets.contains("mini-opt"));
+    assert!(p.ok(&["optimize", "-C", "build", "--json"]).contains("\"kaon\": \"optimize\""));
+
+    // Reconfigure via `kaon configure` with -D and -U and re-verify
+    p.ok(&["configure", "build", "-DLLVM_ENABLE_ASSERTIONS:BOOL=ON", "-UUNUSED_KEY"]);
+    p.ok(&["compile", "-C", "build"]);
+    assert!(p.ok(&["test", "-C", "build"]).contains("mini_opt_smoke"));
+}
+
+#[test]
+fn cmake_llvm_tablegen_pipeline() {
+    let p = Project::new(
+        "cmake llvm tablegen",
+        &[
+            (
+                "config.h.in",
+                "#cmakedefine01 HAVE_STDIO_H\n\
+                 #cmakedefine01 HAS_WALL\n",
+            ),
+            (
+                "CMakeLists.txt",
+                "cmake_minimum_required(VERSION 3.20)\n\
+                 project(MiniLLVMTableGen VERSION 20.0.0 LANGUAGES C)\n\
+                 include(CheckIncludeFile)\n\
+                 include(CheckCCompilerFlag)\n\
+                 include(GenerateExportHeader)\n\
+                 check_include_file(stdio.h HAVE_STDIO_H)\n\
+                 check_c_compiler_flag(-Wall HAS_WALL)\n\
+                 configure_file(config.h.in config.h @ONLY)\n\
+                 enable_testing()\n\
+                 add_subdirectory(utils/TableGen)\n\
+                 add_subdirectory(lib/Core)\n\
+                 add_subdirectory(tools/llc)\n",
+            ),
+            (
+                "utils/TableGen/CMakeLists.txt",
+                "add_executable(mini-tblgen mini_tblgen.c)\n",
+            ),
+            (
+                "utils/TableGen/mini_tblgen.c",
+                "#include <stdio.h>\n\
+                 #include <string.h>\n\
+                 int main(int argc, char **argv) {\n\
+                   const char *inc_out = NULL;\n\
+                   const char *src_out = NULL;\n\
+                   for (int i = 1; i + 1 < argc; i++) {\n\
+                     if (strcmp(argv[i], \"-inc\") == 0) inc_out = argv[++i];\n\
+                     else if (strcmp(argv[i], \"-src\") == 0) src_out = argv[++i];\n\
+                   }\n\
+                   if (!inc_out || !src_out) return 1;\n\
+                   FILE *f = fopen(inc_out, \"w\");\n\
+                   if (!f) return 2;\n\
+                   fprintf(f, \"#define INTRINSIC_MAGIC 1337\\n\");\n\
+                   fclose(f);\n\
+                   f = fopen(src_out, \"w\");\n\
+                   if (!f) return 3;\n\
+                   fprintf(f, \"#include \\\"Intrinsics.inc\\\"\\nint intrinsic_val(void) { return INTRINSIC_MAGIC; }\\n\");\n\
+                   fclose(f);\n\
+                   return 0;\n\
+                 }\n",
+            ),
+            (
+                "lib/Core/Intrinsics.td",
+                "def int_magic : Intrinsic<1337>;\n",
+            ),
+            (
+                "lib/Core/CMakeLists.txt",
+                "set(INC_OUT \"${CMAKE_CURRENT_BINARY_DIR}/Intrinsics.inc\")\n\
+                 set(SRC_OUT \"${CMAKE_CURRENT_BINARY_DIR}/intrinsics_gen.c\")\n\
+                 add_custom_command(\n\
+                   OUTPUT \"${INC_OUT}\" \"${SRC_OUT}\"\n\
+                   COMMAND $<TARGET_FILE:mini-tblgen> -inc \"${INC_OUT}\" -src \"${SRC_OUT}\"\n\
+                   DEPENDS mini-tblgen Intrinsics.td\n\
+                   COMMENT \"Building Intrinsics.inc and intrinsics_gen.c with mini-tblgen\"\n\
+                 )\n\
+                 add_custom_target(intrinsics_gen DEPENDS \"${INC_OUT}\")\n\
+                 add_library(MiniCore STATIC core.c \"${SRC_OUT}\")\n\
+                 add_dependencies(MiniCore intrinsics_gen)\n\
+                 generate_export_header(MiniCore BASE_NAME mini_core)\n\
+                 target_include_directories(MiniCore PUBLIC \"${CMAKE_CURRENT_SOURCE_DIR}\" \"${CMAKE_CURRENT_BINARY_DIR}\")\n",
+            ),
+            (
+                "lib/Core/core.h",
+                "int core_compute(void);\n",
+            ),
+            (
+                "lib/Core/core.c",
+                "#include \"core.h\"\n\
+                 #include \"mini_core_export.h\"\n\
+                 #include \"Intrinsics.inc\"\n\
+                 #ifndef MINI_CORE_EXPORT_H\n\
+                 #error missing export header\n\
+                 #endif\n\
+                 int intrinsic_val(void);\n\
+                 int core_compute(void) { return intrinsic_val() + 42; }\n",
+            ),
+            (
+                "tools/llc/CMakeLists.txt",
+                "add_executable(mini-llc main.c)\n\
+                 target_include_directories(mini-llc PRIVATE \"${CMAKE_BINARY_DIR}\")\n\
+                 target_link_libraries(mini-llc PRIVATE MiniCore)\n\
+                 add_test(NAME mini_llc_smoke COMMAND mini-llc)\n",
+            ),
+            (
+                "tools/llc/main.c",
+                "#include \"config.h\"\n\
+                 #include \"core.h\"\n\
+                 int main(void) {\n\
+                 #if HAVE_STDIO_H != 1 || HAS_WALL != 1\n\
+                   return 1;\n\
+                 #endif\n\
+                   return core_compute() == 1379 ? 0 : 2;\n\
+                 }\n",
+            ),
+        ],
+    );
+    if !can_build() {
+        return;
+    }
+    let out = p.ok(&["setup", "build", "-Dunity=smart"]);
+    assert!(out.contains("native fast-path"), "expected native fast-path, got:\n{out}");
+    p.ok(&["compile", "-C", "build"]);
+    assert!(p.ok(&["test", "-C", "build"]).contains("mini_llc_smoke"));
+    assert!(p.ok(&["optimize", "-C", "build", "--json"]).contains("\"kaon\": \"optimize\""));
 }
 
 /// `--rev` and `--save`: programs of other versions, next to those of today.

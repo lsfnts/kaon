@@ -41,7 +41,7 @@ pub fn detect_workspace(explicit: Option<&str>) -> String {
     let mut cur = Path::new(&cwd);
     loop {
         let s = normalize(&slashes(&cur.to_string_lossy()));
-        for marker in ["kaon.toml", "kaon.build", "compile_commands.json", ".git"] {
+        for marker in ["kaon.toml", "kaon.build", "meson.build", "CMakeLists.txt", "compile_commands.json", ".git"] {
             if Path::new(&join(&s, marker)).exists() {
                 return s;
             }

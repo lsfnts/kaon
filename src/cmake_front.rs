@@ -14,9 +14,9 @@
 //! internal Shuriken executes the resulting Ninja graph at full speed.
 
 use crate::interp::Interp;
-use crate::toolchain::{LANGS, lang_of};
+use crate::toolchain::{Cache, Compiler, LANGS, Machine, Mode, Purpose, lang_of};
 use crate::util::*;
-use crate::value::{AnyTarget, File, IncludeDirs, Kind, Target, Test, Value};
+use crate::value::{AnyTarget, Custom, File, IncludeDirs, Kind, Target, Test, Value};
 use crate::{State, exec, is_agent_mode, paint};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
@@ -482,6 +482,27 @@ struct CmakeTarget {
     iface_link_opts: Vec<String>,
     // Properties
     props: HashMap<String, String>,
+    pch: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+struct CmakeCustomCmd {
+    outputs: Vec<String>,
+    cmd: Vec<String>,
+    depends: Vec<String>,
+    depfile: Option<String>,
+    comment: String,
+    subdir: String,
+}
+
+#[derive(Clone, Debug)]
+struct CmakeCustomTarget {
+    name: String,
+    all: bool,
+    cmd: Vec<String>,
+    depends: Vec<String>,
+    comment: String,
+    subdir: String,
 }
 
 #[derive(Clone, Debug)]
@@ -535,6 +556,11 @@ struct CmakeEval {
     callables: HashMap<String, UserCallable>,
     targets: HashMap<String, CmakeTarget>,
     target_order: Vec<String>,
+    custom_cmds: Vec<CmakeCustomCmd>,
+    output_to_custom_cmd: HashMap<String, usize>,
+    custom_targets: HashMap<String, CmakeCustomTarget>,
+    custom_target_order: Vec<String>,
+    target_deps: HashMap<String, Vec<String>>,
     tests: Vec<CmakeTest>,
     files_read: Vec<String>,
     languages: Vec<String>,
@@ -543,16 +569,21 @@ struct CmakeEval {
     build_type: String,
     is_windows: bool,
     is_darwin: bool,
+    is_cross: bool,
     c_compiler_id: String,
     cxx_compiler_id: String,
     testing_enabled: bool,
+    machine: Rc<Machine>,
+    check_cache: Rc<Cache>,
+    private_dir: String,
+    probe_compilers: HashMap<&'static str, Rc<Compiler>>,
 }
 
 impl CmakeEval {
     fn new(i: &Interp) -> Self {
         let root_src = i.src.clone();
         let root_bin = i.build.clone();
-        let build_type = match i.opts.text("buildtype").as_str() {
+        let mut build_type = match i.opts.text("buildtype").as_str() {
             "debug" => "Debug",
             "debugoptimized" => "RelWithDebInfo",
             "minsize" => "MinSizeRel",
@@ -572,7 +603,6 @@ impl CmakeEval {
         vars.insert("CMAKE_CURRENT_LIST_FILE".into(), join(&root_src, "CMakeLists.txt"));
         vars.insert("PROJECT_SOURCE_DIR".into(), root_src.clone());
         vars.insert("PROJECT_BINARY_DIR".into(), root_bin.clone());
-        vars.insert("CMAKE_BUILD_TYPE".into(), build_type.clone());
         vars.insert("CMAKE_VERSION".into(), "3.30.0".into());
         vars.insert("CMAKE_MAJOR_VERSION".into(), "3".into());
         vars.insert("CMAKE_MINOR_VERSION".into(), "30".into());
@@ -605,10 +635,16 @@ impl CmakeEval {
             vars.insert("CMAKE_HOST_UNIX".into(), "1".into());
         }
 
-        // Seed cache from Kaon CLI options (e.g. `BUILD_SHARED_LIBS=ON` or `FOO=bar`)
+        // Seed cache from Kaon CLI options (supporting typed CMake `-DNAME:TYPE=VALUE` syntax)
         let mut cache = HashMap::new();
         for (k, v) in &i.opts.given {
-            cache.insert(k.clone(), v.clone());
+            let (clean_k, _) = crate::cmake_compat::strip_cmake_type(k);
+            cache.insert(clean_k.to_string(), v.clone());
+        }
+        if let Some(bt) = cache.get("CMAKE_BUILD_TYPE").filter(|s| !s.is_empty()) {
+            build_type = bt.clone();
+        } else if i.opts.given.contains_key("buildtype") {
+            cache.insert("CMAKE_BUILD_TYPE".into(), build_type.clone());
         }
         if let Some(lib) = i.opts.given.get("default_library") {
             if lib == "shared" {
@@ -627,6 +663,11 @@ impl CmakeEval {
             callables: HashMap::new(),
             targets: HashMap::new(),
             target_order: Vec::new(),
+            custom_cmds: Vec::new(),
+            output_to_custom_cmd: HashMap::new(),
+            custom_targets: HashMap::new(),
+            custom_target_order: Vec::new(),
+            target_deps: HashMap::new(),
             tests: Vec::new(),
             files_read: Vec::new(),
             languages: Vec::new(),
@@ -635,9 +676,14 @@ impl CmakeEval {
             build_type,
             is_windows,
             is_darwin,
+            is_cross: i.cross,
             c_compiler_id: "Clang".into(),
             cxx_compiler_id: "Clang".into(),
             testing_enabled: false,
+            machine: i.machine.clone(),
+            check_cache: i.cache.clone(),
+            private_dir: i.private.clone(),
+            probe_compilers: HashMap::new(),
         }
     }
 
@@ -893,6 +939,41 @@ impl CmakeEval {
                     String::new()
                 }
             }
+            "IN_LIST" => {
+                if let Some((item, list)) = arg.split_once(',') {
+                    if list.split(';').any(|x| x == item) { "1" } else { "0" }.into()
+                } else {
+                    "0".into()
+                }
+            }
+            "LOWER_CASE" => arg.to_ascii_lowercase(),
+            "UPPER_CASE" => arg.to_ascii_uppercase(),
+            "JOIN" => {
+                if let Some((list, glue)) = arg.split_once(',') {
+                    list.split(';').filter(|s| !s.is_empty()).collect::<Vec<_>>().join(glue)
+                } else {
+                    String::new()
+                }
+            }
+            "REMOVE_DUPLICATES" => {
+                let mut seen = HashSet::new();
+                arg.split(';').filter(|s| seen.insert(*s)).collect::<Vec<_>>().join(";")
+            }
+            "TARGET_EXISTS" => if self.targets.contains_key(arg) { "1" } else { "0" }.into(),
+            "COMPILE_LANG_AND_ID" => {
+                if let Some((lang, ids)) = arg.split_once(',') {
+                    let lang_ok = match lang_hint {
+                        Some(lh) => lh.eq_ignore_ascii_case(lang),
+                        None => matches!(lang, "C" | "CXX"),
+                    };
+                    let cur_id = if lang.eq_ignore_ascii_case("CXX") { &self.cxx_compiler_id } else { &self.c_compiler_id };
+                    let id_ok = ids.split(',').any(|id| id.eq_ignore_ascii_case(cur_id));
+                    if lang_ok && id_ok { "1" } else { "0" }.into()
+                } else {
+                    "0".into()
+                }
+            }
+            "LINK_ONLY" | "SHELL_PATH" => arg.to_string(),
             "TARGET_OBJECTS" => format!("__KAON_OBJ_TARGET__:{arg}"),
             "TARGET_FILE" => format!("__KAON_TARGET_FILE__:{arg}"),
             _ => {
@@ -1310,6 +1391,34 @@ impl CmakeEval {
                     }
                 }
             }
+            "cmake_dependent_option" => {
+                // cmake_dependent_option(<var> <help> <value> <depends> <force>)
+                if args.len() >= 5 {
+                    let var = &args[0];
+                    let default = &args[2];
+                    let depends = &args[3];
+                    let force_val = &args[4];
+                    let cond_ok = depends
+                        .split(';')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .all(|expr| {
+                            let toks: Vec<(String, bool)> = expr
+                                .split_whitespace()
+                                .map(|w| (w.to_string(), false))
+                                .collect();
+                            let mut pos = 0usize;
+                            self.cond_or(&toks, &mut pos)
+                        });
+                    if cond_ok {
+                        if !self.cache.contains_key(var) && self.get_var(var).is_none() {
+                            self.cache.insert(var.clone(), default.clone());
+                        }
+                    } else {
+                        self.set_var(var, force_val.clone());
+                    }
+                }
+            }
 
             "list" => self.cmd_list(&args)?,
             "string" => self.cmd_string(&args)?,
@@ -1411,25 +1520,56 @@ impl CmakeEval {
                 }
             }
 
+            "separate_arguments" => self.cmd_separate_arguments(&args),
+            "check_ipo_supported" => {
+                if let Some(idx) = args.iter().position(|a| a == "RESULT")
+                    && let Some(var) = args.get(idx + 1)
+                {
+                    self.set_var(var, "TRUE".into());
+                }
+            }
+            "processorcount" => {
+                if let Some(var) = args.first() {
+                    let n = std::thread::available_parallelism().map(|p| p.get()).unwrap_or(4);
+                    self.set_var(var, n.to_string());
+                }
+            }
+            "set_tests_properties" => {}
             "enable_testing" => self.testing_enabled = true,
             "add_test" => self.cmd_add_test(&args),
             "message" => self.cmd_message(&args)?,
 
-            // Explicit bridge triggers for heavy CMake-specific features
-            "add_custom_command"
-            | "add_custom_target"
-            | "externalproject_add"
+            // Native codegen, TableGen, PCH, process execution, and cached compiler probes
+            "add_custom_command" => self.cmd_add_custom_command(&args),
+            "add_custom_target" => self.cmd_add_custom_target(&args),
+            "add_dependencies" => self.cmd_add_dependencies(&args),
+            "execute_process" => self.cmd_execute_process(&args),
+            "target_precompile_headers" => self.cmd_target_pch(&args),
+            "generate_export_header" => self.cmd_generate_export_header(&args),
+            "check_include_file" => self.cmd_check_include_file(&args, "c"),
+            "check_include_file_cxx" => self.cmd_check_include_file(&args, "cpp"),
+            "check_symbol_exists" => self.cmd_check_symbol_exists(&args, "c"),
+            "check_cxx_symbol_exists" => self.cmd_check_symbol_exists(&args, "cpp"),
+            "check_function_exists" => self.cmd_check_function_exists(&args),
+            "check_c_compiler_flag" => self.cmd_check_compiler_flag(&args, "c"),
+            "check_cxx_compiler_flag" => self.cmd_check_compiler_flag(&args, "cpp"),
+            "check_c_source_compiles" => self.cmd_check_source_compiles(&args, "c"),
+            "check_cxx_source_compiles" => self.cmd_check_source_compiles(&args, "cpp"),
+            "check_library_exists" => self.cmd_check_library_exists(&args),
+            "test_big_endian" => {
+                if let Some(var) = args.first() {
+                    let is_be = self.machine.endian == "big";
+                    self.cache.insert(var.clone(), if is_be { "1" } else { "0" }.into());
+                }
+            }
+
+            // Explicit bridge triggers for external-fetch / try_compile CMake features
+            "externalproject_add"
             | "fetchcontent_declare"
             | "fetchcontent_makeavailable"
             | "fetchcontent_populate"
             | "try_compile"
-            | "try_run"
-            | "execute_process"
-            | "check_symbol_exists"
-            | "check_function_exists"
-            | "check_c_source_compiles"
-            | "check_cxx_source_compiles"
-            | "generate_export_header" => {
+            | "try_run" => {
                 return Err(EvalErr::Bridge(format!("uses CMake command `{name}()`")));
             }
 
@@ -1455,29 +1595,43 @@ impl CmakeEval {
     }
 
     fn cmd_parse_arguments(&mut self, args: &[String]) {
-        if args.len() < 4 {
-            return;
-        }
-        let prefix = &args[0];
-        let options: HashSet<&str> = args[1].split(';').filter(|s| !s.is_empty()).collect();
-        let one_val: HashSet<&str> = args[2].split(';').filter(|s| !s.is_empty()).collect();
-        let multi_val: HashSet<&str> = args[3].split(';').filter(|s| !s.is_empty()).collect();
+        let (prefix, options_s, one_val_s, multi_val_s, input_vec): (String, String, String, String, Vec<String>) =
+            if args.first().is_some_and(|a| a == "PARSE_ARGV") {
+                if args.len() < 6 {
+                    return;
+                }
+                let start: usize = args[1].parse().unwrap_or(0);
+                let argc: usize = self.get_var("ARGC").and_then(|s| s.parse().ok()).unwrap_or(0);
+                let mut vals = Vec::new();
+                for idx in start..argc {
+                    vals.push(self.get_var(&format!("ARGV{idx}")).unwrap_or_default());
+                }
+                (args[2].clone(), args[3].clone(), args[4].clone(), args[5].clone(), vals)
+            } else {
+                if args.len() < 4 {
+                    return;
+                }
+                (args[0].clone(), args[1].clone(), args[2].clone(), args[3].clone(), args[4..].to_vec())
+            };
+        let options: HashSet<&str> = options_s.split(';').filter(|s| !s.is_empty()).collect();
+        let one_val: HashSet<&str> = one_val_s.split(';').filter(|s| !s.is_empty()).collect();
+        let multi_val: HashSet<&str> = multi_val_s.split(';').filter(|s| !s.is_empty()).collect();
 
         for o in &options {
             self.set_var(&format!("{prefix}_{o}"), "FALSE".into());
         }
         let mut unparsed = Vec::new();
         let mut cur_multi: Option<String> = None;
-        let mut i = 4usize;
-        while i < args.len() {
-            let tok = args[i].as_str();
+        let mut i = 0usize;
+        while i < input_vec.len() {
+            let tok = input_vec[i].as_str();
             if options.contains(tok) {
                 self.set_var(&format!("{prefix}_{tok}"), "TRUE".into());
                 cur_multi = None;
             } else if one_val.contains(tok) {
                 cur_multi = None;
-                if i + 1 < args.len() {
-                    self.set_var(&format!("{prefix}_{tok}"), args[i + 1].clone());
+                if i + 1 < input_vec.len() {
+                    self.set_var(&format!("{prefix}_{tok}"), input_vec[i + 1].clone());
                     i += 1;
                 }
             } else if multi_val.contains(tok) {
@@ -1495,6 +1649,38 @@ impl CmakeEval {
             i += 1;
         }
         self.set_var(&format!("{prefix}_UNPARSED_ARGUMENTS"), unparsed.join(";"));
+    }
+
+    fn cmd_separate_arguments(&mut self, args: &[String]) {
+        if args.is_empty() {
+            return;
+        }
+        let var = &args[0];
+        let raw = if args.len() >= 3 && matches!(args[1].as_str(), "UNIX_COMMAND" | "WINDOWS_COMMAND" | "NATIVE_COMMAND") {
+            args[2..].join(" ")
+        } else {
+            self.get_var(var).unwrap_or_default()
+        };
+        let mut out = Vec::new();
+        let mut cur = String::new();
+        let mut in_quote: Option<char> = None;
+        for c in raw.chars() {
+            match in_quote {
+                Some(q) if c == q => in_quote = None,
+                Some(_) => cur.push(c),
+                None if c == '"' || c == '\'' => in_quote = Some(c),
+                None if c.is_whitespace() => {
+                    if !cur.is_empty() {
+                        out.push(std::mem::take(&mut cur));
+                    }
+                }
+                None => cur.push(c),
+            }
+        }
+        if !cur.is_empty() {
+            out.push(cur);
+        }
+        self.set_var(var, out.join(";"));
     }
 
     fn cmd_project(&mut self, args: &[String]) {
@@ -1727,6 +1913,30 @@ impl CmakeEval {
                     }
                 }
             }
+            "SUBLIST" if args.len() >= 5 => {
+                let begin = args[2].parse::<usize>().unwrap_or(0).min(items.len());
+                let len = args[3].parse::<isize>().unwrap_or(-1);
+                let slice = if len < 0 {
+                    &items[begin..]
+                } else {
+                    &items[begin..(begin + len as usize).min(items.len())]
+                };
+                self.set_var(&args[4], slice.join(";"));
+            }
+            "POP_BACK" => {
+                let popped = items.pop();
+                self.set_var(var, items.join(";"));
+                if let (Some(out), Some(v)) = (args.get(2), popped) {
+                    self.set_var(out, v);
+                }
+            }
+            "POP_FRONT" => {
+                let popped = if items.is_empty() { None } else { Some(items.remove(0)) };
+                self.set_var(var, items.join(";"));
+                if let (Some(out), Some(v)) = (args.get(2), popped) {
+                    self.set_var(out, v);
+                }
+            }
             _ => return Err(EvalErr::Bridge(format!("unsupported list({sub}) subcommand"))),
         }
         Ok(())
@@ -1792,6 +2002,47 @@ impl CmakeEval {
                     }
                     _ => return Err(EvalErr::Bridge(format!("unsupported string(REGEX {mode})"))),
                 }
+            }
+            "MAKE_C_IDENTIFIER" => {
+                let mut out = String::new();
+                for (idx, ch) in args[1].chars().enumerate() {
+                    if ch.is_ascii_alphanumeric() || ch == '_' {
+                        if idx == 0 && ch.is_ascii_digit() {
+                            out.push('_');
+                        }
+                        out.push(ch);
+                    } else {
+                        out.push('_');
+                    }
+                }
+                self.set_var(&args[2], out);
+            }
+            "COMPARE" if args.len() >= 5 => {
+                let hit = match args[1].as_str() {
+                    "EQUAL" => args[2] == args[3],
+                    "NOTEQUAL" => args[2] != args[3],
+                    "LESS" => args[2] < args[3],
+                    "GREATER" => args[2] > args[3],
+                    "LESS_EQUAL" => args[2] <= args[3],
+                    "GREATER_EQUAL" => args[2] >= args[3],
+                    _ => false,
+                };
+                self.set_var(&args[4], if hit { "1" } else { "0" }.into());
+            }
+            "GENEX_STRIP" => {
+                let mut s = args[1].clone();
+                while let Some(start) = s.rfind("$<") {
+                    let Some(rel_end) = s[start + 2..].find('>') else { break };
+                    s.replace_range(start..=(start + 2 + rel_end), "");
+                }
+                self.set_var(&args[2], s);
+            }
+            "REPEAT" if args.len() >= 4 => {
+                let n = args[2].parse::<usize>().unwrap_or(0);
+                self.set_var(&args[3], args[1].repeat(n));
+            }
+            "SHA1" => {
+                self.set_var(&args[2], sha1(&args[1]));
             }
             other => return Err(EvalErr::Bridge(format!("unsupported string({other})"))),
         }
@@ -2029,6 +2280,11 @@ impl CmakeEval {
             return Ok(());
         };
         let optional = args.iter().any(|a| a == "OPTIONAL");
+        let result_var = args
+            .iter()
+            .position(|a| a == "RESULT_VARIABLE")
+            .and_then(|idx| args.get(idx + 1))
+            .cloned();
         // Built-in standard CMake modules
         match target.as_str() {
             "GNUInstallDirs" => {
@@ -2041,6 +2297,9 @@ impl CmakeEval {
                 ] {
                     self.set_var(k, v.into());
                 }
+                if let Some(rv) = result_var {
+                    self.set_var(&rv, target.clone());
+                }
                 return Ok(());
             }
             "CTest" => {
@@ -2048,13 +2307,36 @@ impl CmakeEval {
                 if self.get_var("BUILD_TESTING").is_none() {
                     self.cache.insert("BUILD_TESTING".into(), "ON".into());
                 }
+                if let Some(rv) = result_var {
+                    self.set_var(&rv, target.clone());
+                }
                 return Ok(());
             }
-            "CMakePackageConfigHelpers" | "FeatureSummary" | "CMakeDependentOption" => {
+            "CMakePackageConfigHelpers"
+            | "FeatureSummary"
+            | "CMakeDependentOption"
+            | "CMakeParseArguments"
+            | "CheckIPOSupported"
+            | "ProcessorCount"
+            | "CheckIncludeFile"
+            | "CheckIncludeFileCXX"
+            | "CheckIncludeFiles"
+            | "CheckSymbolExists"
+            | "CheckCXXSymbolExists"
+            | "CheckFunctionExists"
+            | "CheckCCompilerFlag"
+            | "CheckCXXCompilerFlag"
+            | "CheckCSourceCompiles"
+            | "CheckCXXSourceCompiles"
+            | "CheckLibraryExists"
+            | "TestBigEndian"
+            | "GenerateExportHeader" => {
+                if let Some(rv) = result_var {
+                    self.set_var(&rv, target.clone());
+                }
                 return Ok(());
             }
-            "FetchContent" | "ExternalProject" | "GenerateExportHeader" | "CheckCXXSourceCompiles"
-            | "CheckCSourceCompiles" | "CheckSymbolExists" | "CheckFunctionExists" => {
+            "FetchContent" | "ExternalProject" => {
                 return Err(EvalErr::Bridge(format!("includes CMake module `{target}`")));
             }
             _ => {}
@@ -2075,8 +2357,14 @@ impl CmakeEval {
             }
         }
         if let Some(found) = candidates.into_iter().find(|p| is_file(p)) {
+            if let Some(rv) = result_var {
+                self.set_var(&rv, found.clone());
+            }
             self.run_file(&found)
         } else if optional {
+            if let Some(rv) = result_var {
+                self.set_var(&rv, "NOTFOUND".into());
+            }
             Ok(())
         } else {
             Err(EvalErr::Bridge(format!("cannot locate included CMake module `{target}`")))
@@ -2133,6 +2421,7 @@ impl CmakeEval {
             iface_link_libs: vec![],
             iface_link_opts: vec![],
             props: HashMap::new(),
+            pch: vec![],
         }
     }
 
@@ -2446,6 +2735,22 @@ impl CmakeEval {
                 return Ok(());
             }
         }
+        if pkg == "Python3" || pkg == "Python" {
+            if let Some(py) = which("python3").or_else(|| which("python")) {
+                self.set_var(&format!("{pkg}_FOUND"), "TRUE".into());
+                self.set_var(&format!("{pkg}_Interpreter_FOUND"), "TRUE".into());
+                self.set_var(&format!("{pkg}_EXECUTABLE"), py);
+                return Ok(());
+            }
+        }
+        if pkg == "Git" {
+            if let Some(g) = which("git") {
+                self.set_var("Git_FOUND", "TRUE".into());
+                self.set_var("GIT_FOUND", "TRUE".into());
+                self.set_var("GIT_EXECUTABLE", g);
+                return Ok(());
+            }
+        }
         // Try pkg-config for common C/C++ libraries
         if let Some((cflags, libs)) = query_pkg_config(&pkg.to_ascii_lowercase()) {
             self.set_var(&format!("{pkg}_FOUND"), "TRUE".into());
@@ -2530,6 +2835,445 @@ impl CmakeEval {
         }
     }
 
+    fn cmd_add_custom_command(&mut self, args: &[String]) {
+        if args.is_empty() || args[0] == "TARGET" {
+            // POST_BUILD / PRE_BUILD target hooks: recorded as no-op in native graph for now.
+            return;
+        }
+        let mut outputs: Vec<String> = Vec::new();
+        let mut cmd: Vec<String> = Vec::new();
+        let mut depends: Vec<String> = Vec::new();
+        let mut depfile: Option<String> = None;
+        let mut comment = String::new();
+        let cur_bin = self.cur_bin_dir();
+        let mut i = 0usize;
+        while i < args.len() {
+            match args[i].as_str() {
+                "OUTPUT" | "BYPRODUCTS" => {
+                    i += 1;
+                    while i < args.len() && !is_custom_cmd_kw(&args[i]) {
+                        let raw = self.eval_genex(&args[i], None);
+                        let p = if is_abs(&slashes(&raw)) {
+                            normalize(&slashes(&raw))
+                        } else {
+                            normalize(&join(&cur_bin, &slashes(&raw)))
+                        };
+                        outputs.push(p);
+                        i += 1;
+                    }
+                }
+                "COMMAND" => {
+                    i += 1;
+                    if !cmd.is_empty() {
+                        // Additional COMMAND in same custom_command: skip extra commands if primary already set
+                        while i < args.len() && !is_custom_cmd_kw(&args[i]) {
+                            i += 1;
+                        }
+                    } else {
+                        while i < args.len() && !is_custom_cmd_kw(&args[i]) {
+                            if args[i] != "ARGS" {
+                                cmd.push(self.eval_genex(&args[i], None));
+                            }
+                            i += 1;
+                        }
+                    }
+                }
+                "DEPENDS" | "MAIN_DEPENDENCY" => {
+                    i += 1;
+                    while i < args.len() && !is_custom_cmd_kw(&args[i]) {
+                        let raw = self.eval_genex(&args[i], None);
+                        if !raw.is_empty() {
+                            depends.push(raw);
+                        }
+                        i += 1;
+                    }
+                }
+                "DEPFILE" => {
+                    if let Some(d) = args.get(i + 1) {
+                        depfile = Some(self.eval_genex(d, None));
+                    }
+                    i += 2;
+                }
+                "COMMENT" => {
+                    if let Some(c) = args.get(i + 1) {
+                        comment = c.clone();
+                    }
+                    i += 2;
+                }
+                "WORKING_DIRECTORY" => {
+                    i += 2;
+                }
+                _ => i += 1,
+            }
+        }
+        if outputs.is_empty() || cmd.is_empty() {
+            return;
+        }
+        let idx = self.custom_cmds.len();
+        for o in &outputs {
+            self.output_to_custom_cmd.insert(o.clone(), idx);
+        }
+        self.custom_cmds.push(CmakeCustomCmd {
+            outputs,
+            cmd,
+            depends,
+            depfile,
+            comment,
+            subdir: self.cur_subdir(),
+        });
+    }
+
+    fn cmd_add_custom_target(&mut self, args: &[String]) {
+        let Some(name) = args.first().cloned() else {
+            return;
+        };
+        let mut all = false;
+        let mut cmd: Vec<String> = Vec::new();
+        let mut depends: Vec<String> = Vec::new();
+        let mut comment = String::new();
+        let mut i = 1usize;
+        while i < args.len() {
+            match args[i].as_str() {
+                "ALL" => {
+                    all = true;
+                    i += 1;
+                }
+                "COMMAND" => {
+                    i += 1;
+                    while i < args.len() && !is_custom_cmd_kw(&args[i]) {
+                        if args[i] != "ARGS" {
+                            cmd.push(self.eval_genex(&args[i], None));
+                        }
+                        i += 1;
+                    }
+                }
+                "DEPENDS" | "SOURCES" => {
+                    i += 1;
+                    while i < args.len() && !is_custom_cmd_kw(&args[i]) {
+                        let raw = self.eval_genex(&args[i], None);
+                        if !raw.is_empty() {
+                            depends.push(raw);
+                        }
+                        i += 1;
+                    }
+                }
+                "COMMENT" => {
+                    if let Some(c) = args.get(i + 1) {
+                        comment = c.clone();
+                    }
+                    i += 2;
+                }
+                "WORKING_DIRECTORY" => {
+                    i += 2;
+                }
+                _ => {
+                    if cmd.is_empty() && !args[i].starts_with('-') {
+                        cmd.push(self.eval_genex(&args[i], None));
+                    }
+                    i += 1;
+                }
+            }
+        }
+        if !self.custom_targets.contains_key(&name) {
+            self.custom_target_order.push(name.clone());
+        }
+        self.custom_targets.insert(
+            name.clone(),
+            CmakeCustomTarget {
+                name,
+                all,
+                cmd,
+                depends,
+                comment,
+                subdir: self.cur_subdir(),
+            },
+        );
+    }
+
+    fn cmd_add_dependencies(&mut self, args: &[String]) {
+        if args.len() < 2 {
+            return;
+        }
+        let tgt = self.resolve_alias(&args[0]);
+        let entry = self.target_deps.entry(tgt).or_default();
+        for dep in &args[1..] {
+            if !entry.contains(dep) {
+                entry.push(dep.clone());
+            }
+        }
+    }
+
+    fn cmd_execute_process(&mut self, args: &[String]) {
+        let mut cmd: Vec<String> = Vec::new();
+        let mut workdir = self.cur_src_dir();
+        let mut result_var: Option<String> = None;
+        let mut output_var: Option<String> = None;
+        let mut error_var: Option<String> = None;
+        let mut strip_out = false;
+        let mut strip_err = false;
+        let mut i = 0usize;
+        while i < args.len() {
+            match args[i].as_str() {
+                "COMMAND" => {
+                    i += 1;
+                    let mut cur = Vec::new();
+                    while i < args.len()
+                        && !matches!(
+                            args[i].as_str(),
+                            "COMMAND"
+                                | "WORKING_DIRECTORY"
+                                | "TIMEOUT"
+                                | "RESULT_VARIABLE"
+                                | "RESULTS_VARIABLE"
+                                | "OUTPUT_VARIABLE"
+                                | "ERROR_VARIABLE"
+                                | "INPUT_FILE"
+                                | "OUTPUT_FILE"
+                                | "ERROR_FILE"
+                                | "OUTPUT_QUIET"
+                                | "ERROR_QUIET"
+                                | "OUTPUT_STRIP_TRAILING_WHITESPACE"
+                                | "ERROR_STRIP_TRAILING_WHITESPACE"
+                                | "ENCODING"
+                                | "COMMAND_ECHO"
+                                | "ECHO_OUTPUT_VARIABLE"
+                                | "ECHO_ERROR_VARIABLE"
+                                | "COMMAND_ERROR_IS_FATAL"
+                        )
+                    {
+                        cur.push(args[i].clone());
+                        i += 1;
+                    }
+                    if cmd.is_empty() {
+                        cmd = cur;
+                    }
+                }
+                "WORKING_DIRECTORY" => {
+                    if let Some(d) = args.get(i + 1) {
+                        workdir = self.resolve_path(d);
+                    }
+                    i += 2;
+                }
+                "RESULT_VARIABLE" | "RESULTS_VARIABLE" => {
+                    result_var = args.get(i + 1).cloned();
+                    i += 2;
+                }
+                "OUTPUT_VARIABLE" => {
+                    output_var = args.get(i + 1).cloned();
+                    i += 2;
+                }
+                "ERROR_VARIABLE" => {
+                    error_var = args.get(i + 1).cloned();
+                    i += 2;
+                }
+                "OUTPUT_STRIP_TRAILING_WHITESPACE" => {
+                    strip_out = true;
+                    i += 1;
+                }
+                "ERROR_STRIP_TRAILING_WHITESPACE" => {
+                    strip_err = true;
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+        if cmd.is_empty() {
+            return;
+        }
+        match run(&cmd, &workdir, &[], None) {
+            Ok(out) => {
+                if let Some(rv) = result_var {
+                    self.set_var(&rv, out.code.to_string());
+                }
+                if let Some(ov) = output_var {
+                    let s = if strip_out { out.out.trim_end().to_string() } else { out.out };
+                    self.set_var(&ov, s);
+                }
+                if let Some(ev) = error_var {
+                    let s = if strip_err { out.err.trim_end().to_string() } else { out.err };
+                    self.set_var(&ev, s);
+                }
+            }
+            Err(e) => {
+                if let Some(rv) = result_var {
+                    self.set_var(&rv, e);
+                }
+            }
+        }
+    }
+
+    fn cmd_target_pch(&mut self, args: &[String]) {
+        let Some(name) = args.first() else {
+            return;
+        };
+        let resolved = self.resolve_alias(name);
+        let mut hdrs = Vec::new();
+        for a in &args[1..] {
+            if matches!(a.as_str(), "PRIVATE" | "PUBLIC" | "INTERFACE" | "REUSE_FROM") {
+                continue;
+            }
+            let clean = a.trim_matches(|c| c == '<' || c == '>' || c == '"');
+            if !clean.is_empty() {
+                hdrs.push(self.resolve_path(clean));
+            }
+        }
+        if let Some(t) = self.targets.get_mut(&resolved) {
+            t.pch.extend(hdrs);
+        }
+    }
+
+    fn cmd_generate_export_header(&mut self, args: &[String]) {
+        let Some(tgt) = args.first() else {
+            return;
+        };
+        let mut base_name = tgt.clone();
+        let mut export_file: Option<String> = None;
+        let mut i = 1usize;
+        while i < args.len() {
+            match args[i].as_str() {
+                "BASE_NAME" => {
+                    if let Some(v) = args.get(i + 1) {
+                        base_name = v.clone();
+                    }
+                    i += 2;
+                }
+                "EXPORT_FILE_NAME" => {
+                    export_file = args.get(i + 1).cloned();
+                    i += 2;
+                }
+                _ => i += 1,
+            }
+        }
+        let upper = base_name.to_ascii_uppercase().replace(['-', '.'], "_");
+        let fname = export_file.unwrap_or_else(|| format!("{}_export.h", base_name.to_ascii_lowercase()));
+        let out_path = if is_abs(&slashes(&fname)) {
+            normalize(&slashes(&fname))
+        } else {
+            normalize(&join(&self.cur_bin_dir(), &slashes(&fname)))
+        };
+        let hdr = format!(
+            "#ifndef {upper}_EXPORT_H\n#define {upper}_EXPORT_H\n\
+             #if defined(_WIN32)\n#  define {upper}_EXPORT __declspec(dllexport)\n\
+             #else\n#  define {upper}_EXPORT __attribute__((visibility(\"default\")))\n#endif\n\
+             #define {upper}_NO_EXPORT\n#endif\n"
+        );
+        let _ = write_if_changed(&out_path, &hdr);
+    }
+
+    fn probe_compiler(&mut self, lang: &'static str) -> Option<Rc<Compiler>> {
+        if let Some(c) = self.probe_compilers.get(lang) {
+            return Some(c.clone());
+        }
+        let purpose = if self.is_cross { Purpose::Cross } else { Purpose::Native };
+        let c = Compiler::detect(lang, None, &self.machine, purpose, &self.check_cache, false).ok()?;
+        let rc = Rc::new(c);
+        self.probe_compilers.insert(lang, rc.clone());
+        Some(rc)
+    }
+
+    fn cmd_check_include_file(&mut self, args: &[String], lang: &'static str) {
+        if args.len() < 2 {
+            return;
+        }
+        let (hdr, var) = (&args[0], &args[1]);
+        if self.cache.contains_key(var) {
+            return;
+        }
+        let code = format!("#include <{hdr}>\nint main(void) {{ return 0; }}\n");
+        let ok = self
+            .probe_compiler(lang)
+            .and_then(|c| c.check(&code, Mode::Compile, &[], &self.private_dir).ok())
+            .unwrap_or(false);
+        self.cache.insert(var.clone(), if ok { "1" } else { "" }.into());
+    }
+
+    fn cmd_check_symbol_exists(&mut self, args: &[String], lang: &'static str) {
+        if args.len() < 3 {
+            return;
+        }
+        let (sym, hdrs, var) = (&args[0], &args[1], &args[2]);
+        if self.cache.contains_key(var) {
+            return;
+        }
+        let mut code = String::new();
+        for h in hdrs.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+            code.push_str(&format!("#include <{h}>\n"));
+        }
+        code.push_str(&format!(
+            "int main(int argc, char** argv) {{\n  (void)argv;\n#ifndef {sym}\n  return ((int*)(&{sym}))[argc];\n#else\n  (void)argc;\n  return 0;\n#endif\n}}\n"
+        ));
+        let ok = self
+            .probe_compiler(lang)
+            .and_then(|c| c.check(&code, Mode::Link, &[], &self.private_dir).ok())
+            .unwrap_or(false);
+        self.cache.insert(var.clone(), if ok { "1" } else { "" }.into());
+    }
+
+    fn cmd_check_function_exists(&mut self, args: &[String]) {
+        if args.len() < 2 {
+            return;
+        }
+        let (func, var) = (&args[0], &args[1]);
+        if self.cache.contains_key(var) {
+            return;
+        }
+        let code = format!("char {func}(void);\nint main(void) {{ return (int){func}(); }}\n");
+        let ok = self
+            .probe_compiler("c")
+            .and_then(|c| c.check(&code, Mode::Link, &[], &self.private_dir).ok())
+            .unwrap_or(false);
+        self.cache.insert(var.clone(), if ok { "1" } else { "" }.into());
+    }
+
+    fn cmd_check_compiler_flag(&mut self, args: &[String], lang: &'static str) {
+        if args.len() < 2 {
+            return;
+        }
+        let (flag, var) = (&args[0], &args[1]);
+        if self.cache.contains_key(var) {
+            return;
+        }
+        let toks: Vec<String> = flag.split_whitespace().map(String::from).collect();
+        let ok = self
+            .probe_compiler(lang)
+            .and_then(|c| c.supported(&[toks], false, &self.private_dir).ok())
+            .and_then(|v| v.first().copied())
+            .unwrap_or(false);
+        self.cache.insert(var.clone(), if ok { "1" } else { "" }.into());
+    }
+
+    fn cmd_check_source_compiles(&mut self, args: &[String], lang: &'static str) {
+        if args.len() < 2 {
+            return;
+        }
+        let (code, var) = (&args[0], &args[1]);
+        if self.cache.contains_key(var) {
+            return;
+        }
+        let ok = self
+            .probe_compiler(lang)
+            .and_then(|c| c.check(code, Mode::Link, &[], &self.private_dir).ok())
+            .unwrap_or(false);
+        self.cache.insert(var.clone(), if ok { "1" } else { "" }.into());
+    }
+
+    fn cmd_check_library_exists(&mut self, args: &[String]) {
+        if args.len() < 4 {
+            return;
+        }
+        let (lib, func, _loc, var) = (&args[0], &args[1], &args[2], &args[3]);
+        if self.cache.contains_key(var) {
+            return;
+        }
+        let code = format!("char {func}(void);\nint main(void) {{ return (int){func}(); }}\n");
+        let link_flag = vec![format!("-l{lib}")];
+        let ok = self
+            .probe_compiler("c")
+            .and_then(|c| c.check(&code, Mode::Link, &link_flag, &self.private_dir).ok())
+            .unwrap_or(false);
+        self.cache.insert(var.clone(), if ok { "1" } else { "" }.into());
+    }
+
     fn cmd_message(&self, args: &[String]) -> Ev<()> {
         if args.is_empty() {
             return Ok(());
@@ -2578,24 +3322,264 @@ impl CmakeEval {
             }
         }
 
-        // Apply global C/C++ standard if set in CMakeLists.txt and not overridden on CLI
+        // Apply global build type, C/C++ standard & extensions if set in CMake and not overridden on CLI
+        let set_kaon_opt = |i: &mut Interp, key: &str, val: &str| {
+            if !i.opts.given.contains_key(key) {
+                let _ = i.opts.set(key, val);
+            }
+        };
         if let Some(std_v) = self.get_var("CMAKE_CXX_STANDARD") {
-            let mapped = format!("c++{std_v}");
-            if !i.opts.given.contains_key("cpp_std") {
-                if let Some(opt) = i.opts.all.get_mut("cpp_std") {
-                    if let Ok(parsed) = opt.parse("cpp_std", &mapped) {
-                        opt.value = parsed;
-                    }
+            let gnu = self.get_var("CMAKE_CXX_EXTENSIONS").is_some_and(|v| is_truthy(&v));
+            let mapped = format!("{}{std_v}", if gnu { "gnu++" } else { "c++" });
+            set_kaon_opt(i, "cpp_std", &mapped);
+        }
+        if let Some(std_v) = self.get_var("CMAKE_C_STANDARD") {
+            let gnu = self.get_var("CMAKE_C_EXTENSIONS").is_some_and(|v| is_truthy(&v));
+            let mapped = format!("{}{std_v}", if gnu { "gnu" } else { "c" });
+            set_kaon_opt(i, "c_std", &mapped);
+        }
+
+        // Lower advanced CMake & LLVM-style build options into Kaon options / project flags
+        let active_bt = self
+            .get_var("CMAKE_BUILD_TYPE")
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.build_type.clone());
+        if !active_bt.is_empty() {
+            let mapped = match active_bt.to_ascii_lowercase().as_str() {
+                "debug" => Some("debug"),
+                "relwithdebinfo" => Some("debugoptimized"),
+                "minsizerel" => Some("minsize"),
+                "release" => Some("release"),
+                _ => None,
+            };
+            if let Some(m) = mapped {
+                set_kaon_opt(i, "buildtype", m);
+            }
+        }
+        if let Some(lto) = self.get_var("LLVM_ENABLE_LTO") {
+            match lto.to_ascii_lowercase().as_str() {
+                "thin" => {
+                    set_kaon_opt(i, "b_lto", "true");
+                    set_kaon_opt(i, "b_lto_mode", "thin");
+                }
+                "full" | "on" | "true" | "1" => {
+                    set_kaon_opt(i, "b_lto", "true");
+                    set_kaon_opt(i, "b_lto_mode", "full");
+                }
+                "off" | "false" | "0" => set_kaon_opt(i, "b_lto", "false"),
+                _ => {}
+            }
+        } else if self.get_var("CMAKE_INTERPROCEDURAL_OPTIMIZATION").is_some_and(|v| is_truthy(&v)) {
+            set_kaon_opt(i, "b_lto", "true");
+        }
+        if let Some(shared) = self.get_var("BUILD_SHARED_LIBS") {
+            set_kaon_opt(i, "default_library", if is_truthy(&shared) { "shared" } else { "static" });
+        }
+        if let Some(jobs) = self.get_var("LLVM_PARALLEL_LINK_JOBS") {
+            if jobs.parse::<i64>().is_ok_and(|n| n > 0) {
+                set_kaon_opt(i, "backend_max_links", &jobs);
+            }
+        } else if let Some(pools) = self.get_var("CMAKE_JOB_POOLS") {
+            for entry in pools.split(';') {
+                if let Some((pool, n)) = entry.split_once('=')
+                    && pool.trim().eq_ignore_ascii_case("link")
+                    && n.trim().parse::<i64>().is_ok_and(|v| v > 0)
+                {
+                    set_kaon_opt(i, "backend_max_links", n.trim());
+                }
+            }
+        } else if let Some(mb_str) = self.get_var("LLVM_RAM_PER_LINK_JOB")
+            && let Ok(mb) = mb_str.parse::<u64>()
+            && mb > 0
+        {
+            let total_mb = total_ram_mb().unwrap_or(16384);
+            let max_links = (total_mb / mb).max(1);
+            set_kaon_opt(i, "backend_max_links", &max_links.to_string());
+        }
+        if let Some(asserts) = self.get_var("LLVM_ENABLE_ASSERTIONS") {
+            set_kaon_opt(i, "b_ndebug", if is_truthy(&asserts) { "false" } else { "true" });
+        }
+        if let Some(werr) = self.get_var("LLVM_ENABLE_WERROR") {
+            set_kaon_opt(i, "werror", if is_truthy(&werr) { "true" } else { "false" });
+        }
+        if let Some(warns) = self.get_var("LLVM_ENABLE_WARNINGS")
+            && !is_truthy(&warns)
+        {
+            set_kaon_opt(i, "warning_level", "0");
+        }
+        if let Some(eh) = self.get_var("LLVM_ENABLE_EH")
+            && !is_truthy(&eh)
+        {
+            set_kaon_opt(i, "cpp_eh", "none");
+        }
+        if let Some(rtti) = self.get_var("LLVM_ENABLE_RTTI")
+            && !is_truthy(&rtti)
+        {
+            set_kaon_opt(i, "cpp_rtti", "false");
+        }
+        if let Some(san) = self.get_var("LLVM_USE_SANITIZER")
+            && let Some(ksan) = crate::cmake_compat::map_llvm_sanitizer_to_kaon(&san)
+        {
+            set_kaon_opt(i, "b_sanitize", &ksan);
+        }
+        if self.is_windows && self.get_var("LLVM_ENABLE_PDB").is_some_and(|v| is_truthy(&v)) {
+            set_kaon_opt(i, "debug", "true");
+        }
+        if self.get_var("LLVM_BUILD_INSTRUMENTED_COVERAGE").is_some_and(|v| is_truthy(&v)) {
+            set_kaon_opt(i, "b_coverage", "true");
+        }
+
+        let mut push_lang_arg = |langs: &[&'static str], flag: String| {
+            for &l in langs {
+                i.global_args.entry((l, false)).or_default().push(flag.clone());
+            }
+        };
+        let mut push_link_arg = |langs: &[&'static str], flag: String| {
+            for &l in langs {
+                i.global_link_args.entry((l, false)).or_default().push(flag.clone());
+            }
+        };
+        let all_c_langs = &["c", "cpp", "objc", "objcpp"][..];
+        if let Some(linker) = self.get_var("LLVM_USE_LINKER").filter(|s| !s.is_empty()) {
+            push_link_arg(all_c_langs, format!("-fuse-ld={linker}"));
+        } else if self.get_var("LLVM_ENABLE_LLD").is_some_and(|v| is_truthy(&v)) {
+            push_link_arg(all_c_langs, "-fuse-ld=lld".into());
+        } else if let Some(lt) = self.get_var("CMAKE_LINKER_TYPE").filter(|s| !s.is_empty()) {
+            let low = lt.to_ascii_lowercase();
+            if matches!(low.as_str(), "lld" | "mold" | "gold" | "bfd") {
+                push_link_arg(all_c_langs, format!("-fuse-ld={low}"));
+            }
+        }
+        if self.get_var("LLVM_USE_SPLIT_DWARF").is_some_and(|v| is_truthy(&v)) {
+            push_lang_arg(all_c_langs, "-gsplit-dwarf".into());
+        }
+        if self.get_var("LLVM_ENABLE_GDB_INDEX").is_some_and(|v| is_truthy(&v)) {
+            push_link_arg(all_c_langs, "-Wl,--gdb-index".into());
+        }
+        if self.get_var("LLVM_ENABLE_LIBCXX").is_some_and(|v| is_truthy(&v)) {
+            push_lang_arg(&["cpp", "objcpp"], "-stdlib=libc++".into());
+            push_link_arg(&["cpp", "objcpp"], "-stdlib=libc++".into());
+        }
+        if !self.is_windows
+            && (self.get_var("CMAKE_POSITION_INDEPENDENT_CODE").is_some_and(|v| is_truthy(&v))
+                || self.get_var("LLVM_ENABLE_PIC").is_some_and(|v| is_truthy(&v)))
+        {
+            push_lang_arg(all_c_langs, "-fPIC".into());
+        }
+        if let Some(vis) = self.get_var("CMAKE_CXX_VISIBILITY_PRESET").filter(|s| !s.is_empty()) {
+            push_lang_arg(&["cpp", "objcpp"], format!("-fvisibility={vis}"));
+        }
+        if self.get_var("CMAKE_VISIBILITY_INLINES_HIDDEN").is_some_and(|v| is_truthy(&v)) {
+            push_lang_arg(&["cpp", "objcpp"], "-fvisibility-inlines-hidden".into());
+        }
+        if let Some(sysroot) = self.get_var("CMAKE_SYSROOT").filter(|s| !s.is_empty()) {
+            let flag = format!("--sysroot={sysroot}");
+            push_lang_arg(all_c_langs, flag.clone());
+            push_link_arg(all_c_langs, flag);
+        }
+        if let Some(tgt) = self.get_var("CMAKE_C_COMPILER_TARGET").filter(|s| !s.is_empty()) {
+            push_lang_arg(&["c", "objc"], format!("--target={tgt}"));
+            push_link_arg(&["c", "objc"], format!("--target={tgt}"));
+        }
+        if let Some(tgt) = self.get_var("CMAKE_CXX_COMPILER_TARGET").filter(|s| !s.is_empty()) {
+            push_lang_arg(&["cpp", "objcpp"], format!("--target={tgt}"));
+            push_link_arg(&["cpp", "objcpp"], format!("--target={tgt}"));
+        }
+        if self.is_darwin
+            && let Some(ver) = self.get_var("CMAKE_OSX_DEPLOYMENT_TARGET").filter(|s| !s.is_empty())
+        {
+            let flag = format!("-mmacosx-version-min={ver}");
+            push_lang_arg(all_c_langs, flag.clone());
+            push_link_arg(all_c_langs, flag);
+        }
+        if let Some(inst) = self.get_var("LLVM_BUILD_INSTRUMENTED").filter(|s| is_truthy(s)) {
+            let flag = match inst.to_ascii_uppercase().as_str() {
+                "CSIR" => "-fcs-profile-generate",
+                "FE" => "-fprofile-instr-generate",
+                _ => "-fprofile-generate",
+            };
+            push_lang_arg(all_c_langs, flag.into());
+            push_link_arg(all_c_langs, flag.into());
+        }
+        if let Some(prof) = self.get_var("LLVM_PROFDATA_FILE").filter(|s| !s.is_empty()) {
+            push_lang_arg(all_c_langs, format!("-fprofile-instr-use={prof}"));
+        }
+        if self.get_var("LLVM_BUILD_INSTRUMENTED_COVERAGE").is_some_and(|v| is_truthy(&v)) {
+            push_lang_arg(all_c_langs, "-fprofile-instr-generate".into());
+            push_lang_arg(all_c_langs, "-fcoverage-mapping".into());
+            push_link_arg(all_c_langs, "-fprofile-instr-generate".into());
+        }
+        if let Some(san) = self.get_var("LLVM_USE_SANITIZER")
+            && san.to_ascii_lowercase().contains("undefined")
+            && let Some(uf) = self.get_var("LLVM_UBSAN_FLAGS")
+        {
+            for tok in uf.split_whitespace() {
+                push_lang_arg(all_c_langs, tok.to_string());
+            }
+        }
+        if !self.is_windows && self.get_var("LLVM_ENABLE_PEDANTIC").is_some_and(|v| is_truthy(&v)) {
+            push_lang_arg(all_c_langs, "-pedantic".into());
+        }
+        if let Some(ut) = self.get_var("LLVM_ENABLE_UNWIND_TABLES")
+            && !is_truthy(&ut)
+        {
+            push_lang_arg(all_c_langs, "-fno-unwind-tables".into());
+            push_lang_arg(all_c_langs, "-fno-asynchronous-unwind-tables".into());
+        }
+        if self.get_var("LLVM_STATIC_LINK_CXX_STDLIB").is_some_and(|v| is_truthy(&v)) {
+            push_link_arg(&["cpp", "objcpp"], "-static-libstdc++".into());
+        }
+        if !self.is_windows && self.get_var("LLVM_BUILD_32_BITS").is_some_and(|v| is_truthy(&v)) {
+            push_lang_arg(all_c_langs, "-m32".into());
+            push_link_arg(all_c_langs, "-m32".into());
+        }
+        if self.get_var("LLVM_ENABLE_MODULES").is_some_and(|v| is_truthy(&v)) {
+            push_lang_arg(all_c_langs, "-fmodules".into());
+        }
+        let src_prefix = self
+            .get_var("LLVM_SOURCE_PREFIX")
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.root_src.clone());
+        if self.get_var("LLVM_USE_RELATIVE_PATHS_IN_FILES").is_some_and(|v| is_truthy(&v)) {
+            push_lang_arg(all_c_langs, format!("-ffile-prefix-map={src_prefix}=."));
+        } else if self.get_var("LLVM_USE_RELATIVE_PATHS_IN_DEBUG_INFO").is_some_and(|v| is_truthy(&v)) {
+            push_lang_arg(all_c_langs, format!("-fdebug-prefix-map={src_prefix}=."));
+        }
+        if self.get_var("LLVM_ENABLE_EXPENSIVE_CHECKS").is_some_and(|v| is_truthy(&v)) {
+            push_lang_arg(all_c_langs, "-DEXPENSIVE_CHECKS".into());
+        }
+        if let Some(uo) = self.get_var("LLVM_UNREACHABLE_OPTIMIZE")
+            && !is_truthy(&uo)
+        {
+            push_lang_arg(all_c_langs, "-DLLVM_UNREACHABLE_OPTIMIZE=0".into());
+        }
+        if self.get_var("LLVM_REVERSE_ITERATION").is_some_and(|v| is_truthy(&v)) {
+            push_lang_arg(all_c_langs, "-DLLVM_ENABLE_REVERSE_ITERATION=1".into());
+        }
+        if let Some(abi) = self.get_var("LLVM_ABI_BREAKING_CHECKS") {
+            match abi.to_ascii_uppercase().as_str() {
+                "FORCE_ON" => push_lang_arg(all_c_langs, "-DLLVM_ENABLE_ABI_BREAKING_CHECKS=1".into()),
+                "FORCE_OFF" => push_lang_arg(all_c_langs, "-DLLVM_ENABLE_ABI_BREAKING_CHECKS=0".into()),
+                _ => {}
+            }
+        }
+        let cfg_upper = active_bt.to_ascii_uppercase();
+        for (var, langs) in [
+            ("CMAKE_C_FLAGS".to_string(), &["c"][..]),
+            (format!("CMAKE_C_FLAGS_{cfg_upper}"), &["c"][..]),
+            ("CMAKE_CXX_FLAGS".to_string(), &["cpp"][..]),
+            (format!("CMAKE_CXX_FLAGS_{cfg_upper}"), &["cpp"][..]),
+        ] {
+            if let Some(raw) = self.get_var(&var) {
+                for tok in raw.split_whitespace() {
+                    push_lang_arg(langs, tok.to_string());
                 }
             }
         }
-        if let Some(std_v) = self.get_var("CMAKE_C_STANDARD") {
-            let mapped = format!("c{std_v}");
-            if !i.opts.given.contains_key("c_std") {
-                if let Some(opt) = i.opts.all.get_mut("c_std") {
-                    if let Ok(parsed) = opt.parse("c_std", &mapped) {
-                        opt.value = parsed;
-                    }
+        for var in ["CMAKE_EXE_LINKER_FLAGS", "CMAKE_SHARED_LINKER_FLAGS", "CMAKE_MODULE_LINKER_FLAGS"] {
+            if let Some(raw) = self.get_var(var) {
+                for tok in raw.split_whitespace() {
+                    push_link_arg(all_c_langs, tok.to_string());
                 }
             }
         }
@@ -2627,6 +3611,15 @@ impl CmakeEval {
                 }
             }
         }
+        for cc in &self.custom_cmds {
+            for o in &cc.outputs {
+                if let Some(kl) = lang_of(o) {
+                    if !needed_langs.contains(&kl) {
+                        needed_langs.push(kl);
+                    }
+                }
+            }
+        }
         if needed_langs.is_empty() {
             needed_langs.push("c");
             needed_langs.push("cpp");
@@ -2635,199 +3628,233 @@ impl CmakeEval {
             i.add_language(kl).map_err(|e| e.msg)?;
         }
 
-        // First pass: emit buildable targets in topological/declaration order
-        // (libraries first so executables can link Rc<Target>)
+        let mut built_targets: HashMap<String, Rc<Target>> = HashMap::new();
+        let mut visiting: HashSet<String> = HashSet::new();
+        let empty_out_map: HashMap<String, (Rc<Custom>, usize)> = HashMap::new();
+        let empty_ct_map: HashMap<String, Vec<Rc<Custom>>> = HashMap::new();
+
+        // Phase A: Lower host codegen tools (e.g. llvm-tblgen) and their library deps first
+        let mut codegen_tools: Vec<String> = Vec::new();
+        let mut collect_tool_ref = |tok: &str, allow_bare: bool| {
+            if let Some(tname) = tok.strip_prefix("__KAON_TARGET_FILE__:") {
+                let r = self.resolve_alias(tname);
+                if self.targets.contains_key(&r) && !codegen_tools.contains(&r) {
+                    codegen_tools.push(r);
+                }
+            } else if allow_bare {
+                let r = self.resolve_alias(tok);
+                if self.targets.contains_key(&r) && !codegen_tools.contains(&r) {
+                    codegen_tools.push(r);
+                }
+            }
+        };
+        for cc in &self.custom_cmds {
+            for (idx, tok) in cc.cmd.iter().enumerate() {
+                collect_tool_ref(tok, idx == 0);
+            }
+            for d in &cc.depends {
+                collect_tool_ref(d, true);
+            }
+        }
+        for ct_name in &self.custom_target_order {
+            if let Some(ct) = self.custom_targets.get(ct_name) {
+                for (idx, tok) in ct.cmd.iter().enumerate() {
+                    collect_tool_ref(tok, idx == 0);
+                }
+                for d in &ct.depends {
+                    collect_tool_ref(d, true);
+                }
+            }
+        }
+        for tool in &codegen_tools {
+            self.lower_build_target(i, tool, &mut built_targets, &mut visiting, &empty_out_map, &empty_ct_map);
+        }
+
+        // Phase B: Lower custom commands (e.g. TableGen) and custom targets into `AnyTarget::Custom`
+        let mut default_custom_cmds: HashSet<usize> = HashSet::new();
+        for ct_name in &self.custom_target_order {
+            if let Some(ct) = self.custom_targets.get(ct_name) {
+                if ct.all {
+                    let mut stack: Vec<String> = ct.depends.clone();
+                    let mut seen_ct = HashSet::new();
+                    while let Some(d) = stack.pop() {
+                        let abs_d = if is_abs(&slashes(&d)) {
+                            normalize(&slashes(&d))
+                        } else {
+                            normalize(&join(&join(&i.build, &ct.subdir), &slashes(&d)))
+                        };
+                        if let Some(&idx) = self.output_to_custom_cmd.get(&abs_d) {
+                            default_custom_cmds.insert(idx);
+                        } else if let Some(sub_ct) = self.custom_targets.get(&d) {
+                            if seen_ct.insert(d) {
+                                stack.extend(sub_ct.depends.iter().cloned());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut output_to_custom: HashMap<String, (Rc<Custom>, usize)> = HashMap::new();
+        for (cmd_idx, cc) in self.custom_cmds.iter().enumerate() {
+            let rel_outputs: Vec<String> = cc
+                .outputs
+                .iter()
+                .map(|o| relative(o, &i.build).filter(|r| !r.starts_with("..")).unwrap_or_else(|| o.clone()))
+                .collect();
+            let mut cmd_vals = Vec::new();
+            for (idx, tok) in cc.cmd.iter().enumerate() {
+                if let Some(tname) = tok.strip_prefix("__KAON_TARGET_FILE__:") {
+                    if let Some(bt) = built_targets.get(&self.resolve_alias(tname)) {
+                        cmd_vals.push(Value::Target(bt.clone()));
+                        continue;
+                    }
+                }
+                if idx == 0 {
+                    if let Some(bt) = built_targets.get(&self.resolve_alias(tok)) {
+                        cmd_vals.push(Value::Target(bt.clone()));
+                        continue;
+                    }
+                }
+                cmd_vals.push(Value::Str(tok.clone().into()));
+            }
+            let mut c_depends: Vec<Value> = Vec::new();
+            let mut c_depend_files: Vec<File> = Vec::new();
+            let cur_src_sub = if cc.subdir.is_empty() { i.src.clone() } else { join(&i.src, &cc.subdir) };
+            let cur_bin_sub = if cc.subdir.is_empty() { i.build.clone() } else { join(&i.build, &cc.subdir) };
+            for d in &cc.depends {
+                let r_alias = self.resolve_alias(d);
+                if let Some(bt) = built_targets.get(&r_alias) {
+                    c_depends.push(Value::Target(bt.clone()));
+                    continue;
+                }
+                let abs_bin = if is_abs(&slashes(d)) { normalize(&slashes(d)) } else { normalize(&join(&cur_bin_sub, &slashes(d))) };
+                if let Some((rc, _)) = output_to_custom.get(&abs_bin) {
+                    c_depends.push(Value::Custom(rc.clone()));
+                    continue;
+                }
+                let abs_src = if is_abs(&slashes(d)) { normalize(&slashes(d)) } else { normalize(&join(&cur_src_sub, &slashes(d))) };
+                if let Some(rel) = relative(&abs_bin, &i.build).filter(|r| !r.starts_with("..")) {
+                    if is_file(&abs_bin) {
+                        c_depend_files.push(File { built: true, path: rel });
+                        continue;
+                    }
+                }
+                if let Some(rel) = relative(&abs_src, &i.src).filter(|r| !r.starts_with("..")) {
+                    if is_file(&abs_src) {
+                        c_depend_files.push(File { built: false, path: rel });
+                    }
+                }
+            }
+            let depfile = cc
+                .depfile
+                .as_ref()
+                .map(|d| relative(d, &i.build).filter(|r| !r.starts_with("..")).unwrap_or_else(|| d.clone()));
+            let name = rel_outputs.first().cloned().unwrap_or_else(|| format!("custom_{cmd_idx}"));
+            let description = if cc.comment.is_empty() { format!("Generating {name}") } else { cc.comment.clone() };
+            let rc = Rc::new(Custom {
+                name,
+                subdir: String::new(),
+                inputs: vec![],
+                outputs: rel_outputs,
+                command: cmd_vals,
+                depfile,
+                depend_files: c_depend_files,
+                depends: c_depends,
+                depend_env: vec![],
+                always_stale: false,
+                build_by_default: default_custom_cmds.contains(&cmd_idx),
+                capture: false,
+                feed: false,
+                console: false,
+                env: vec![],
+                description,
+                run_only: false,
+            });
+            for (out_idx, abs_out) in cc.outputs.iter().enumerate() {
+                output_to_custom.insert(abs_out.clone(), (rc.clone(), out_idx));
+            }
+            i.targets.push(AnyTarget::Custom(rc));
+        }
+
+        let mut custom_target_rcs: HashMap<String, Vec<Rc<Custom>>> = HashMap::new();
+        for ct_name in &self.custom_target_order {
+            let Some(ct) = self.custom_targets.get(ct_name) else {
+                continue;
+            };
+            let mut linked_rcs: Vec<Rc<Custom>> = Vec::new();
+            let mut c_depends: Vec<Value> = Vec::new();
+            let cur_bin_sub = if ct.subdir.is_empty() { i.build.clone() } else { join(&i.build, &ct.subdir) };
+            for d in &ct.depends {
+                let abs_d = if is_abs(&slashes(d)) { normalize(&slashes(d)) } else { normalize(&join(&cur_bin_sub, &slashes(d))) };
+                if let Some((rc, _)) = output_to_custom.get(&abs_d) {
+                    if !linked_rcs.iter().any(|x| Rc::ptr_eq(x, rc)) {
+                        linked_rcs.push(rc.clone());
+                        c_depends.push(Value::Custom(rc.clone()));
+                    }
+                } else if let Some(sub_rcs) = custom_target_rcs.get(d) {
+                    for rc in sub_rcs {
+                        if !linked_rcs.iter().any(|x| Rc::ptr_eq(x, rc)) {
+                            linked_rcs.push(rc.clone());
+                            c_depends.push(Value::Custom(rc.clone()));
+                        }
+                    }
+                } else if let Some(bt) = built_targets.get(&self.resolve_alias(d)) {
+                    c_depends.push(Value::Target(bt.clone()));
+                }
+            }
+            if !ct.cmd.is_empty() {
+                let mut cmd_vals = Vec::new();
+                for (idx, tok) in ct.cmd.iter().enumerate() {
+                    if let Some(tname) = tok.strip_prefix("__KAON_TARGET_FILE__:") {
+                        if let Some(bt) = built_targets.get(&self.resolve_alias(tname)) {
+                            cmd_vals.push(Value::Target(bt.clone()));
+                            continue;
+                        }
+                    }
+                    if idx == 0 {
+                        if let Some(bt) = built_targets.get(&self.resolve_alias(tok)) {
+                            cmd_vals.push(Value::Target(bt.clone()));
+                            continue;
+                        }
+                    }
+                    cmd_vals.push(Value::Str(tok.clone().into()));
+                }
+                let description = if ct.comment.is_empty() { format!("Running {}", ct.name) } else { ct.comment.clone() };
+                let rc = Rc::new(Custom {
+                    name: ct.name.clone(),
+                    subdir: String::new(),
+                    inputs: vec![],
+                    outputs: vec![],
+                    command: cmd_vals,
+                    depfile: None,
+                    depend_files: vec![],
+                    depends: c_depends,
+                    depend_env: vec![],
+                    always_stale: true,
+                    build_by_default: ct.all,
+                    capture: false,
+                    feed: false,
+                    console: false,
+                    env: vec![],
+                    description,
+                    run_only: true,
+                });
+                linked_rcs.push(rc.clone());
+                i.targets.push(AnyTarget::Custom(rc));
+            }
+            custom_target_rcs.insert(ct.name.clone(), linked_rcs);
+        }
+
+        // Phase C: Emit remaining buildable targets (libraries before executables)
         let mut ordered = self.target_order.clone();
         ordered.sort_by_key(|name| match self.targets.get(name).and_then(|t| t.kind) {
             Some(CmakeKind::Static | CmakeKind::Shared | CmakeKind::Module) => 0u8,
             Some(CmakeKind::Executable) => 1u8,
             _ => 2u8,
         });
-
-        let mut built_targets: HashMap<String, Rc<Target>> = HashMap::new();
-
         for name in &ordered {
-            let Some(ct) = self.targets.get(name) else {
-                continue;
-            };
-            let kind = match ct.kind {
-                Some(CmakeKind::Executable) => Kind::Executable,
-                Some(CmakeKind::Static) => Kind::Static,
-                Some(CmakeKind::Shared) => Kind::Shared,
-                Some(CmakeKind::Module) => Kind::Module,
-                _ => continue,
-            };
-
-            let mut eff_sources = Vec::new();
-            let mut eff_includes: Vec<(String, bool)> = Vec::new();
-            let mut eff_defs = Vec::new();
-            let mut eff_copts = Vec::new();
-            let mut eff_lopts = Vec::new();
-            let mut eff_link_targets: Vec<String> = Vec::new();
-
-            // Direct properties
-            eff_sources.extend(ct.sources.iter().cloned());
-            eff_includes.extend(ct.include_dirs.iter().cloned());
-            eff_defs.extend(ct.compile_defs.iter().cloned());
-            eff_copts.extend(ct.compile_opts.iter().cloned());
-            eff_lopts.extend(ct.link_opts.iter().cloned());
-
-            // Expand $<TARGET_OBJECTS:objlib> and transitive link_libraries
-            let mut visited = HashSet::new();
-            visited.insert(ct.name.clone());
-            let mut queue: Vec<String> = ct.link_libs.clone();
-            // Also inspect sources for __KAON_OBJ_TARGET__:name
-            let mut clean_sources = Vec::new();
-            for s in eff_sources {
-                if let Some(obj_name) = s.strip_prefix("__KAON_OBJ_TARGET__:") {
-                    queue.push(obj_name.to_string());
-                } else {
-                    clean_sources.push(s);
-                }
-            }
-            eff_sources = clean_sources;
-
-            while let Some(dep_raw) = queue.pop() {
-                let dep = self.resolve_alias(&dep_raw);
-                if let Some(dt) = self.targets.get(&dep) {
-                    if !visited.insert(dep.clone()) {
-                        continue;
-                    }
-                    // OBJECT library contributes its sources + private flags directly
-                    if dt.kind == Some(CmakeKind::Object) {
-                        eff_sources.extend(dt.sources.iter().cloned());
-                        eff_includes.extend(dt.include_dirs.iter().cloned());
-                        eff_defs.extend(dt.compile_defs.iter().cloned());
-                        eff_copts.extend(dt.compile_opts.iter().cloned());
-                    }
-                    // Transitive INTERFACE / PUBLIC properties
-                    eff_sources.extend(dt.iface_sources.iter().cloned());
-                    eff_includes.extend(dt.iface_include_dirs.iter().cloned());
-                    eff_defs.extend(dt.iface_compile_defs.iter().cloned());
-                    eff_copts.extend(dt.iface_compile_opts.iter().cloned());
-                    eff_lopts.extend(dt.iface_link_opts.iter().cloned());
-                    for next in &dt.iface_link_libs {
-                        queue.push(next.clone());
-                    }
-                    if matches!(dt.kind, Some(CmakeKind::Static | CmakeKind::Shared | CmakeKind::Module)) {
-                        eff_link_targets.push(dep);
-                    }
-                } else if dep_raw.starts_with('-') || dep_raw.starts_with('/') {
-                    eff_lopts.push(dep_raw);
-                } else if !dep_raw.is_empty() {
-                    eff_lopts.push(format!("-l{dep_raw}"));
-                }
-            }
-
-            // Convert sources into Kaon `File`s (filtering headers that aren't compiled)
-            let mut kaon_sources: Vec<File> = Vec::new();
-            for s in eff_sources {
-                if lang_of(&s).is_none() {
-                    continue;
-                }
-                let (built, rel) = if let Some(r) = relative(&s, &i.build).filter(|r| !r.starts_with("..")) {
-                    (true, r)
-                } else if let Some(r) = relative(&s, &i.src).filter(|r| !r.starts_with("..")) {
-                    (false, r)
-                } else {
-                    (false, s)
-                };
-                if !kaon_sources.iter().any(|f| f.built == built && f.path == rel) {
-                    kaon_sources.push(File { built, path: rel });
-                }
-            }
-
-            // Convert include dirs
-            let mut kaon_includes: Vec<Rc<IncludeDirs>> = Vec::new();
-            let mut seen_inc = HashSet::new();
-            for (dir, is_sys) in eff_includes {
-                if !seen_inc.insert((dir.clone(), is_sys)) {
-                    continue;
-                }
-                let rel = relative(&dir, &i.src).unwrap_or(dir);
-                kaon_includes.push(Rc::new(IncludeDirs {
-                    curdir: String::new(),
-                    dirs: vec![rel],
-                    system: is_sys,
-                }));
-            }
-
-            // Assemble compile args (shared across C/C++/ObjC/ObjC++)
-            let mut common_args = Vec::new();
-            let mut seen_def = HashSet::new();
-            for d in eff_defs {
-                if seen_def.insert(d.clone()) {
-                    common_args.push(format!("-D{d}"));
-                }
-            }
-            for o in eff_copts {
-                if !common_args.contains(&o) {
-                    common_args.push(o);
-                }
-            }
-
-            let mut lang_args: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
-            for &l in LANGS {
-                let mut v = common_args.clone();
-                if l == "cpp" {
-                    if let Some(std_v) = ct.props.get("CXX_STANDARD") {
-                        v.push(format!("-std=c++{std_v}"));
-                    }
-                } else if l == "c" {
-                    if let Some(std_v) = ct.props.get("C_STANDARD") {
-                        v.push(format!("-std=c{std_v}"));
-                    }
-                }
-                lang_args.insert(l, v);
-            }
-            lang_args.insert("rust", vec![]);
-
-            let link_with: Vec<Rc<Target>> = eff_link_targets
-                .iter()
-                .filter_map(|n| built_targets.get(n).cloned())
-                .collect();
-
-            let win_subsystem = if ct.props.get("WIN32_EXECUTABLE").is_some_and(|v| is_truthy(v)) {
-                "windows".into()
-            } else {
-                "console".into()
-            };
-
-            let out_name = ct.props.get("OUTPUT_NAME").cloned().unwrap_or_else(|| ct.name.clone());
-            let filename = default_target_filename(&out_name, kind, i.machine.windows(), i.machine.darwin());
-
-            let target = Rc::new(Target {
-                name: ct.name.clone(),
-                kind,
-                subdir: ct.subdir.clone(),
-                filename,
-                subproject: String::new(),
-                sources: kaon_sources,
-                generated: vec![],
-                generated_lists: vec![],
-                objects: vec![],
-                extracted: vec![],
-                include_dirs: kaon_includes,
-                embed_dirs: vec![],
-                implicit_include: true,
-                args: lang_args,
-                pch: BTreeMap::new(),
-                link_args: eff_lopts,
-                link_with,
-                link_whole: vec![],
-                link_depends: vec![],
-                deps: vec![],
-                overrides: vec![],
-                win_subsystem,
-                build_by_default: !ct.exclude_from_all,
-                pic: ct.props.get("POSITION_INDEPENDENT_CODE").map(|v| is_truthy(v)),
-                pie: None,
-                native: false,
-                rust: None,
-            });
-
-            built_targets.insert(ct.name.clone(), target.clone());
-            i.targets.push(AnyTarget::Build(target));
+            self.lower_build_target(i, name, &mut built_targets, &mut visiting, &output_to_custom, &custom_target_rcs);
         }
 
         // Lower CTest `add_test()` entries into Kaon's native `Test` runner
@@ -2865,6 +3892,269 @@ impl CmakeEval {
 
         Ok(())
     }
+
+    fn lower_build_target(
+        &self,
+        i: &mut Interp,
+        name: &str,
+        built_targets: &mut HashMap<String, Rc<Target>>,
+        visiting: &mut HashSet<String>,
+        output_to_custom: &HashMap<String, (Rc<Custom>, usize)>,
+        custom_target_rcs: &HashMap<String, Vec<Rc<Custom>>>,
+    ) {
+        let resolved = self.resolve_alias(name);
+        if built_targets.contains_key(&resolved) || !visiting.insert(resolved.clone()) {
+            return;
+        }
+        let Some(ct) = self.targets.get(&resolved) else {
+            visiting.remove(&resolved);
+            return;
+        };
+        let kind = match ct.kind {
+            Some(CmakeKind::Executable) => Kind::Executable,
+            Some(CmakeKind::Static) => Kind::Static,
+            Some(CmakeKind::Shared) => Kind::Shared,
+            Some(CmakeKind::Module) => Kind::Module,
+            _ => {
+                visiting.remove(&resolved);
+                return;
+            }
+        };
+
+        let mut eff_sources = Vec::new();
+        let mut eff_includes: Vec<(String, bool)> = Vec::new();
+        let mut eff_defs = Vec::new();
+        let mut eff_copts = Vec::new();
+        let mut eff_lopts = Vec::new();
+        let mut eff_link_targets: Vec<String> = Vec::new();
+
+        // Direct properties
+        eff_sources.extend(ct.sources.iter().cloned());
+        eff_includes.extend(ct.include_dirs.iter().cloned());
+        eff_defs.extend(ct.compile_defs.iter().cloned());
+        eff_copts.extend(ct.compile_opts.iter().cloned());
+        eff_lopts.extend(ct.link_opts.iter().cloned());
+
+        // Expand $<TARGET_OBJECTS:objlib> and transitive link_libraries
+        let mut visited = HashSet::new();
+        visited.insert(ct.name.clone());
+        let mut queue: Vec<String> = ct.link_libs.clone();
+        let mut clean_sources = Vec::new();
+        for s in eff_sources {
+            if let Some(obj_name) = s.strip_prefix("__KAON_OBJ_TARGET__:") {
+                queue.push(obj_name.to_string());
+            } else {
+                clean_sources.push(s);
+            }
+        }
+        eff_sources = clean_sources;
+
+        while let Some(dep_raw) = queue.pop() {
+            let dep = self.resolve_alias(&dep_raw);
+            if let Some(dt) = self.targets.get(&dep) {
+                if !visited.insert(dep.clone()) {
+                    continue;
+                }
+                if dt.kind == Some(CmakeKind::Object) {
+                    eff_sources.extend(dt.sources.iter().cloned());
+                    eff_includes.extend(dt.include_dirs.iter().cloned());
+                    eff_defs.extend(dt.compile_defs.iter().cloned());
+                    eff_copts.extend(dt.compile_opts.iter().cloned());
+                }
+                eff_sources.extend(dt.iface_sources.iter().cloned());
+                eff_includes.extend(dt.iface_include_dirs.iter().cloned());
+                eff_defs.extend(dt.iface_compile_defs.iter().cloned());
+                eff_copts.extend(dt.iface_compile_opts.iter().cloned());
+                eff_lopts.extend(dt.iface_link_opts.iter().cloned());
+                for next in &dt.iface_link_libs {
+                    queue.push(next.clone());
+                }
+                if matches!(dt.kind, Some(CmakeKind::Static | CmakeKind::Shared | CmakeKind::Module)) {
+                    eff_link_targets.push(dep);
+                }
+            } else if dep_raw.starts_with('-') || dep_raw.starts_with('/') {
+                eff_lopts.push(dep_raw);
+            } else if !dep_raw.is_empty() {
+                eff_lopts.push(format!("-l{dep_raw}"));
+            }
+        }
+
+        // Ensure linked libraries are lowered before this target
+        for dep in &eff_link_targets {
+            self.lower_build_target(i, dep, built_targets, visiting, output_to_custom, custom_target_rcs);
+        }
+
+        // Convert sources into Kaon `File`s and `Target.generated` (TableGen .inc/.c/.cpp outputs)
+        let mut kaon_sources: Vec<File> = Vec::new();
+        let mut kaon_generated: Vec<(Rc<Custom>, Option<usize>)> = Vec::new();
+        let mut used_langs: HashSet<&'static str> = HashSet::new();
+        for s in eff_sources {
+            let custom_match = output_to_custom.get(&s).or_else(|| {
+                relative(&s, &i.src)
+                    .filter(|r| !r.starts_with(".."))
+                    .and_then(|r| output_to_custom.get(&normalize(&join(&i.build, &r))))
+            });
+            if let Some((rc, idx)) = custom_match {
+                if let Some(kl) = lang_of(&s) {
+                    used_langs.insert(kl);
+                }
+                if !kaon_generated.iter().any(|(c, ci)| Rc::ptr_eq(c, rc) && *ci == Some(*idx)) {
+                    kaon_generated.push((rc.clone(), Some(*idx)));
+                }
+                continue;
+            }
+            if let Some(kl) = lang_of(&s) {
+                used_langs.insert(kl);
+            } else {
+                continue;
+            }
+            let (built, rel) = if let Some(r) = relative(&s, &i.build).filter(|r| !r.starts_with("..")) {
+                (true, r)
+            } else if let Some(r) = relative(&s, &i.src).filter(|r| !r.starts_with("..")) {
+                (false, r)
+            } else {
+                (false, s)
+            };
+            if !kaon_sources.iter().any(|f| f.built == built && f.path == rel) {
+                kaon_sources.push(File { built, path: rel });
+            }
+        }
+
+        // Wire `add_dependencies(target, custom_target)` into `Target.generated` (order-only header deps)
+        if let Some(deps) = self.target_deps.get(&ct.name) {
+            for dep in deps {
+                if let Some(rcs) = custom_target_rcs.get(dep) {
+                    for rc in rcs {
+                        for (out_idx, out_name) in rc.outputs.iter().enumerate() {
+                            if lang_of(out_name).is_none()
+                                && !kaon_generated.iter().any(|(c, ci)| Rc::ptr_eq(c, rc) && *ci == Some(out_idx))
+                            {
+                                kaon_generated.push((rc.clone(), Some(out_idx)));
+                            }
+                        }
+                    }
+                } else if let Some((rc, idx)) = output_to_custom.get(dep) {
+                    if !kaon_generated.iter().any(|(c, ci)| Rc::ptr_eq(c, rc) && *ci == Some(*idx)) {
+                        kaon_generated.push((rc.clone(), Some(*idx)));
+                    }
+                }
+            }
+        }
+
+        // Convert include dirs
+        let mut kaon_includes: Vec<Rc<IncludeDirs>> = Vec::new();
+        let mut seen_inc = HashSet::new();
+        for (dir, is_sys) in eff_includes {
+            if !seen_inc.insert((dir.clone(), is_sys)) {
+                continue;
+            }
+            let rel = relative(&dir, &i.src).unwrap_or(dir);
+            kaon_includes.push(Rc::new(IncludeDirs {
+                curdir: String::new(),
+                dirs: vec![rel],
+                system: is_sys,
+            }));
+        }
+
+        // Assemble compile args (shared across C/C++/ObjC/ObjC++)
+        let mut common_args = Vec::new();
+        let mut seen_def = HashSet::new();
+        for d in eff_defs {
+            if seen_def.insert(d.clone()) {
+                common_args.push(format!("-D{d}"));
+            }
+        }
+        for o in eff_copts {
+            if !common_args.contains(&o) {
+                common_args.push(o);
+            }
+        }
+
+        let mut lang_args: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
+        for &l in LANGS {
+            let mut v = common_args.clone();
+            if l == "cpp" {
+                if let Some(std_v) = ct.props.get("CXX_STANDARD") {
+                    v.push(format!("-std=c++{std_v}"));
+                }
+            } else if l == "c" {
+                if let Some(std_v) = ct.props.get("C_STANDARD") {
+                    v.push(format!("-std=c{std_v}"));
+                }
+            }
+            lang_args.insert(l, v);
+        }
+        lang_args.insert("rust", vec![]);
+
+        // Wire `target_precompile_headers` into `Target.pch`
+        let mut kaon_pch: BTreeMap<&'static str, String> = BTreeMap::new();
+        if let Some(rel_pch) = ct
+            .pch
+            .iter()
+            .find_map(|h| relative(h, &i.src).filter(|r| !r.starts_with("..")))
+        {
+            if used_langs.contains("cpp") {
+                kaon_pch.insert("cpp", rel_pch.clone());
+            }
+            if used_langs.contains("c") {
+                kaon_pch.insert("c", rel_pch);
+            }
+        }
+
+        let link_with: Vec<Rc<Target>> = eff_link_targets
+            .iter()
+            .filter_map(|n| built_targets.get(n).cloned())
+            .collect();
+
+        let win_subsystem = if ct.props.get("WIN32_EXECUTABLE").is_some_and(|v| is_truthy(v)) {
+            "windows".into()
+        } else {
+            "console".into()
+        };
+
+        let out_name = ct.props.get("OUTPUT_NAME").cloned().unwrap_or_else(|| ct.name.clone());
+        let filename = default_target_filename(&out_name, kind, i.machine.windows(), i.machine.darwin());
+
+        if let Some(extra_lf) = self.get_var(&format!("LLVM_{}_LINKER_FLAGS", ct.name)) {
+            for tok in extra_lf.split_whitespace() {
+                eff_lopts.push(tok.to_string());
+            }
+        }
+
+        let target = Rc::new(Target {
+            name: ct.name.clone(),
+            kind,
+            subdir: ct.subdir.clone(),
+            filename,
+            subproject: String::new(),
+            sources: kaon_sources,
+            generated: kaon_generated,
+            generated_lists: vec![],
+            objects: vec![],
+            extracted: vec![],
+            include_dirs: kaon_includes,
+            embed_dirs: vec![],
+            implicit_include: true,
+            args: lang_args,
+            pch: kaon_pch,
+            link_args: eff_lopts,
+            link_with,
+            link_whole: vec![],
+            link_depends: vec![],
+            deps: vec![],
+            overrides: vec![],
+            win_subsystem,
+            build_by_default: !ct.exclude_from_all,
+            pic: ct.props.get("POSITION_INDEPENDENT_CODE").map(|v| is_truthy(v)),
+            pie: None,
+            native: false,
+            rust: None,
+        });
+
+        built_targets.insert(ct.name.clone(), target.clone());
+        i.targets.push(AnyTarget::Build(target));
+        visiting.remove(&resolved);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2895,6 +4185,37 @@ pub fn run_native(i: &mut Interp) -> Result<CmakeOutcome, String> {
     }
     let root_file = join(&i.src, "CMakeLists.txt");
     let mut ev = CmakeEval::new(i);
+    if let Some(cache_files) = ev
+        .get_var("CMAKE_INITIAL_CACHE")
+        .or_else(|| ev.get_var("KAON_CMAKE_INITIAL_CACHE"))
+        .filter(|s| !s.is_empty())
+    {
+        for cf in cache_files.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+            let resolved = if is_abs(cf) { cf.to_string() } else { join(&i.src, cf) };
+            if is_file(&resolved) {
+                // CMake -C cache scripts run in an isolated scope; only CACHE variables persist.
+                ev.scopes.push(HashMap::new());
+                let res = ev.run_file(&resolved);
+                ev.scopes.pop();
+                if let Err(EvalErr::Bridge(reason)) = res {
+                    return Ok(CmakeOutcome::NeedsBridge(reason));
+                }
+            }
+        }
+    }
+    if let Some(tc_file) = ev.get_var("CMAKE_TOOLCHAIN_FILE").filter(|s| !s.is_empty()) {
+        let resolved = if is_abs(&tc_file) { tc_file } else { join(&i.src, &tc_file) };
+        if is_file(&resolved) {
+            if let Err(EvalErr::Bridge(reason)) = ev.run_file(&resolved) {
+                return Ok(CmakeOutcome::NeedsBridge(reason));
+            }
+        }
+    }
+    if let Some(bt) = ev.get_var("CMAKE_BUILD_TYPE").filter(|s| !s.is_empty()) {
+        ev.build_type = bt;
+    } else {
+        ev.cache.insert("CMAKE_BUILD_TYPE".into(), ev.build_type.clone());
+    }
     match ev.run_file(&root_file) {
         Ok(()) => {
             ev.lower_to_interp(i)?;
@@ -2923,6 +4244,7 @@ pub fn run_bridge(state: &State, build: &str, i: &Interp, reason: &str) -> Resul
 
     let ninja_exists = is_file(&join(build, "build.ninja"));
     let hash_matches = read(&hash_path).is_ok_and(|old| old.trim() == sig);
+    let (compat_args, skipped) = crate::cmake_compat::forward_compatible_options(state, i);
 
     if ninja_exists && hash_matches {
         if !is_agent_mode() {
@@ -2932,8 +4254,12 @@ pub fn run_bridge(state: &State, build: &str, i: &Interp, reason: &str) -> Resul
         let cmake = which("cmake").ok_or_else(|| {
             format!("CMakeLists.txt needs the CMake bridge ({reason}), but `cmake` was not found in PATH")
         })?;
+        crate::cmake_compat::write_file_api_queries(build);
         if !is_agent_mode() {
             println!("CMake bridge: invoking `cmake -G Ninja` ({reason})");
+            if !skipped.is_empty() {
+                println!("  Skipped Kaon-only options for CMake compatibility: {}", skipped.join(", "));
+            }
         }
 
         let mut cmd = vec![
@@ -2969,12 +4295,8 @@ pub fn run_bridge(state: &State, build: &str, i: &Interp, reason: &str) -> Resul
             cmd.push(format!("-DCMAKE_CXX_COMPILER={cxx}"));
         }
 
-        // Forward user options as -D<K>=<V> (skipping Kaon-internal options)
-        for (k, v) in &state.options {
-            if !matches!(k.as_str(), "buildtype" | "b_target" | "b_pgo" | "b_lto" | "b_sanitize") {
-                cmd.push(format!("-D{k}={v}"));
-            }
-        }
+        // Forward CMake-compatible optimization options and user -D options
+        cmd.extend(compat_args);
 
         let out = run(&cmd, &state.src, &[], None)?;
         if !is_agent_mode() {
@@ -3006,12 +4328,13 @@ pub fn run_bridge(state: &State, build: &str, i: &Interp, reason: &str) -> Resul
                 "mode": "cmake-bridge",
                 "reason": reason,
                 "build": build,
+                "skipped_kaon_only_options": skipped,
                 "elapsed_s": (start.elapsed().as_secs_f64() * 1000.0).round() / 1000.0,
             })
         );
     } else {
         println!(
-            "CMake bridge ready in {:.2}s — run `kaon compile -C {build}` to build with internal Shuriken + KCAS.",
+            "CMake bridge ready in {:.2}s — run `kaon compile -C {build}` to build with internal Shuriken + Lithify + KCAS.",
             start.elapsed().as_secs_f64()
         );
     }
@@ -3029,6 +4352,17 @@ fn compute_cmake_tree_hash(src: &str, opts: &BTreeMap<String, String>) -> String
         buf.push('=');
         buf.push_str(v);
         buf.push('\n');
+        let (clean, _) = crate::cmake_compat::strip_cmake_type(k);
+        if matches!(clean, "CMAKE_INITIAL_CACHE" | "KAON_CMAKE_INITIAL_CACHE" | "CMAKE_TOOLCHAIN_FILE") && !v.is_empty() {
+            for f in v.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                let p = if is_abs(f) { f.to_string() } else { join(src, f) };
+                if let Ok(content) = read(&p) {
+                    buf.push_str("preload:");
+                    buf.push_str(&sha1(&content));
+                    buf.push('\n');
+                }
+            }
+        }
     }
     let mut files = Vec::new();
     collect_cmake_files(src, 0, &mut files);
@@ -3042,6 +4376,20 @@ fn compute_cmake_tree_hash(src: &str, opts: &BTreeMap<String, String>) -> String
         buf.push('\n');
     }
     sha1(&buf)
+}
+
+fn total_ram_mb() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+                return Some(kb / 1024);
+            }
+        }
+    }
+    None
 }
 
 fn collect_cmake_files(dir: &str, depth: usize, out: &mut Vec<String>) {
@@ -3157,6 +4505,28 @@ fn is_builtin_command(name: &str) -> bool {
             | "set"
             | "unset"
             | "option"
+            | "cmake_dependent_option"
+            | "separate_arguments"
+            | "check_ipo_supported"
+            | "processorcount"
+            | "set_tests_properties"
+            | "add_custom_command"
+            | "add_custom_target"
+            | "add_dependencies"
+            | "execute_process"
+            | "target_precompile_headers"
+            | "generate_export_header"
+            | "check_include_file"
+            | "check_include_file_cxx"
+            | "check_symbol_exists"
+            | "check_cxx_symbol_exists"
+            | "check_function_exists"
+            | "check_c_compiler_flag"
+            | "check_cxx_compiler_flag"
+            | "check_c_source_compiles"
+            | "check_cxx_source_compiles"
+            | "check_library_exists"
+            | "test_big_endian"
             | "list"
             | "string"
             | "math"
@@ -3188,6 +4558,30 @@ fn is_builtin_command(name: &str) -> bool {
             | "add_test"
             | "message"
             | "install"
+    )
+}
+
+fn is_custom_cmd_kw(s: &str) -> bool {
+    matches!(
+        s,
+        "OUTPUT"
+            | "COMMAND"
+            | "MAIN_DEPENDENCY"
+            | "DEPENDS"
+            | "BYPRODUCTS"
+            | "IMPLICIT_DEPENDS"
+            | "WORKING_DIRECTORY"
+            | "COMMENT"
+            | "DEPFILE"
+            | "JOB_POOL"
+            | "JOB_SERVER_AWARE"
+            | "VERBATIM"
+            | "APPEND"
+            | "USES_TERMINAL"
+            | "COMMAND_EXPAND_LISTS"
+            | "DEPENDS_EXPLICIT_ONLY"
+            | "ALL"
+            | "SOURCES"
     )
 }
 
@@ -3261,11 +4655,104 @@ fn simple_regex_match(pat: &str, text: &str) -> bool {
     simple_regex_find(pat, text).is_some()
 }
 
+fn expand_regex_alts(pat: &str) -> Vec<String> {
+    // Split on top-level `|` first, then expand unescaped `(...)` groups.
+    let mut top = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0usize;
+    let mut esc = false;
+    for ch in pat.chars() {
+        if esc {
+            cur.push('\\');
+            cur.push(ch);
+            esc = false;
+            continue;
+        }
+        if ch == '\\' {
+            esc = true;
+            continue;
+        }
+        match ch {
+            '(' => {
+                depth += 1;
+                cur.push(ch);
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                cur.push(ch);
+            }
+            '|' if depth == 0 => top.push(std::mem::take(&mut cur)),
+            _ => cur.push(ch),
+        }
+    }
+    if esc {
+        cur.push('\\');
+    }
+    top.push(cur);
+
+    let mut out = Vec::new();
+    for branch in top {
+        let mut queue = vec![branch];
+        while let Some(item) = queue.pop() {
+            let bytes = item.as_bytes();
+            let mut open = None;
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'(' {
+                    open = Some(i);
+                    break;
+                }
+                i += 1;
+            }
+            let Some(o) = open else {
+                out.push(item);
+                continue;
+            };
+            let mut d = 0usize;
+            let mut close = None;
+            let mut j = o;
+            while j < bytes.len() {
+                if bytes[j] == b'\\' {
+                    j += 2;
+                    continue;
+                }
+                if bytes[j] == b'(' {
+                    d += 1;
+                } else if bytes[j] == b')' {
+                    d -= 1;
+                    if d == 0 {
+                        close = Some(j);
+                        break;
+                    }
+                }
+                j += 1;
+            }
+            let Some(c) = close else {
+                out.push(item);
+                continue;
+            };
+            let prefix = &item[..o];
+            let inner = &item[o + 1..c];
+            let suffix = &item[c + 1..];
+            for ia in expand_regex_alts(inner) {
+                if out.len() + queue.len() < 64 {
+                    queue.push(format!("{prefix}{ia}{suffix}"));
+                }
+            }
+        }
+    }
+    out
+}
+
 fn simple_regex_find(pat: &str, text: &str) -> Option<String> {
-    for alt in pat.split('|') {
+    for alt in expand_regex_alts(pat) {
         let anchored_start = alt.starts_with('^');
         let anchored_end = alt.ends_with('$');
-        let core = alt.strip_prefix('^').unwrap_or(alt);
+        let core = alt.strip_prefix('^').unwrap_or(&alt);
         let core = core.strip_suffix('$').unwrap_or(core);
         let starts: Vec<usize> = if anchored_start {
             vec![0]
@@ -3672,15 +5159,128 @@ endif()
     }
 
     #[test]
-    fn bridge_trigger_on_custom_command() {
+    fn bridge_trigger_on_external_project() {
         let tmp = format!("{}/kaon_cmake_unit_4", slashes(&std::env::temp_dir().to_string_lossy()));
         let i = test_interp(&tmp, &format!("{tmp}/build"));
         let mut ev = CmakeEval::new(&i);
-        let cmds = lex_cmake("project(Big)\nadd_custom_command(OUTPUT foo.c COMMAND gen)").unwrap();
+        let cmds = lex_cmake("project(Big)\nExternalProject_Add(dep SOURCE_DIR ext)").unwrap();
         let ast = parse_blocks(&cmds).unwrap();
         match ev.exec_nodes(&ast) {
-            Err(EvalErr::Bridge(reason)) => assert!(reason.contains("add_custom_command")),
-            _ => panic!("expected bridge fallback for add_custom_command"),
+            Err(EvalErr::Bridge(reason)) => assert!(reason.contains("externalproject_add")),
+            _ => panic!("expected bridge fallback for ExternalProject_Add"),
         }
+    }
+
+    #[test]
+    fn native_custom_command_target_deps_and_export_header() {
+        let tmp = format!("{}/kaon_cmake_unit_4b", slashes(&std::env::temp_dir().to_string_lossy()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        mkdir(&tmp).unwrap();
+        let build = format!("{tmp}/build");
+        mkdir(&build).unwrap();
+        let i = test_interp(&tmp, &build);
+        let mut ev = CmakeEval::new(&i);
+        let script = r#"
+project(MiniTblgen LANGUAGES C)
+include(GenerateExportHeader)
+add_executable(tblgen tblgen.c)
+add_custom_command(
+  OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/Intrinsics.inc ${CMAKE_CURRENT_BINARY_DIR}/gen.c
+  COMMAND $<TARGET_FILE:tblgen> ${CMAKE_CURRENT_BINARY_DIR}/Intrinsics.inc
+  DEPENDS tblgen
+  COMMENT "Generating Intrinsics.inc"
+)
+add_custom_target(intrinsics_gen DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/Intrinsics.inc)
+add_library(Core STATIC core.c ${CMAKE_CURRENT_BINARY_DIR}/gen.c)
+add_dependencies(Core intrinsics_gen)
+generate_export_header(Core BASE_NAME mini_core)
+"#;
+        let cmds = lex_cmake(script).unwrap();
+        let ast = parse_blocks(&cmds).unwrap();
+        assert!(ev.exec_nodes(&ast).is_ok());
+        assert_eq!(ev.custom_cmds.len(), 1);
+        assert_eq!(ev.custom_cmds[0].outputs.len(), 2);
+        assert!(ev.custom_targets.contains_key("intrinsics_gen"));
+        assert_eq!(ev.target_deps.get("Core").map(Vec::as_slice), Some(&["intrinsics_gen".to_string()][..]));
+        let export_hdr = read(&format!("{build}/mini_core_export.h")).unwrap();
+        assert!(export_hdr.contains("MINI_CORE_EXPORT"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn llvm_parse_argv_separate_args_list_string_and_genex() {
+        let tmp = format!("{}/kaon_cmake_unit_5", slashes(&std::env::temp_dir().to_string_lossy()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        mkdir(&tmp).unwrap();
+        let i = test_interp(&tmp, &format!("{tmp}/build"));
+        let mut ev = CmakeEval::new(&i);
+        ev.build_type = "Release".into();
+
+        let script = r#"
+include(CMakeParseArguments RESULT_VARIABLE HAS_PARSE_ARGS)
+include(CheckIPOSupported)
+include(ProcessorCount)
+check_ipo_supported(RESULT IPO_OK)
+ProcessorCount(NCPU)
+
+function(add_mini_lib NAME)
+  cmake_parse_arguments(PARSE_ARGV 1 ARG "SHARED" "PREFIX" "SRCS;DEPS")
+  set(OUT_NAME "${NAME}" PARENT_SCOPE)
+  set(OUT_SHARED "${ARG_SHARED}" PARENT_SCOPE)
+  set(OUT_PREFIX "${ARG_PREFIX}" PARENT_SCOPE)
+  set(OUT_SRCS "${ARG_SRCS}" PARENT_SCOPE)
+  set(OUT_DEPS "${ARG_DEPS}" PARENT_SCOPE)
+endfunction()
+
+add_mini_lib(Support SHARED PREFIX llvm SRCS a.c b.c DEPS core util)
+
+set(RAW_DEFS "-DFOO=1 -DBAR=\"a b\" -DBAZ")
+separate_arguments(DEF_LIST NATIVE_COMMAND "${RAW_DEFS}")
+
+set(TARGETS X86 AArch64 AMDGPU RISCV)
+list(FILTER TARGETS INCLUDE REGEX "^(X86|AArch)")
+list(JOIN TARGETS "," TARGETS_CSV)
+list(SUBLIST TARGETS 1 1 SECOND_TGT)
+list(POP_BACK TARGETS LAST_TGT)
+
+string(MAKE_C_IDENTIFIER "llvm-19.0+dev" C_IDENT)
+string(COMPARE EQUAL "${C_IDENT}" "llvm_19_0_dev" IDENT_OK)
+string(GENEX_STRIP "pre$<CONFIG:Release>post" STRIPPED)
+string(REPEAT "ab" 3 REP)
+"#;
+        let cmds = lex_cmake(script).unwrap();
+        let ast = parse_blocks(&cmds).unwrap();
+        assert!(ev.exec_nodes(&ast).is_ok());
+
+        assert_eq!(ev.get_var("HAS_PARSE_ARGS").as_deref(), Some("CMakeParseArguments"));
+        assert_eq!(ev.get_var("IPO_OK").as_deref(), Some("TRUE"));
+        assert!(ev.get_var("NCPU").and_then(|s| s.parse::<usize>().ok()).unwrap_or(0) >= 1);
+
+        assert_eq!(ev.get_var("OUT_NAME").as_deref(), Some("Support"));
+        assert_eq!(ev.get_var("OUT_SHARED").as_deref(), Some("TRUE"));
+        assert_eq!(ev.get_var("OUT_PREFIX").as_deref(), Some("llvm"));
+        assert_eq!(ev.get_var("OUT_SRCS").as_deref(), Some("a.c;b.c"));
+        assert_eq!(ev.get_var("OUT_DEPS").as_deref(), Some("core;util"));
+
+        assert_eq!(ev.get_var("DEF_LIST").as_deref(), Some("-DFOO=1;-DBAR=a b;-DBAZ"));
+        assert_eq!(ev.get_var("TARGETS_CSV").as_deref(), Some("X86,AArch64"));
+        assert_eq!(ev.get_var("SECOND_TGT").as_deref(), Some("AArch64"));
+        assert_eq!(ev.get_var("LAST_TGT").as_deref(), Some("AArch64"));
+        assert_eq!(ev.get_var("TARGETS").as_deref(), Some("X86"));
+
+        assert_eq!(ev.get_var("C_IDENT").as_deref(), Some("llvm_19_0_dev"));
+        assert_eq!(ev.get_var("IDENT_OK").as_deref(), Some("1"));
+        assert_eq!(ev.get_var("STRIPPED").as_deref(), Some("prepost"));
+        assert_eq!(ev.get_var("REP").as_deref(), Some("ababab"));
+
+        assert_eq!(ev.eval_genex("$<IN_LIST:X86,X86;AArch64>", None), "1");
+        assert_eq!(ev.eval_genex("$<IN_LIST:MIPS,X86;AArch64>", None), "0");
+        assert_eq!(ev.eval_genex("$<LOWER_CASE:LLVM>", None), "llvm");
+        assert_eq!(ev.eval_genex("$<UPPER_CASE:llvm>", None), "LLVM");
+        assert_eq!(ev.eval_genex("$<JOIN:a;b;c,:>", None), "a:b:c");
+        assert_eq!(ev.eval_genex("$<REMOVE_DUPLICATES:a;b;a;c;b>", None), "a;b;c");
+        assert_eq!(ev.eval_genex("$<COMPILE_LANG_AND_ID:C,Clang,GNU>", Some("C")), "1");
+        assert_eq!(ev.eval_genex("$<COMPILE_LANG_AND_ID:CXX,MSVC>", Some("CXX")), "0");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -881,13 +881,13 @@ fn check_expr_paths(e: &Expr, dir: &str, diags: &mut Vec<Json>) {
         if name == "subdir" {
             if let Some(Expr { kind: ExprKind::Str(sub), line }) = args.pos.first() {
                 let sub_dir = join(dir, sub);
-                if !is_file(&join(&sub_dir, "kaon.build")) {
+                if !is_file(&join(&sub_dir, "kaon.build")) && !is_file(&join(&sub_dir, "meson.build")) {
                     let l = line.saturating_sub(1);
                     diags.push(json!({
                         "range": {"start": {"line": l, "character": 0}, "end": {"line": l, "character": 80}},
                         "severity": 2,
                         "source": "kaon-lsp",
-                        "message": format!("subdir `{sub}` has no kaon.build")
+                        "message": format!("subdir `{sub}` has no kaon.build or meson.build")
                     }));
                 }
             }
@@ -2055,6 +2055,8 @@ fn handle_in_bytes(
                         direct
                     } else if is_file(&join(&direct, "kaon.build")) {
                         join(&direct, "kaon.build")
+                    } else if is_file(&join(&direct, "meson.build")) {
+                        join(&direct, "meson.build")
                     } else {
                         return None;
                     };

@@ -26,7 +26,7 @@ use std::borrow::Cow;
 pub fn is_build_file(path: &str) -> bool {
     let name = slashes(path);
     let base = name.rsplit('/').next().unwrap_or(&name);
-    matches!(base, "kaon.build" | "kaon.options")
+    matches!(base, "kaon.build" | "kaon.options" | "meson.build" | "meson.options" | "meson_options.txt")
 }
 
 pub fn is_cpp_file(path: &str) -> bool {
@@ -1356,7 +1356,12 @@ fn find_workspace_root_for(file_path: &str) -> Option<String> {
     let abs = absolute(file_path);
     let mut cur = std::path::Path::new(&abs).parent();
     while let Some(d) = cur {
-        if d.join("kaon.build").is_file() || d.join(".kaon").is_dir() || d.join(".git").exists() {
+        if d.join("kaon.build").is_file()
+            || d.join("meson.build").is_file()
+            || d.join("CMakeLists.txt").is_file()
+            || d.join(".kaon").is_dir()
+            || d.join(".git").exists()
+        {
             return Some(slashes(&d.to_string_lossy()));
         }
         cur = d.parent();
