@@ -1138,87 +1138,98 @@ pub fn rans8_encode(src: &[u8]) -> Option<Vec<u8>> {
         }
     }
 
-    // Pre-allocate backward buffer (max 2 bytes per symbol + margin) -> zero reverse() pass!
+    // Thread-local reusable backward buffer (zero heap allocs & zero page-fault zero-fill per block).
+    std::thread_local! {
+        static RANS_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
     let cap = src.len() * 2 + 64;
-    let mut back_buf = vec![0u8; cap];
-    let mut wp = cap;
-    let mut states = [RANS_L; 8];
-    let bp = back_buf.as_mut_ptr();
-    let sp = src.as_ptr();
+    RANS_SCRATCH.with(|cell| {
+        let mut back_buf = cell.borrow_mut();
+        if back_buf.capacity() < cap {
+            back_buf.clear();
+            back_buf.reserve(cap);
+        }
+        // SAFETY: `back_buf.capacity() >= cap` is guaranteed above; `encode_one` writes downward from `cap`.
+        unsafe { back_buf.set_len(cap); }
+        let mut wp = cap;
+        let mut states = [RANS_L; 8];
+        let bp = back_buf.as_mut_ptr();
+        let sp = src.as_ptr();
 
-    #[inline(always)]
-    unsafe fn encode_one(
-        sym: usize,
-        state: &mut u32,
-        freqs: &[u16; 256],
-        cum: &[u16; 256],
-        rcp: &[u64; 256],
-        x_max_tbl: &[u32; 256],
-        bp: *mut u8,
-        wp: &mut usize,
-    ) {
+        #[inline(always)]
+        unsafe fn encode_one(
+            sym: usize,
+            state: &mut u32,
+            freqs: &[u16; 256],
+            cum: &[u16; 256],
+            rcp: &[u64; 256],
+            x_max_tbl: &[u32; 256],
+            bp: *mut u8,
+            wp: &mut usize,
+        ) {
+            unsafe {
+                let f = *freqs.get_unchecked(sym) as u32;
+                let c = *cum.get_unchecked(sym) as u32;
+                let mut x = *state;
+                let x_max = *x_max_tbl.get_unchecked(sym);
+                while x >= x_max {
+                    *wp -= 1;
+                    *bp.add(*wp) = (x & 0xFF) as u8;
+                    x >>= 8;
+                }
+                let mut q = ((x as u64).wrapping_mul(*rcp.get_unchecked(sym)) >> 32) as u32;
+                let mut r = x.wrapping_sub(q.wrapping_mul(f));
+                if r >= f {
+                    q += 1;
+                    r -= f;
+                }
+                *state = (q << RANS_BITS) + r + c;
+            }
+        }
+
+        let rem_start = src.len() & !7;
         unsafe {
-            let f = *freqs.get_unchecked(sym) as u32;
-            let c = *cum.get_unchecked(sym) as u32;
-            let mut x = *state;
-            let x_max = *x_max_tbl.get_unchecked(sym);
-            while x >= x_max {
-                *wp -= 1;
-                *bp.add(*wp) = (x & 0xFF) as u8;
-                x >>= 8;
+            for idx in (rem_start..src.len()).rev() {
+                let lane = idx & 7;
+                let sym = *sp.add(idx) as usize;
+                encode_one(sym, states.get_unchecked_mut(lane), &freqs, &cum, &rcp, &x_max_tbl, bp, &mut wp);
             }
-            let mut q = ((x as u64).wrapping_mul(*rcp.get_unchecked(sym)) >> 32) as u32;
-            let mut r = x.wrapping_sub(q.wrapping_mul(f));
-            if r >= f {
-                q += 1;
-                r -= f;
+            // Unrolled 8-lane backward encode loop (lanes 7..=0 in register order)
+            let mut base = rem_start;
+            while base >= 8 {
+                base -= 8;
+                encode_one(*sp.add(base + 7) as usize, &mut states[7], &freqs, &cum, &rcp, &x_max_tbl, bp, &mut wp);
+                encode_one(*sp.add(base + 6) as usize, &mut states[6], &freqs, &cum, &rcp, &x_max_tbl, bp, &mut wp);
+                encode_one(*sp.add(base + 5) as usize, &mut states[5], &freqs, &cum, &rcp, &x_max_tbl, bp, &mut wp);
+                encode_one(*sp.add(base + 4) as usize, &mut states[4], &freqs, &cum, &rcp, &x_max_tbl, bp, &mut wp);
+                encode_one(*sp.add(base + 3) as usize, &mut states[3], &freqs, &cum, &rcp, &x_max_tbl, bp, &mut wp);
+                encode_one(*sp.add(base + 2) as usize, &mut states[2], &freqs, &cum, &rcp, &x_max_tbl, bp, &mut wp);
+                encode_one(*sp.add(base + 1) as usize, &mut states[1], &freqs, &cum, &rcp, &x_max_tbl, bp, &mut wp);
+                encode_one(*sp.add(base) as usize, &mut states[0], &freqs, &cum, &rcp, &x_max_tbl, bp, &mut wp);
             }
-            *state = (q << RANS_BITS) + r + c;
         }
-    }
 
-    let rem_start = src.len() & !7;
-    unsafe {
-        for idx in (rem_start..src.len()).rev() {
-            let lane = idx & 7;
-            let sym = *sp.add(idx) as usize;
-            encode_one(sym, states.get_unchecked_mut(lane), &freqs, &cum, &rcp, &x_max_tbl, bp, &mut wp);
+        let payload = &back_buf[wp..];
+        let header_est = 1 + 2 + unique * 3 + 32;
+        if header_est + payload.len() >= src.len() {
+            return None;
         }
-        // Unrolled 8-lane backward encode loop (lanes 7..=0 in register order)
-        let mut base = rem_start;
-        while base >= 8 {
-            base -= 8;
-            encode_one(*sp.add(base + 7) as usize, &mut states[7], &freqs, &cum, &rcp, &x_max_tbl, bp, &mut wp);
-            encode_one(*sp.add(base + 6) as usize, &mut states[6], &freqs, &cum, &rcp, &x_max_tbl, bp, &mut wp);
-            encode_one(*sp.add(base + 5) as usize, &mut states[5], &freqs, &cum, &rcp, &x_max_tbl, bp, &mut wp);
-            encode_one(*sp.add(base + 4) as usize, &mut states[4], &freqs, &cum, &rcp, &x_max_tbl, bp, &mut wp);
-            encode_one(*sp.add(base + 3) as usize, &mut states[3], &freqs, &cum, &rcp, &x_max_tbl, bp, &mut wp);
-            encode_one(*sp.add(base + 2) as usize, &mut states[2], &freqs, &cum, &rcp, &x_max_tbl, bp, &mut wp);
-            encode_one(*sp.add(base + 1) as usize, &mut states[1], &freqs, &cum, &rcp, &x_max_tbl, bp, &mut wp);
-            encode_one(*sp.add(base) as usize, &mut states[0], &freqs, &cum, &rcp, &x_max_tbl, bp, &mut wp);
-        }
-    }
 
-    let payload = &back_buf[wp..];
-    let header_est = 1 + 2 + unique * 3 + 32;
-    if header_est + payload.len() >= src.len() {
-        return None;
-    }
-
-    let mut out = Vec::with_capacity(header_est + payload.len());
-    out.push(1); // tag = 1 (8-way rANS)
-    out.extend_from_slice(&(unique as u16).to_le_bytes());
-    for s in 0..256 {
-        if freqs[s] > 0 {
-            out.push(s as u8);
-            out.extend_from_slice(&freqs[s].to_le_bytes());
+        let mut out = Vec::with_capacity(header_est + payload.len());
+        out.push(1); // tag = 1 (8-way rANS)
+        out.extend_from_slice(&(unique as u16).to_le_bytes());
+        for s in 0..256 {
+            if freqs[s] > 0 {
+                out.push(s as u8);
+                out.extend_from_slice(&freqs[s].to_le_bytes());
+            }
         }
-    }
-    for &st in &states {
-        out.extend_from_slice(&st.to_le_bytes());
-    }
-    out.extend_from_slice(payload);
-    Some(out)
+        for &st in &states {
+            out.extend_from_slice(&st.to_le_bytes());
+        }
+        out.extend_from_slice(payload);
+        Some(out)
+    })
 }
 
 /// Decodes an 8-way interleaved 12-bit rANS stream using a single-load packed `u32` LUT (16 KiB L1-resident).
@@ -1291,7 +1302,9 @@ pub fn rans8_decode(src: &[u8], expected_len: usize) -> Result<Vec<u8>, String> 
             }
 
             let mask = RANS_M - 1;
-            let mut out = vec![0u8; expected_len];
+            let mut out: Vec<u8> = Vec::with_capacity(expected_len);
+            // SAFETY: every byte in `0..expected_len` is written below before `out` is returned.
+            unsafe { out.set_len(expected_len); }
             let mut ip = pos;
             let slen = src.len();
 
@@ -1975,11 +1988,12 @@ impl CasStore {
     }
 
     pub fn action_key(cmd_hash: u64, inputs: &[(String, u64)], outputs: &[String]) -> String {
-        let mut s = format!("kaon-cas-v4:{cmd_hash:016x}\n");
+        use std::fmt::Write as _;
+        let est = 48 + inputs.iter().map(|(p, _)| p.len() + 18).sum::<usize>() + outputs.iter().map(|o| o.len() + 1).sum::<usize>();
+        let mut s = String::with_capacity(est);
+        let _ = writeln!(s, "kaon-cas-v4:{cmd_hash:016x}");
         for (p, h) in inputs {
-            s.push_str(p);
-            s.push(':');
-            s.push_str(&format!("{h:016x}\n"));
+            let _ = writeln!(s, "{p}:{h:016x}");
         }
         s.push_str("--outs--\n");
         for o in outputs {

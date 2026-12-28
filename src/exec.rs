@@ -27,7 +27,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const GRAPH_MAGIC: &[u8; 4] = b"KGRF";
-const GRAPH_VERSION: u32 = 4;
+// 5: values keep their trailing spaces; the commands in older snapshots lost them.
+const GRAPH_VERSION: u32 = 5;
 const DEPS_MAGIC: &[u8; 4] = b"KDEP";
 const DEPS_VERSION: u32 = 4;
 const DEPS_VERSION_LEGACY: u32 = 3;
@@ -563,9 +564,9 @@ fn parse_into(
             let mut r = Rule { name: name.clone(), ..Default::default() };
             i += 1;
             while i < lines.len() && lines[i].0 {
-                if let Some((k, v)) = lines[i].1.trim().split_once('=') {
+                if let Some((k, v)) = lines[i].1.trim_start().trim_end_matches(['\r', '\n']).split_once('=') {
                     let k = k.trim();
-                    let v = v.trim();
+                    let v = v.trim_start();
                     match k {
                         "command" => r.command = v.to_string(),
                         "description" => r.description = v.to_string(),
@@ -655,9 +656,9 @@ fn parse_into(
             let mut local: HashMap<String, String> = HashMap::new();
             i += 1;
             while i < lines.len() && lines[i].0 {
-                if let Some((k, v)) = lines[i].1.trim().split_once('=') {
+                if let Some((k, v)) = lines[i].1.trim_start().trim_end_matches(['\r', '\n']).split_once('=') {
                     let k = k.trim().to_string();
-                    let v = expand_vars(v.trim(), &local, vars, &empty_sp);
+                    let v = expand_vars(v.trim_start(), &local, vars, &empty_sp);
                     local.insert(k, v);
                 }
                 i += 1;
@@ -725,11 +726,11 @@ fn parse_into(
             continue;
         }
 
-        // Top-level variable assignment
-        if let Some((k, v)) = trimmed.split_once('=') {
+        // Top-level variable assignment (preserve trailing space per Ninja spec)
+        if let Some((k, v)) = line.trim_start().trim_end_matches(['\r', '\n']).split_once('=') {
             let k = k.trim();
             if !k.contains(' ') && !k.is_empty() {
-                let expanded = expand_vars(v.trim(), &empty, vars, &empty_sp);
+                let expanded = expand_vars(v.trim_start(), &empty, vars, &empty_sp);
                 vars.insert(k.to_string(), expanded);
             }
         }
@@ -1847,6 +1848,27 @@ pub fn load_deps_db(build_dir: &str) -> HashMap<String, DepsEntry> {
     let path = join(build_dir, ".kaon_deps");
     let Ok(data) = fs::read(&path) else { return HashMap::new() };
     decode_deps_db_bytes(&data)
+}
+
+/// Checks whether any recorded dependency of `output` matches `pred`, using zero-copy `KdepView` when possible.
+pub fn load_deps_raw(build_dir: &str) -> Vec<u8> {
+    fs::read(join(build_dir, ".kaon_deps")).unwrap_or_default()
+}
+
+/// Zero-copy membership check over `.kaon_deps` raw bytes (falls back to owned decode only if journal bytes exist).
+pub fn deps_any_hit(raw_deps: &[u8], out_keys: &[&str], mut pred: impl FnMut(&str) -> bool) -> Vec<bool> {
+    let view_opt = decode_deps_db_view(raw_deps);
+    if let Some(view) = view_opt {
+        return out_keys
+            .iter()
+            .map(|k| view.deps_of(k).is_some_and(|it| it.into_iter().any(&mut pred)))
+            .collect();
+    }
+    let owned = decode_deps_db_bytes(raw_deps);
+    out_keys
+        .iter()
+        .map(|k| owned.get(*k).is_some_and(|e| e.deps.iter().any(|h| pred(h))))
+        .collect()
 }
 
 fn put_deps(buf: &mut Vec<u8>, out: &str, e: &DepsEntry) {
@@ -4233,6 +4255,35 @@ default obj/a.o
         assert_eq!(g2.edges[0].command, g1.edges[0].command);
         assert_eq!(g2.edges[0].cmd_hash, g1.edges[0].cmd_hash);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// CMake writes `LAUNCHER = ccache ` and `command = ${LAUNCHER}${CODE_CHECK}clang`:
+    /// the space at the end of the value is what separates the two programs.
+    #[test]
+    fn values_keep_trailing_spaces() {
+        for eol in ["\n", "\r\n"] {
+            let ninja = [
+                "top = one ",
+                "rule cc",
+                "  command = ${top}${LAUNCHER}${CODE_CHECK}clang -c $in",
+                "build a.o: cc a.c",
+                "  LAUNCHER = ccache ",
+                "  CODE_CHECK = ",
+                "",
+            ]
+            .join(eol);
+            let dir = slashes(
+                &std::env::temp_dir()
+                    .join(format!("kaon-exec-space-{}-{}", eol.len(), std::process::id()))
+                    .to_string_lossy(),
+            );
+            let _ = fs::remove_dir_all(&dir);
+            mkdir(&dir).unwrap();
+            fs::write(join(&dir, "build.ninja"), ninja).unwrap();
+            let g = parse_build_file(&dir, "build.ninja").unwrap();
+            assert_eq!(g.edges[0].command, "one ccache clang -c a.c");
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

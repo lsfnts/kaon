@@ -104,8 +104,17 @@ fn pairs(j: &Json) -> Vec<(String, String)> {
     j.as_array().map(|a| a.iter().filter_map(pair).collect()).unwrap_or_default()
 }
 
+static XML_ESCAPE_SET: crate::simd::ByteSet = crate::simd::ByteSet::new(&[
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x0b, 0x0c, 0x0e, 0x0f,
+    0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c,
+    0x1d, 0x1e, 0x1f, b'&', b'<', b'>', b'"', b'\'',
+]);
+
 fn xml_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+    if !XML_ESCAPE_SET.has_any(s.as_bytes()) {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len() + 16);
     for c in s.chars() {
         match c {
             '&' => out.push_str("&amp;"),
@@ -140,23 +149,33 @@ fn run_test(
         Err(e) => return (Outcome::Fail, -1, format!("can't run {}: {e}", full_cmd[0]), start.elapsed()),
     };
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
-    let mut readers = Vec::new();
     let streams: [Box<dyn Read + Send>; 2] =
         [Box::new(child.stdout.take().unwrap()), Box::new(child.stderr.take().unwrap())];
     for mut s in streams {
         let tx = tx.clone();
-        readers.push(std::thread::spawn(move || {
-            let mut buf = [0; 8192];
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 64 * 1024];
+            let mut batch = Vec::new();
             while let Ok(n) = s.read(&mut buf) {
-                if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                if n == 0 {
                     break;
                 }
+                batch.extend_from_slice(&buf[..n]);
+                if batch.len() >= 128 * 1024 {
+                    if tx.send(std::mem::take(&mut batch)).is_err() {
+                        return;
+                    }
+                }
             }
-        }));
+            if !batch.is_empty() {
+                let _ = tx.send(batch);
+            }
+        });
     }
     drop(tx);
     let limit = t.timeout as f64 * factor;
     let mut timed_out = false;
+    let mut poll_us = 250u64;
     let code = loop {
         match child.try_wait() {
             Ok(Some(s)) => break s.code().unwrap_or(-1),
@@ -165,7 +184,10 @@ fn run_test(
                 timed_out = true;
                 break child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+            Ok(None) => {
+                std::thread::sleep(Duration::from_micros(poll_us));
+                poll_us = (poll_us * 2).min(5_000);
+            }
             Err(_) => break -1,
         }
     };
@@ -173,7 +195,7 @@ fn run_test(
     let mut out = Vec::new();
     // A program that the test started may still have these open: don't wait for it.
     while let Ok(b) = rx.recv_timeout(Duration::from_millis(500)) {
-        out.extend(b);
+        out.extend_from_slice(&b);
     }
     let out = String::from_utf8_lossy(&out).replace("\r\n", "\n");
     let outcome = match (timed_out, code) {
@@ -327,15 +349,32 @@ pub fn test(args: &[String]) -> Result<u8, String> {
         let impacted = compute_affected_outputs(&build, since_ref.as_deref())
             .map_err(|e| format!("can't tell which tests are affected: {e}"))?;
         if !impacted.is_empty() {
+            // O(1) basename index instead of O(tests * args * impacted) linear suffix scan.
+            let mut by_base: std::collections::HashMap<&str, Vec<&str>> = std::collections::HashMap::with_capacity(impacted.len());
+            for out in &impacted {
+                if !out.is_empty() {
+                    by_base.entry(basename(out)).or_default().push(out.as_str());
+                }
+            }
             tests.retain(|t| {
                 t.cmd.iter().any(|arg| {
                     let norm = normalize(&slashes(arg));
-                    !norm.is_empty()
-                        && (impacted.contains(&norm)
-                            || impacted.iter().any(|out| {
-                                !out.is_empty()
-                                    && (norm.ends_with(&format!("/{out}")) || out.ends_with(&format!("/{norm}")))
-                            }))
+                    if norm.is_empty() {
+                        return false;
+                    }
+                    if impacted.contains(&norm) {
+                        return true;
+                    }
+                    by_base.get(basename(&norm)).is_some_and(|cands| {
+                        cands.iter().any(|out| {
+                            norm.len() > out.len()
+                                && norm.ends_with(out)
+                                && norm.as_bytes()[norm.len() - out.len() - 1] == b'/'
+                                || out.len() > norm.len()
+                                    && out.ends_with(norm.as_str())
+                                    && out.as_bytes()[out.len() - norm.len() - 1] == b'/'
+                        })
+                    })
                 })
             });
         } else {
@@ -384,10 +423,10 @@ pub fn test(args: &[String]) -> Result<u8, String> {
         let note = if outcome == Outcome::Fail { format!("  exit code {code}") } else { String::new() };
         let n = done.fetch_add(1, Ordering::Relaxed) + 1;
         let line = format!("{n:>4}/{total} {:<44} {:<8} {:>7.2} s{note}", t.name, text, time.as_secs_f32());
+        let log_entry = format!("{line}\n$ {}\n{out}\n", t.cmd.join(" "));
         counts.lock().unwrap()[outcome as usize] += 1;
         records.lock().unwrap().push((t.name.clone(), outcome, code, time.as_secs_f64(), out.clone()));
-        let mut log = log.lock().unwrap();
-        *log += &format!("{line}\n$ {}\n{out}\n", t.cmd.join(" "));
+        log.lock().unwrap().push_str(&log_entry);
         progress.record(false, false, bad);
         if !as_json && !crate::is_agent_mode() {
             if progress.is_enabled() && !bad && !verbose {
@@ -566,12 +605,19 @@ fn compute_affected_outputs(build: &str, since_ref: Option<&str>) -> Result<std:
         return Ok(HashSet::new());
     }
     let graph = crate::exec::load_graph(build)?;
-    let deps_db = crate::exec::load_deps_db(build);
+    let raw_deps = crate::exec::load_deps_raw(build);
 
     let matches_changed = |p: &str| -> bool {
         let abs = if is_abs(p) { normalize(&slashes(p)) } else { normalize(&slashes(&join(build, p))) };
         changed.contains(&abs)
     };
+
+    let out_keys: Vec<&str> = graph
+        .edges
+        .iter()
+        .map(|e| e.outputs.first().map_or("", String::as_str))
+        .collect();
+    let header_hits = crate::exec::deps_any_hit(&raw_deps, &out_keys, |h| matches_changed(h));
 
     let mut dependents: HashMap<usize, Vec<usize>> = HashMap::new();
     let mut dirty_edges: HashSet<usize> = HashSet::new();
@@ -584,10 +630,7 @@ fn compute_affected_outputs(build: &str, since_ref: Option<&str>) -> Result<std:
             }
         }
         let direct_hit = e.non_order_inputs().any(|inp| matches_changed(inp));
-        let header_hit = e.outputs.first().and_then(|o| deps_db.get(o)).is_some_and(|de| {
-            de.deps.iter().any(|h| matches_changed(h))
-        });
-        if direct_hit || header_hit {
+        if direct_hit || header_hits[eid] {
             if dirty_edges.insert(eid) {
                 queue.push(eid);
             }
