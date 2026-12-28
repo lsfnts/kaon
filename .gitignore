@@ -34,3 +34,4 @@ packagecache
 *.pyc
 /*venv*
 /target
+/Microsoft/
