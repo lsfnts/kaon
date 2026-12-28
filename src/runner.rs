@@ -4,7 +4,7 @@ use crate::util::*;
 use crate::{paint, value_of};
 use crate::json;
 use crate::json::Value as Json;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, mpsc};
@@ -433,12 +433,14 @@ pub fn test(args: &[String]) -> Result<u8, String> {
             if progress.is_enabled() && !bad && !verbose {
                 progress.maybe_paint(&t.name);
             } else {
-                progress.clear_line();
-                println!("{}", line.replacen(text, &paint(text, color), 1));
-                if verbose || errors && bad {
-                    print!("{out}");
-                    let _ = std::io::stdout().flush();
+                let mut out_block = format!("{}\n", line.replacen(text, &paint(text, color), 1));
+                if (verbose || (errors && bad)) && !out.is_empty() {
+                    out_block.push_str(&out);
+                    if !out_block.ends_with('\n') {
+                        out_block.push('\n');
+                    }
                 }
+                progress.emit_block(&out_block, "", Some(&t.name));
             }
         }
         if bad {

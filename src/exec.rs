@@ -3733,20 +3733,36 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
                                 eprintln!("[warn] {}: {warn}", edge.outputs.join(" "));
                             }
                         }
-                    } else if is_tty && clean_stdout.is_empty() && stderr.is_empty() && code == 0 && !opt.verbose {
+                    } else if progress.is_enabled()
+                        && clean_stdout.trim().is_empty()
+                        && stderr.trim().is_empty()
+                        && code == 0
+                        && !opt.verbose
+                    {
                         progress.maybe_paint(label);
                     } else {
-                        progress.clear_line();
-                        println!("[{step_num}/{runnable_total}] {label}{tag}");
-                        if !clean_stdout.is_empty() {
-                            print!("{clean_stdout}");
+                        let mut out_block = format!("[{step_num}/{runnable_total}] {label}{tag}\n");
+                        if !clean_stdout.trim().is_empty() {
+                            out_block.push_str(&clean_stdout);
+                            if !out_block.ends_with('\n') {
+                                out_block.push('\n');
+                            }
                         }
-                        if !stderr.is_empty() {
-                            eprint!("{stderr}");
+                        let mut err_block = String::new();
+                        if !stderr.trim().is_empty() {
+                            err_block.push_str(&stderr);
+                            if !err_block.ends_with('\n') {
+                                err_block.push('\n');
+                            }
                         }
                         if code != 0 {
-                            eprintln!("{} command failed (exit {code}): {}", paint("FAILED:", 31), edge.outputs.join(" "));
+                            err_block.push_str(&format!(
+                                "{} command failed (exit {code}): {}\n",
+                                paint("FAILED:", 31),
+                                edge.outputs.join(" ")
+                            ));
                         }
+                        progress.emit_block(&out_block, &err_block, Some(label));
                     }
                 }
             });
