@@ -53,10 +53,12 @@ use toolchain::{Cache, Machine};
 use util::*;
 
 const USAGE: &str = "\
-usage: kaon [--agent] [OPTION=VALUE...] [profile=NAME] [-j N] [-v] [-c] [TARGET...]
+usage: kaon [--agent | --human] [OPTION=VALUE...] [profile=NAME] [-j N] [-v] [-c] [TARGET...]
 
 Global flags:
-  --agent                       token-minimal, ANSI-free structured JSON output for LLM agents (or KAON_AGENT=1)
+  --agent                       token-minimal, ANSI-free structured JSON output for LLM agents (auto-detected, or KAON_AGENT=1)
+  --human, --no-agent           force human-readable terminal output even inside an agent harness (or KAON_AGENT=0)
+  agent [COMMAND...]            print JSON capability/optimization guide, or run COMMAND in agent mode
 
 From a project folder, this configures (into build/default or an option-named folder) and builds in-process.
 Options are not remembered: keep defaults in custom.ini and named sets in profiles/NAME.ini. Build-folder
@@ -211,9 +213,58 @@ pub fn paint(s: &str, color: u8) -> String {
     if on && std::env::var("NO_COLOR").is_err() { format!("\x1b[{color}m{s}\x1b[0m") } else { s.to_string() }
 }
 
-fn strip_agent_flag(raw: Vec<String>) -> (Vec<String>, bool) {
-    let env_on = std::env::var("KAON_AGENT").is_ok_and(|v| !v.is_empty() && v != "0");
-    let mut found = env_on;
+const AGENT_ENV_VARS: &[(&str, &str)] = &[
+    ("CLAUDECODE", "claude-code"),
+    ("CLAUDE_CODE", "claude-code"),
+    ("CLAUDE_CODE_ENTRYPOINT", "claude-code"),
+    ("ANTHROPIC_CLAUDE_CODE", "claude-code"),
+    ("CODEX_CLI", "codex"),
+    ("CODEX_SANDBOX", "codex"),
+    ("OPENAI_CODEX", "codex"),
+    ("GEMINI_CLI", "gemini-cli"),
+    ("GEMINI_AGENT", "gemini"),
+    ("GEMINI_WORKSPACE_DIR", "gemini"),
+    ("CURSOR_AGENT", "cursor"),
+    ("CURSOR_TRACE_ID", "cursor"),
+    ("WINDSURF_AGENT", "windsurf"),
+    ("CODEIUM_AGENT", "codeium"),
+    ("AIDER_MODEL", "aider"),
+    ("AIDER_CHAT_HISTORY_FILE", "aider"),
+    ("CLINE_TASK_ID", "cline"),
+    ("ROO_CODE", "roo-code"),
+    ("OPENCODE", "opencode"),
+    ("GOOSE_MODE", "goose"),
+    ("AMP_CURRENT_THREAD_ID", "amp"),
+    ("PITLANE_AGENT", "pitlane"),
+    ("AI_AGENT", "ai-agent"),
+    ("CODING_AGENT", "coding-agent"),
+    ("LLM_AGENT", "llm-agent"),
+];
+
+fn env_is_truthy(val: &str) -> bool {
+    let v = val.trim();
+    !v.is_empty() && !v.eq_ignore_ascii_case("0") && !v.eq_ignore_ascii_case("false") && !v.eq_ignore_ascii_case("off")
+}
+
+fn env_is_explicit_false(val: &str) -> bool {
+    let v = val.trim();
+    v.eq_ignore_ascii_case("0") || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off")
+}
+
+fn detect_agent_env_with<F: Fn(&str) -> Option<String>>(get_env: &F) -> Option<&'static str> {
+    for &(var, name) in AGENT_ENV_VARS {
+        if get_env(var).is_some_and(|v| env_is_truthy(&v)) {
+            return Some(name);
+        }
+    }
+    None
+}
+
+fn strip_agent_flag_with<F: Fn(&str) -> Option<String>>(
+    raw: Vec<String>,
+    get_env: F,
+) -> (Vec<String>, bool, Option<&'static str>) {
+    let mut cli_override: Option<bool> = None;
     let mut out = Vec::with_capacity(raw.len());
     let mut after_dd = false;
     for a in raw {
@@ -221,12 +272,81 @@ fn strip_agent_flag(raw: Vec<String>) -> (Vec<String>, bool) {
             after_dd = true;
             out.push(a);
         } else if !after_dd && a == "--agent" {
-            found = true;
+            cli_override = Some(true);
+        } else if !after_dd && (a == "--human" || a == "--no-agent") {
+            cli_override = Some(false);
         } else {
             out.push(a);
         }
     }
-    (out, found)
+    // Support `kaon agent <subcmd> ...` (force agent mode and run subcmd) as well as bare `kaon agent`.
+    if out.first().map(String::as_str) == Some("agent") {
+        if cli_override.is_none() {
+            cli_override = Some(true);
+        }
+        if out.len() > 1 {
+            out.remove(0);
+        }
+    }
+    if let Some(flag) = cli_override {
+        return (out, flag, if flag { Some("flag") } else { None });
+    }
+    if get_env("KAON_HUMAN").is_some_and(|v| env_is_truthy(&v)) {
+        return (out, false, None);
+    }
+    if let Some(v) = get_env("KAON_AGENT") {
+        if env_is_explicit_false(&v) {
+            return (out, false, None);
+        }
+        if env_is_truthy(&v) {
+            return (out, true, Some("KAON_AGENT"));
+        }
+    }
+    if let Some(harness) = detect_agent_env_with(&get_env) {
+        return (out, true, Some(harness));
+    }
+    (out, false, None)
+}
+
+fn strip_agent_flag(raw: Vec<String>) -> (Vec<String>, bool, Option<&'static str>) {
+    strip_agent_flag_with(raw, |k| std::env::var(k).ok())
+}
+
+fn print_agent_guide() {
+    let detected = detect_agent_env_with(&|k| std::env::var(k).ok()).unwrap_or("flag");
+    println!(
+        "{}",
+        json!({
+            "kaon": "agent",
+            "version": env!("CARGO_PKG_VERSION"),
+            "agent_mode": is_agent_mode(),
+            "detected_by": detected,
+            "flags": {
+                "--agent": "force token-minimal JSON output (auto-detected in AI agent harnesses, or KAON_AGENT=1)",
+                "--human": "force human-readable terminal output (or --no-agent, KAON_AGENT=0)",
+            },
+            "commands": {
+                "build": "kaon [targets...] [-C BUILD] [-j N]",
+                "configure": "kaon setup <build> [src] [-D opt=val] | kaon reconfigure [-C BUILD]",
+                "test": "kaon test [-C BUILD] [filter] [--failfast] [--print-errorlogs]",
+                "optimize": "kaon optimize [-C BUILD] [--apply] [--pch-limit N] [--unity-limit N]",
+                "analyze": "kaon analyze [-C BUILD]",
+                "doctor": "kaon doctor [-C BUILD]",
+                "cache": "kaon cache stats",
+                "query": "kaon query <deps|rdeps|why|path|targets> ...",
+                "diff": "kaon diff <buildA> <buildB>",
+                "lint": "kaon lint [-C BUILD]",
+                "bench": "kaon bench",
+            },
+            "optimize_workflow": [
+                "kaon optimize [-C BUILD] -- inspect critical-path bottlenecks, high-RSS targets, Auto-PCH & cold-TU unity candidates",
+                "kaon optimize [-C BUILD] --apply -- generate Auto-PCH header and cold-TU unity batch recommendations",
+                "kaon analyze [-C BUILD] -- full CPM critical-path and parallelism breakdown",
+                "kaon cache stats -- KCAS and Lithify cache hit rates and disk usage",
+                "kaon doctor [-C BUILD] -- toolchain, cache, and build health diagnostics",
+            ],
+        })
+    );
 }
 
 fn maybe_inject_json(args: &mut Vec<String>) {
@@ -245,7 +365,7 @@ fn maybe_inject_json(args: &mut Vec<String>) {
 }
 
 fn main() -> ExitCode {
-    let (mut args, agent) = strip_agent_flag(std::env::args().skip(1).collect());
+    let (mut args, agent, _) = strip_agent_flag(std::env::args().skip(1).collect());
     if agent {
         AGENT_MODE.store(true, std::sync::atomic::Ordering::Relaxed);
         maybe_inject_json(&mut args);
@@ -268,7 +388,7 @@ fn main() -> ExitCode {
 
 fn dispatch(args: &[String]) -> Result<u8, String> {
     // These don't work on a build folder that could be found here.
-    let others = ["setup", "diff", "fmt", "cache", "bench", "lsif", "lsp", "index", "query", "refactor", "lint", "modularize", "inspect", "command", "scan", "toolchain", "profiles", "regenerate", "exec", "copy", "--version", "-V", "--help", "-h", "help"];
+    let others = ["agent", "setup", "diff", "fmt", "cache", "bench", "lsif", "lsp", "index", "query", "refactor", "lint", "modularize", "inspect", "command", "scan", "toolchain", "profiles", "regenerate", "exec", "copy", "--version", "-V", "--help", "-h", "help"];
     if args.first().is_some_and(|a| others.contains(&a.as_str())) {
         return command(args);
     }
@@ -320,12 +440,20 @@ fn command(args: &[String]) -> Result<u8, String> {
             std::fs::write(&args[2], text).map_err(|e| format!("can't write {}: {e}", args[2]))?;
             Ok(0)
         }
+        Some("agent") => {
+            print_agent_guide();
+            Ok(0)
+        }
         Some("--version" | "-V") => {
             println!("{}", env!("CARGO_PKG_VERSION"));
             Ok(0)
         }
         Some("--help" | "-h" | "help") | None => {
-            print!("{USAGE}");
+            if is_agent_mode() {
+                print_agent_guide();
+            } else {
+                print!("{USAGE}");
+            }
             Ok(0)
         }
         Some(c) => Err(format!("unknown command `{c}`, and there is no project here to build\n\n{USAGE}")),
@@ -799,9 +927,49 @@ mod agent_tests {
             .into_iter()
             .map(String::from)
             .collect();
-        let (clean, found) = strip_agent_flag(raw);
+        let (clean, found, src) = strip_agent_flag_with(raw, |_| None);
         assert!(found);
+        assert_eq!(src, Some("flag"));
         assert_eq!(clean, vec!["compile", "-j", "8", "--", "--agent"]);
+    }
+
+    #[test]
+    fn auto_detect_agent_env_and_human_override_precedence() {
+        // Auto-detects known agent harnesses without explicit --agent flag.
+        let (args, on, src) = strip_agent_flag_with(vec!["optimize".into()], |k| {
+            (k == "CLAUDECODE").then(|| "1".into())
+        });
+        assert!(on);
+        assert_eq!(src, Some("claude-code"));
+        assert_eq!(args, vec!["optimize"]);
+
+        // --human / --no-agent overrides auto-detected agent env.
+        let (args, on, _) = strip_agent_flag_with(vec!["--human".into(), "compile".into()], |k| {
+            (k == "GEMINI_WORKSPACE_DIR").then(|| "/tmp/ws".into())
+        });
+        assert!(!on);
+        assert_eq!(args, vec!["compile"]);
+
+        // KAON_AGENT=0 overrides auto-detected agent env.
+        let (_, on, _) = strip_agent_flag_with(vec!["compile".into()], |k| match k {
+            "KAON_AGENT" => Some("0".into()),
+            "CODEX_SANDBOX" => Some("1".into()),
+            _ => None,
+        });
+        assert!(!on);
+
+        // `kaon agent optimize --apply` enables agent mode and forwards subcommand.
+        let (args, on, _) = strip_agent_flag_with(
+            vec!["agent".into(), "optimize".into(), "--apply".into()],
+            |_| None,
+        );
+        assert!(on);
+        assert_eq!(args, vec!["optimize", "--apply"]);
+
+        // Bare `kaon agent` keeps subcommand to print JSON capability guide.
+        let (args, on, _) = strip_agent_flag_with(vec!["agent".into()], |_| None);
+        assert!(on);
+        assert_eq!(args, vec!["agent"]);
     }
 
     #[test]

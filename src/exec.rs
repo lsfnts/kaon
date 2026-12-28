@@ -3818,19 +3818,39 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
     if crate::is_agent_mode() {
         let elapsed_s = (build_start.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
         if st.agent_failures.is_empty() {
-            println!(
-                "{}",
-                json!({
-                    "kaon": "build",
-                    "ok": st.failures == 0,
-                    "steps": st.completed as i64,
-                    "failed": st.failures as i64,
-                    "cache_hits": st.lithify_hits as i64,
-                    "cas_hits": st.cas_hits as i64,
-                    "cutoff_pruned": st.cutoff_pruned as i64,
-                    "elapsed_s": elapsed_s,
-                })
-            );
+            let show_hint = st.failures == 0
+                && st.completed > 0
+                && (elapsed_s >= 3.0 || (st.completed >= 10 && (st.lithify_hits + st.cas_hits) * 2 < st.completed));
+            if show_hint {
+                println!(
+                    "{}",
+                    json!({
+                        "kaon": "build",
+                        "ok": true,
+                        "steps": st.completed as i64,
+                        "failed": 0i64,
+                        "cache_hits": st.lithify_hits as i64,
+                        "cas_hits": st.cas_hits as i64,
+                        "cutoff_pruned": st.cutoff_pruned as i64,
+                        "elapsed_s": elapsed_s,
+                        "hint": "run 'kaon optimize' to inspect bottlenecks/PCH/unity or 'kaon analyze' for critical path",
+                    })
+                );
+            } else {
+                println!(
+                    "{}",
+                    json!({
+                        "kaon": "build",
+                        "ok": st.failures == 0,
+                        "steps": st.completed as i64,
+                        "failed": st.failures as i64,
+                        "cache_hits": st.lithify_hits as i64,
+                        "cas_hits": st.cas_hits as i64,
+                        "cutoff_pruned": st.cutoff_pruned as i64,
+                        "elapsed_s": elapsed_s,
+                    })
+                );
+            }
         } else {
             println!(
                 "{}",

@@ -71,7 +71,12 @@ impl Project {
 
 fn kaon(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> (bool, String) {
     let mut c = Command::new(env!("CARGO_BIN_EXE_kaon"));
-    c.args(args).current_dir(dir).env("CC", "clang").env("CXX", "clang++").env("NO_COLOR", "1");
+    c.args(args)
+        .current_dir(dir)
+        .env("CC", "clang")
+        .env("CXX", "clang++")
+        .env("NO_COLOR", "1")
+        .env("KAON_AGENT", "0");
     let o = c.envs(env.iter().copied()).output().unwrap();
     (o.status.success(), String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr))
 }
