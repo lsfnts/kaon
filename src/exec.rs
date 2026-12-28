@@ -2802,18 +2802,28 @@ pub fn parse_exec_args(args: &[String]) -> Result<ExecOptions, String> {
 
 /// Main native build entry point (in-process Shuriken-in-Rust).
 pub fn run_build(build_dir: &str, args: &[String]) -> Result<u8, String> {
+    let prof = std::env::var("KAON_PROFILE_STARTUP").is_ok_and(|v| !v.is_empty() && v != "0");
+    let t0 = Instant::now();
     let opt = parse_exec_args(args)?;
     let mut graph = load_graph(build_dir)?;
+    let t_graph = t0.elapsed().as_secs_f64() * 1000.0;
 
     if let Some(ref tool) = opt.subtool {
         return run_subtool(build_dir, &graph, tool, &opt.targets);
     }
 
+    // Load raw .kaon_log and .kaon_deps once concurrently and reuse across regen check & execute_graph.
+    let t_regen_start = Instant::now();
+    let (mut log_raw, mut deps_raw) = std::thread::scope(|s| {
+        let log_h = s.spawn(|| LogSource::load_raw(build_dir));
+        let deps_raw = fs::read(join(build_dir, ".kaon_deps")).unwrap_or_default();
+        (log_h.join().unwrap_or_default(), deps_raw)
+    });
+    let mut regenerated = false;
+
     // Step 1: Auto-regenerate if `build.shuriken` itself is dirty.
     if let Some(&regen_id) = graph.out_to_edge.get("build.shuriken") {
-        let log_raw = LogSource::load_raw(build_dir);
         let log = LogSource::from_bytes(&log_raw);
-        let deps_raw = fs::read(join(build_dir, ".kaon_deps")).unwrap_or_default();
         let deps = DepsSource::from_bytes(&deps_raw);
         let e = &graph.edges[regen_id];
         let paths: Vec<&str> = e
@@ -2823,14 +2833,15 @@ pub fn run_build(build_dir: &str, args: &[String]) -> Result<u8, String> {
             .chain(found_deps_ref(e, &deps))
             .collect();
         let stats = parallel_prestat_refs(build_dir, &paths);
-        if is_edge_dirty_ref(e, &stats, &log, &deps) {
+        if is_edge_dirty_ref(e, &stats, &log, &deps, None) {
             if !opt.dry_run {
                 if let Some(fail_code) = run_regenerate_edge(build_dir, e)? {
                     return Ok(fail_code);
                 }
-                // Reload freshly generated graph & snapshot.
-                let _ = fs::remove_file(join(build_dir, ".kaon_graph"));
+                // Load freshly generated snapshot (`generate()` already refreshed `.kaon_graph`;
+                // `load_graph_snapshot` still validates manifest hash/mtime if an external tool ran).
                 graph = load_graph(build_dir)?;
+                regenerated = true;
             }
         }
     }
@@ -2838,18 +2849,34 @@ pub fn run_build(build_dir: &str, args: &[String]) -> Result<u8, String> {
     // X6: If a previously-built C++ source not tracked by regen gained `import std` or `import std.compat`,
     // regenerate once without tracking every C++20 source file in build.shuriken.
     if !opt.dry_run
+        && !regenerated
         && let Some(&regen_id) = graph.out_to_edge.get("build.shuriken")
-        && needs_std_module_regen(build_dir, &graph, regen_id)
     {
-        let e = &graph.edges[regen_id];
-        if let Some(fail_code) = run_regenerate_edge(build_dir, e)? {
-            return Ok(fail_code);
+        let log = LogSource::from_bytes(&log_raw);
+        if needs_std_module_regen(build_dir, &graph, regen_id, &log) {
+            let e = &graph.edges[regen_id];
+            if let Some(fail_code) = run_regenerate_edge(build_dir, e)? {
+                return Ok(fail_code);
+            }
+            graph = load_graph(build_dir)?;
+            regenerated = true;
         }
-        let _ = fs::remove_file(join(build_dir, ".kaon_graph"));
-        graph = load_graph(build_dir)?;
     }
 
-    execute_graph(build_dir, &graph, &opt)
+    if regenerated {
+        let (lr, dr) = std::thread::scope(|s| {
+            let log_h = s.spawn(|| LogSource::load_raw(build_dir));
+            let deps_raw = fs::read(join(build_dir, ".kaon_deps")).unwrap_or_default();
+            (log_h.join().unwrap_or_default(), deps_raw)
+        });
+        log_raw = lr;
+        deps_raw = dr;
+    }
+
+    if prof {
+        eprintln!("[profile] load_graph={t_graph:.1}ms regen_check={:.1}ms", t_regen_start.elapsed().as_secs_f64() * 1000.0);
+    }
+    execute_graph(build_dir, &graph, &opt, Some((log_raw, deps_raw)))
 }
 
 fn run_regenerate_edge(build_dir: &str, e: &Edge) -> Result<Option<u8>, String> {
@@ -2887,30 +2914,29 @@ fn run_regenerate_edge(build_dir: &str, e: &Edge) -> Result<Option<u8>, String> 
     Ok(None)
 }
 
-fn needs_std_module_regen(build_dir: &str, graph: &BuildGraph, regen_id: usize) -> bool {
+fn needs_std_module_regen(build_dir: &str, graph: &BuildGraph, regen_id: usize, log: &LogSource<'_>) -> bool {
     let regen_inputs: HashSet<&str> = graph.edges[regen_id].non_order_inputs().map(String::as_str).collect();
-    let log = load_build_log(build_dir);
-    let mut cands: Vec<(String, u64)> = Vec::new();
+    let mut cands: Vec<(&str, u64)> = Vec::new();
     for e in &graph.edges {
         if !e.rule.ends_with("cpp_COMPILER") {
             continue;
         }
         let Some(out) = e.outputs.first() else { continue };
-        let Some(entry) = log.get(out) else { continue };
+        let Some(entry) = log.get(out.as_str()) else { continue };
         let Some(src) = e.non_order_inputs().next() else { continue };
         if regen_inputs.contains(src.as_str()) {
             continue;
         }
-        cands.push((src.clone(), entry.mtime_ns));
+        cands.push((src.as_str(), entry.mtime_ns));
     }
     if cands.is_empty() {
         return false;
     }
-    let paths: Vec<&str> = cands.iter().map(|(p, _)| p.as_str()).collect();
+    let paths: Vec<&str> = cands.iter().map(|&(p, _)| p).collect();
     let stats = parallel_prestat_refs(build_dir, &paths);
-    for (src, prev_mt) in &cands {
-        if stats.get(src.as_str()).copied().flatten().is_some_and(|mt| mt > *prev_mt)
-            && let Ok(text) = fs::read_to_string(full_path(build_dir, &src))
+    for &(src, prev_mt) in &cands {
+        if stats.get(src).copied().flatten().is_some_and(|mt| mt > prev_mt)
+            && let Ok(text) = fs::read_to_string(full_path(build_dir, src))
             && text.contains("import")
         {
             let scan = crate::cpp_modules::scan_cpp_module(&text);
@@ -2927,6 +2953,7 @@ fn is_edge_dirty_ref(
     stats: &FxHashMap<&str, Option<u64>>,
     log: &LogSource<'_>,
     deps: &DepsSource<'_>,
+    table_mtimes: Option<&[Option<u64>]>,
 ) -> bool {
     let mtime = |p: &str| stats.get(p).copied().flatten();
     if e.is_phony() {
@@ -2956,7 +2983,16 @@ fn is_edge_dirty_ref(
     if !deps.contains(out.as_str()) {
         return !e.generator;
     }
-    deps.env_changed(out.as_str()) || deps.deps_of(out.as_str()).any(changed)
+    if deps.env_changed(out.as_str()) {
+        return true;
+    }
+    if let (DepsSource::View(v), Some(tm)) = (deps, table_mtimes) {
+        if let Some(rec) = v.records.get(out.as_str()) {
+            return rec.dep_ids.iter().any(|&id| tm[id as usize].is_none_or(|mt| mt > since));
+        }
+        return false;
+    }
+    deps.deps_of(out.as_str()).any(changed)
 }
 
 /// The files that could be meant instead of those that a step read.
@@ -2980,9 +3016,9 @@ struct Plan {
 
 impl Plan {
     /// `found` has the files that steps turned out to read, which others may make. `None` if there is a cycle.
-    fn new(graph: &BuildGraph, roots: &[usize], found: &DepsSource<'_>) -> Option<Plan> {
-        let mut prereqs: HashMap<usize, Vec<usize>> = HashMap::new();
-        let mut dependents: HashMap<usize, Vec<usize>> = HashMap::new();
+    fn new(graph: &BuildGraph, roots: &[usize], found: &DepsSource<'_>, table_to_edge: Option<&[Option<usize>]>) -> Option<Plan> {
+        let mut prereqs: HashMap<usize, Vec<usize>> = HashMap::with_capacity(graph.edges.len());
+        let mut dependents: HashMap<usize, Vec<usize>> = HashMap::with_capacity(graph.edges.len());
         let mut stack = roots.to_vec();
         while let Some(eid) = stack.pop() {
             if prereqs.contains_key(&eid) {
@@ -2991,10 +3027,25 @@ impl Plan {
             let e = &graph.edges[eid];
             let mut ps: Vec<usize> = e
                 .all_inputs()
-                .map(String::as_str)
-                .chain(found_deps_ref(e, found))
-                .filter_map(|p| graph.out_to_edge.get(p).copied())
+                .filter_map(|p| graph.out_to_edge.get(p.as_str()).copied())
                 .collect();
+            if let (DepsSource::View(v), Some(t2e)) = (found, table_to_edge) {
+                if let Some(o) = e.outputs.first() {
+                    if let Some(rec) = v.records.get(o.as_str()) {
+                        for &id in &rec.dep_ids {
+                            if let Some(dep_eid) = t2e[id as usize] {
+                                ps.push(dep_eid);
+                            }
+                        }
+                    }
+                }
+            } else {
+                for p in found_deps_ref(e, found) {
+                    if let Some(&dep_eid) = graph.out_to_edge.get(p) {
+                        ps.push(dep_eid);
+                    }
+                }
+            }
             ps.sort_unstable();
             ps.dedup();
             for &p in &ps {
@@ -3108,7 +3159,12 @@ fn full_path(build_dir: &str, p: &str) -> String {
     if Path::new(p).is_absolute() { p.to_string() } else { join(build_dir, p) }
 }
 
-fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Result<u8, String> {
+fn execute_graph(
+    build_dir: &str,
+    graph: &BuildGraph,
+    opt: &ExecOptions,
+    preloaded: Option<(Vec<u8>, Vec<u8>)>,
+) -> Result<u8, String> {
     let build_start = Instant::now();
     let roots: Vec<String> = if !opt.targets.is_empty() {
         opt.targets.iter().map(|t| normalize(&slashes(t))).collect()
@@ -3132,35 +3188,74 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
         }
     }
 
-    // Load raw .kaon_log and .kaon_deps bytes concurrently; parse both zero-copy for planning & stat_batch.
-    let (log_raw, deps_raw) = std::thread::scope(|s| {
-        let log_h = s.spawn(|| LogSource::load_raw(build_dir));
-        let deps_raw = fs::read(join(build_dir, ".kaon_deps")).unwrap_or_default();
-        (log_h.join().unwrap_or_default(), deps_raw)
-    });
+    let prof = std::env::var("KAON_PROFILE_STARTUP").is_ok_and(|v| !v.is_empty() && v != "0");
+    let tp0 = Instant::now();
+    // Reuse raw .kaon_log and .kaon_deps bytes loaded by run_build (or load concurrently once).
+    let (log_raw, deps_raw) = match preloaded {
+        Some(pair) => pair,
+        None => std::thread::scope(|s| {
+            let log_h = s.spawn(|| LogSource::load_raw(build_dir));
+            let deps_raw = fs::read(join(build_dir, ".kaon_deps")).unwrap_or_default();
+            (log_h.join().unwrap_or_default(), deps_raw)
+        }),
+    };
     let log = LogSource::from_bytes(&log_raw);
     let deps_src = DepsSource::from_bytes(&deps_raw);
     let empty_deps = DepsSource::empty();
+    let tp_load = tp0.elapsed().as_secs_f64() * 1000.0;
 
+    // Precompute O(1) `table_id -> producer_edge` once over the interned KDEP v4 string table.
+    let tp1 = Instant::now();
+    let table_to_edge: Option<Vec<Option<usize>>> = match &deps_src {
+        DepsSource::View(v) => Some(v.table.iter().map(|&p| graph.out_to_edge.get(p).copied()).collect()),
+        DepsSource::Owned(_) => None,
+    };
     // What was found out in an earlier build may contradict the project as it is now.
-    let Plan { prereqs, dependents, order: topo_order } = Plan::new(graph, &root_ids, &deps_src)
-        .or_else(|| Plan::new(graph, &root_ids, &empty_deps))
+    let Plan { prereqs, dependents, order: topo_order } = Plan::new(graph, &root_ids, &deps_src, table_to_edge.as_deref())
+        .or_else(|| Plan::new(graph, &root_ids, &empty_deps, None))
         .ok_or("dependency cycle detected in build graph")?;
+    let tp_plan = tp1.elapsed().as_secs_f64() * 1000.0;
 
-    // Collect all unique borrowed `&str` paths (zero String clones) for parallel batch pre-stat.
+    // Collect all unique borrowed `&str` paths (zero String clones, O(1) table dedup) for parallel batch pre-stat.
+    let tp2 = Instant::now();
     let mut all_paths: FxHashMap<&str, ()> =
         FxHashMap::with_capacity_and_hasher(topo_order.len() * 4, FxBuildHasher);
-    for &eid in &topo_order {
-        let e = &graph.edges[eid];
-        for p in e.all_outputs().chain(e.all_inputs()) {
-            all_paths.insert(p.as_str(), ());
+    if let DepsSource::View(v) = &deps_src {
+        let mut seen_table = vec![false; v.table.len()];
+        for &eid in &topo_order {
+            let e = &graph.edges[eid];
+            for p in e.all_outputs().chain(e.all_inputs()) {
+                all_paths.insert(p.as_str(), ());
+            }
+            if let Some(o) = e.outputs.first() {
+                if let Some(rec) = v.records.get(o.as_str()) {
+                    for &id in &rec.dep_ids {
+                        seen_table[id as usize] = true;
+                    }
+                }
+            }
         }
-        for d in found_deps_ref(e, &deps_src) {
-            all_paths.insert(d, ());
+        for (id, &used) in seen_table.iter().enumerate() {
+            if used {
+                all_paths.insert(v.table[id], ());
+            }
+        }
+    } else {
+        for &eid in &topo_order {
+            let e = &graph.edges[eid];
+            for p in e.all_outputs().chain(e.all_inputs()) {
+                all_paths.insert(p.as_str(), ());
+            }
+            for d in found_deps_ref(e, &deps_src) {
+                all_paths.insert(d, ());
+            }
         }
     }
     let path_vec: Vec<&str> = all_paths.keys().copied().collect();
+    let tp_collect = tp2.elapsed().as_secs_f64() * 1000.0;
+    let tp3 = Instant::now();
     let mut stats = parallel_prestat_refs(build_dir, &path_vec);
+    let tp_prestat = tp3.elapsed().as_secs_f64() * 1000.0;
     // A phony output that isn't a file is as new as the newest input.
     for &eid in &topo_order {
         let e = &graph.edges[eid];
@@ -3176,30 +3271,103 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
         }
     }
 
-    // Mark dirty edges (distinguishing locally dirty vs. transitively dirty for content-hashed early cutoff).
-    let mut dirty: HashSet<usize> = HashSet::new();
-    let mut locally_dirty: HashSet<usize> = HashSet::new();
-    let mut folders = Folders::default();
+    // Precompute O(1) `table_id -> mtime` once over the interned KDEP v4 string table.
+    let tp4 = Instant::now();
+    let table_mtimes: Option<Vec<Option<u64>>> = match &deps_src {
+        DepsSource::View(v) => Some(v.table.iter().map(|&p| stats.get(p).copied().flatten()).collect()),
+        DepsSource::Owned(_) => None,
+    };
+
+    // Stage A: O(1) local dirty check; collect clean `finds_deps()` edges for parallel shadow check.
+    let mut dirty: HashSet<usize> = HashSet::with_capacity(topo_order.len());
+    let mut locally_dirty: HashSet<usize> = HashSet::with_capacity(topo_order.len());
+    let mut shadow_cands: Vec<usize> = Vec::new();
     for &eid in &topo_order {
         let e = &graph.edges[eid];
-        let local = is_edge_dirty_ref(e, &stats, &log, &deps_src)
-            || (e.finds_deps()
-                && e.outputs
-                    .first()
-                    .is_some_and(|o| deps_src.has_new_shadow(build_dir, e, o.as_str(), &mut folders)));
-        if local {
+        if is_edge_dirty_ref(e, &stats, &log, &deps_src, table_mtimes.as_deref()) {
             locally_dirty.insert(eid);
             dirty.insert(eid);
+        } else if e.finds_deps() && e.outputs.first().is_some() {
+            shadow_cands.push(eid);
+        }
+    }
+    let shadow_checks = shadow_cands.len();
+    // Stage B: Parallel shadow-header check over clean `finds_deps()` edges.
+    if !shadow_cands.is_empty() {
+        match &deps_src {
+            DepsSource::View(v) => {
+                let edge_inc_dirs: Vec<Vec<String>> = crate::cas::parallel_map_bounded(&shadow_cands, |&eid| {
+                    shadow::include_dirs_from_cmd(&graph.edges[eid].command)
+                });
+                let mut extra_dirs: Vec<String> = Vec::new();
+                let mut seen_extra: HashSet<&str> = HashSet::new();
+                for dirs in &edge_inc_dirs {
+                    for d in dirs {
+                        if seen_extra.insert(d.as_str()) {
+                            extra_dirs.push(d.clone());
+                        }
+                    }
+                }
+                let idx = shadow::ShadowIndex::build(build_dir, &v.table, &extra_dirs);
+                let has_shadow: Vec<bool> = crate::cas::parallel_map_bounded(
+                    &(0..shadow_cands.len()).collect::<Vec<_>>(),
+                    |&i| {
+                        let eid = shadow_cands[i];
+                        let e = &graph.edges[eid];
+                        let Some(out) = e.outputs.first() else { return false };
+                        let Some(rec) = v.records.get(out.as_str()) else { return false };
+                        idx.has_new_shadow(build_dir, &edge_inc_dirs[i], &e.inputs, &rec.dep_ids, &rec.shadow_ids)
+                    },
+                );
+                for (i, is_shadowed) in has_shadow.into_iter().enumerate() {
+                    if is_shadowed {
+                        let eid = shadow_cands[i];
+                        locally_dirty.insert(eid);
+                        dirty.insert(eid);
+                    }
+                }
+            }
+            DepsSource::Owned(_) => {
+                let mut folders = Folders::default();
+                for eid in shadow_cands {
+                    let e = &graph.edges[eid];
+                    if e.outputs.first().is_some_and(|o| deps_src.has_new_shadow(build_dir, e, o.as_str(), &mut folders)) {
+                        locally_dirty.insert(eid);
+                        dirty.insert(eid);
+                    }
+                }
+            }
+        }
+    }
+    // Stage C: Linear transitive dirty propagation in topological order.
+    for &eid in &topo_order {
+        if dirty.contains(&eid) {
             continue;
         }
-        let mut read = e.non_order_inputs().map(String::as_str).chain(found_deps_ref(e, &deps_src));
-        if read.any(|p| graph.out_to_edge.get(p).is_some_and(|d| dirty.contains(d))) {
+        let e = &graph.edges[eid];
+        let mut trans = e.non_order_inputs().any(|p| graph.out_to_edge.get(p.as_str()).is_some_and(|d| dirty.contains(d)));
+        if !trans {
+            if let (DepsSource::View(v), Some(t2e)) = (&deps_src, table_to_edge.as_deref()) {
+                if let Some(o) = e.outputs.first() {
+                    if let Some(rec) = v.records.get(o.as_str()) {
+                        trans = rec.dep_ids.iter().any(|&id| t2e[id as usize].is_some_and(|d| dirty.contains(&d)));
+                    }
+                }
+            } else {
+                trans = found_deps_ref(e, &deps_src).any(|p| graph.out_to_edge.get(p).is_some_and(|d| dirty.contains(d)));
+            }
+        }
+        if trans {
             dirty.insert(eid);
         }
     }
+    let tp_dirty = tp4.elapsed().as_secs_f64() * 1000.0;
 
     let runnable_total = dirty.iter().filter(|&&eid| !graph.edges[eid].is_phony()).count();
     if runnable_total == 0 {
+        if prof {
+            eprintln!("[profile] load_log_deps={tp_load:.1}ms plan={tp_plan:.1}ms collect={tp_collect:.1}ms({} paths) prestat={tp_prestat:.1}ms dirty+shadow={tp_dirty:.1}ms(shadow_checks={shadow_checks})", path_vec.len());
+        }
         if crate::is_agent_mode() {
             println!("{}", json!({"kaon": "build", "ok": true, "steps": 0, "up_to_date": true}));
         } else {
@@ -3209,6 +3377,7 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
     }
 
     // Compute critical-path weights using historical `.kaon/timings.txt` + build log.
+    let tp5 = Instant::now();
     let timing_store = TimingStore::load(build_dir);
     let hist_cp = timing_store.critical_path_weights(graph);
     let mut crit_weight: HashMap<usize, u64> = HashMap::with_capacity(dirty.len());
@@ -3234,6 +3403,10 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
         if deg == 0 {
             ready_heap.push(ReadyItem { weight: crit_weight[&eid], edge_id: eid });
         }
+    }
+    let tp_cpm = tp5.elapsed().as_secs_f64() * 1000.0;
+    if prof {
+        eprintln!("[profile] load_log_deps={tp_load:.1}ms plan={tp_plan:.1}ms collect={tp_collect:.1}ms({} paths) prestat={tp_prestat:.1}ms dirty+shadow={tp_dirty:.1}ms(shadow_checks={shadow_checks}) cpm={tp_cpm:.1}ms edges={} dirty={runnable_total}", path_vec.len(), topo_order.len());
     }
 
     if opt.dry_run {
@@ -3268,11 +3441,6 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
     };
     let lithify_disabled = std::env::var("LITHIFY_DISABLE").ok().as_deref() == Some("1")
         || std::env::var("KAON_NO_CACHE").ok().as_deref() == Some("1");
-    let lithify = if lithify_disabled {
-        None
-    } else {
-        Some(crate::lithify::CacheSession::new(None))
-    };
 
     /// Estimates peak RSS (MiB) for an edge from historical `TimingStore` telemetry,
     /// falling back to a conservative default only for known memory-heavy link/rustc steps.
@@ -3355,9 +3523,15 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
         }
     }
 
-    // Materialize owned log & deps_db only when actual build work will execute and update journals.
-    let log = log.into_owned();
-    let deps_db = deps_src.into_owned(&deps_raw);
+    // Materialize owned log, deps_db, and Lithify CacheSession concurrently before spawning workers.
+    let (log, deps_db, lithify) = std::thread::scope(|s| {
+        let log_h = s.spawn(|| log.into_owned());
+        let lith_h = s.spawn(|| {
+            if lithify_disabled { None } else { Some(crate::lithify::CacheSession::new(None)) }
+        });
+        let deps_db = deps_src.into_owned(&deps_raw);
+        (log_h.join().unwrap(), deps_db, lith_h.join().unwrap())
+    });
     let journal = Some(Journal::open(build_dir, &log, &deps_db)?);
     let shared = Arc::new((
         Mutex::new(Shared {
@@ -4880,7 +5054,7 @@ default obj/a.o
         let src = DepsSource::from_bytes(&clean_bytes);
         assert!(matches!(src, DepsSource::View(_)));
         let root_id = g.out_to_edge["a.o"];
-        let plan = Plan::new(&g, &[root_id], &src).expect("plan with zero-copy KdepView");
+        let plan = Plan::new(&g, &[root_id], &src, None).expect("plan with zero-copy KdepView");
         assert_eq!(plan.order, vec![g.out_to_edge["gen.h"], root_id]);
 
         // 2. Zero-copy parallel_prestat_refs must stat all borrowed paths cleanly.
