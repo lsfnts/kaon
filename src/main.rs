@@ -713,7 +713,7 @@ fn generate(state: &State, build: &str, clear: bool, by_hand: bool) -> Result<()
     let kaon = std::env::current_exe().map_err(|e| e.to_string())?;
     backend::write(&i, &slashes(&kaon.to_string_lossy())).map_err(|e| e.msg)?;
     cache.save();
-    if i.verbose {
+    if i.verbose && !is_agent_mode() {
         let waited = WAITED.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0;
         let (read, write) = (read.as_secs_f64() * 1000.0, (start.elapsed() - read).as_secs_f64() * 1000.0);
         println!("Reading {read:.1} ms, of which {waited:.1} ms for other programs. Writing {write:.1} ms");
@@ -731,7 +731,16 @@ fn generate(state: &State, build: &str, clear: bool, by_hand: bool) -> Result<()
     state.save(build)?;
     for p in &i.post {
         let o = run(&p.cmd, build, &i.script_env(), None)?;
-        print!("{}{}", o.out, o.err);
+        if is_agent_mode() {
+            if o.code != 0 {
+                let diag = tail_compact(&format!("{}{}", o.out, o.err), 2048);
+                if !diag.is_empty() {
+                    eprintln!("{diag}");
+                }
+            }
+        } else {
+            print!("{}{}", o.out, o.err);
+        }
         if o.code != 0 {
             return Err(format!("the script {} failed with exit code {}", p.cmd.join(" "), o.code));
         }

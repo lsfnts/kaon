@@ -2619,7 +2619,11 @@ fn run_edge_command(
     };
 
     cmd.current_dir(build_dir);
-    let res = if is_console {
+    let agent = crate::is_agent_mode();
+    if agent {
+        cmd.env("KAON_AGENT", "1");
+    }
+    let res = if is_console && !agent {
         cmd.stdin(Stdio::inherit()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
         let mut child = cmd.spawn().map_err(|e| format!("spawn failed: {e}"))?;
         let st = child.wait().map_err(|e| format!("wait failed: {e}"))?;
@@ -2821,17 +2825,8 @@ pub fn run_build(build_dir: &str, args: &[String]) -> Result<u8, String> {
         let stats = parallel_prestat_refs(build_dir, &paths);
         if is_edge_dirty_ref(e, &stats, &log, &deps) {
             if !opt.dry_run {
-                let desc = if e.description.is_empty() { "Regenerating build files" } else { &e.description };
-                println!("[0/1] {desc}");
-                let (code, stdout, stderr, _, _) = run_edge_command(build_dir, e, true, None)?;
-                if !stdout.is_empty() {
-                    print!("{stdout}");
-                }
-                if !stderr.is_empty() {
-                    eprint!("{stderr}");
-                }
-                if code != 0 {
-                    return Ok(u8::try_from(code).unwrap_or(1));
+                if let Some(fail_code) = run_regenerate_edge(build_dir, e)? {
+                    return Ok(fail_code);
                 }
                 // Reload freshly generated graph & snapshot.
                 let _ = fs::remove_file(join(build_dir, ".kaon_graph"));
@@ -2847,23 +2842,49 @@ pub fn run_build(build_dir: &str, args: &[String]) -> Result<u8, String> {
         && needs_std_module_regen(build_dir, &graph, regen_id)
     {
         let e = &graph.edges[regen_id];
-        let desc = if e.description.is_empty() { "Regenerating build files" } else { &e.description };
-        println!("[0/1] {desc}");
-        let (code, stdout, stderr, _, _) = run_edge_command(build_dir, e, true, None)?;
-        if !stdout.is_empty() {
-            print!("{stdout}");
-        }
-        if !stderr.is_empty() {
-            eprint!("{stderr}");
-        }
-        if code != 0 {
-            return Ok(u8::try_from(code).unwrap_or(1));
+        if let Some(fail_code) = run_regenerate_edge(build_dir, e)? {
+            return Ok(fail_code);
         }
         let _ = fs::remove_file(join(build_dir, ".kaon_graph"));
         graph = load_graph(build_dir)?;
     }
 
     execute_graph(build_dir, &graph, &opt)
+}
+
+fn run_regenerate_edge(build_dir: &str, e: &Edge) -> Result<Option<u8>, String> {
+    let agent = crate::is_agent_mode();
+    if !agent {
+        let desc = if e.description.is_empty() { "Regenerating build files" } else { &e.description };
+        println!("[0/1] {desc}");
+    }
+    let (code, stdout, stderr, _, _) = run_edge_command(build_dir, e, !agent, None)?;
+    if agent {
+        if code != 0 {
+            let diag = crate::tail_compact(&format!("{stdout}{stderr}"), 4096);
+            eprintln!(
+                "{}",
+                json!({
+                    "kaon": "error",
+                    "stage": "reconfigure",
+                    "exit_code": code as i64,
+                    "diagnostic": diag,
+                })
+            );
+            return Ok(Some(u8::try_from(code).unwrap_or(1)));
+        }
+        return Ok(None);
+    }
+    if !stdout.is_empty() {
+        print!("{stdout}");
+    }
+    if !stderr.is_empty() {
+        eprint!("{stderr}");
+    }
+    if code != 0 {
+        return Ok(Some(u8::try_from(code).unwrap_or(1)));
+    }
+    Ok(None)
 }
 
 fn needs_std_module_regen(build_dir: &str, graph: &BuildGraph, regen_id: usize) -> bool {

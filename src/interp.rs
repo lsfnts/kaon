@@ -200,11 +200,17 @@ impl Interp {
     }
 
     pub fn log(&self, s: impl AsRef<str>) {
-        println!("{}", s.as_ref());
+        if !crate::is_agent_mode() {
+            println!("{}", s.as_ref());
+        }
     }
 
     pub fn warn(&self, s: impl AsRef<str>) {
-        println!("{} {}", crate::paint("WARNING:", 33), s.as_ref());
+        if crate::is_agent_mode() {
+            eprintln!("[warn] {}", crate::strip_ansi(s.as_ref()));
+        } else {
+            println!("{} {}", crate::paint("WARNING:", 33), s.as_ref());
+        }
     }
 
     /// Whether the file that runs is a `kaon.build`, whose language doesn't have to be that of Meson.
