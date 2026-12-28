@@ -130,9 +130,7 @@ static LINE_COMMENT_STOP: crate::simd::ByteSet = crate::simd::ByteSet::new(b"\n\
 static DQ_STOP: crate::simd::ByteSet = crate::simd::ByteSet::new(b"\"\\\n");
 static SQ_STOP: crate::simd::ByteSet = crate::simd::ByteSet::new(b"'\\\n");
 static COMMENT_TRIGGER: crate::simd::ByteSet = crate::simd::ByteSet::new(b"fF/\\");
-static ASCII_IDENT: crate::simd::ByteSet =
-    crate::simd::ByteSet::new(b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_$");
-static PUNCT_SAFE: crate::simd::ByteSet = crate::simd::ByteSet::new(b"()[]{};,:+-*%&|^~!@=?>#");
+static CODE_RUN_STOP: crate::simd::ByteSet = crate::simd::ByteSet::new(b"\n/\\\"'<");
 
 /// SIMD-accelerated check for whether a compiler may look into a comment: GCC warns about fallthrough without one
 /// that says so, and compilers warn about comments that seem to go on or start again, or bidi control characters.
@@ -248,20 +246,23 @@ fn code_of(b: &[u8]) -> Option<Code> {
     }
 
     let mut out: Vec<u8> = Vec::with_capacity(b.len());
-    let mut spaces: Vec<u8> = Vec::new();
     let mut needs_cxx = false;
     let mut line_start = 0;
     let mut i = 0;
     while i < b.len() {
-        let c = b[i];
-        if is_space(c) {
-            let n = SPACES_SET.skip(&b[i..]);
-            spaces.extend_from_slice(&b[i..i + n]);
-            i += n;
-            continue;
+        let rel = CODE_RUN_STOP.find(&b[i..]);
+        if rel > 0 {
+            out.extend_from_slice(&b[i..i + rel]);
+            i += rel;
+            if i >= b.len() {
+                break;
+            }
         }
+        let c = b[i];
         if c == b'\n' {
-            spaces.clear();
+            while out.len() > line_start && is_space(out[out.len() - 1]) {
+                out.pop();
+            }
             out.push(c);
             line_start = out.len();
             i += 1;
@@ -278,8 +279,6 @@ fn code_of(b: &[u8]) -> Option<Code> {
                 end = splice_end(b, end).unwrap_or(end + 1);
             }
             if comment_matters(&b[i..end]) {
-                out.extend_from_slice(&spaces);
-                spaces.clear();
                 out.extend_from_slice(&b[i..end]);
             }
             i = end;
@@ -299,19 +298,19 @@ fn code_of(b: &[u8]) -> Option<Code> {
                 j += 1;
             };
             if comment_matters(&b[i..end]) {
-                out.extend_from_slice(&spaces);
-                spaces.clear();
                 out.extend_from_slice(&b[i..end]);
             } else {
                 let mut k = i;
                 while k < end {
                     let rel = crate::simd::find_byte(&b[k..end], b'\n');
                     if k + rel < end {
-                        spaces.clear();
+                        while out.len() > line_start && is_space(out[out.len() - 1]) {
+                            out.pop();
+                        }
                         out.push(1);
                         k += rel + 1;
                     } else {
-                        spaces.resize(spaces.len() + (end - k), b' ');
+                        out.resize(out.len() + (end - k), b' ');
                         break;
                     }
                 }
@@ -320,10 +319,6 @@ fn code_of(b: &[u8]) -> Option<Code> {
             continue;
         }
 
-        if !spaces.is_empty() {
-            out.extend_from_slice(&spaces);
-            spaces.clear();
-        }
         let start = i;
         match c {
             b'\\' => {
@@ -334,6 +329,78 @@ fn code_of(b: &[u8]) -> Option<Code> {
                 }
             }
             b'"' | b'\'' => {
+                // C++14 digit separator `'` inside a numeric literal (e.g. `1'024`, `0x1'000`)
+                if c == b'\''
+                    && i > 0
+                    && b.get(i + 1).is_some_and(|n| n.is_ascii_alphanumeric() || *n == b'_')
+                {
+                    let mut p = i;
+                    while p > 0 {
+                        let prev = b[p - 1];
+                        if prev.is_ascii_alphanumeric() || matches!(prev, b'_' | b'.' | b'\'') {
+                            p -= 1;
+                        } else if matches!(prev, b'+' | b'-')
+                            && p >= 2
+                            && matches!(b[p - 2], b'e' | b'E' | b'p' | b'P')
+                        {
+                            p -= 2;
+                        } else {
+                            break;
+                        }
+                    }
+                    let is_pp_num = p < i
+                        && (b[p].is_ascii_digit()
+                            || (b[p] == b'.' && b.get(p + 1).is_some_and(u8::is_ascii_digit)));
+                    if is_pp_num {
+                        needs_cxx = true;
+                        out.extend_from_slice(&b[i..i + 2]);
+                        i += 2;
+                        continue;
+                    }
+                }
+                // Check immediately preceding identifier bytes for `$` / non-ASCII or raw-string prefix.
+                let mut id_start = i;
+                while id_start > 0 {
+                    let prev = b[id_start - 1];
+                    if prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'$' || prev >= 0x80 {
+                        id_start -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                let prefix = &b[id_start..i];
+                if !prefix.is_empty() && !prefix[0].is_ascii_digit() {
+                    if prefix.iter().any(|ch| matches!(ch, b'$' | 0x80..)) {
+                        return None;
+                    }
+                    if c == b'"' && matches!(prefix, b"R" | b"LR" | b"uR" | b"UR" | b"u8R") {
+                        needs_cxx = true;
+                        if id_start > 0 && matches!(b[id_start - 1], b'"' | b'\'') {
+                            return None;
+                        }
+                        let n = b[i + 1..].iter().take(17).position(|ch| *ch == b'(')?;
+                        let delimiter = &b[i + 1..i + 1 + n];
+                        if delimiter.iter().any(|ch| is_space(*ch) || matches!(ch, b'\n' | b')' | b'\\' | b'"')) {
+                            return None;
+                        }
+                        let close = [b")", delimiter, b"\""].concat();
+                        let mut body = i + 2 + n;
+                        let found = loop {
+                            let rel = crate::simd::find_byte(&b[body..], b')');
+                            body += rel;
+                            if body + close.len() > b.len() {
+                                return None;
+                            }
+                            if &b[body..body + close.len()] == close.as_slice() {
+                                break body + close.len();
+                            }
+                            body += 1;
+                        };
+                        out.extend_from_slice(&b[i..found]);
+                        i = found;
+                        continue;
+                    }
+                }
                 let stop = if c == b'"' { &DQ_STOP } else { &SQ_STOP };
                 i += 1;
                 loop {
@@ -353,78 +420,23 @@ fn code_of(b: &[u8]) -> Option<Code> {
                     }
                 }
             }
-            b'0'..=b'9' | b'.' if c != b'.' || b.get(i + 1).is_some_and(u8::is_ascii_digit) => {
-                while let Some(&c) = b.get(i) {
-                    match (c, b.get(i + 1)) {
-                        (b'e' | b'E' | b'p' | b'P', Some(b'+' | b'-')) => i += 2,
-                        (b'\'', Some(n)) if n.is_ascii_alphanumeric() || *n == b'_' => {
-                            needs_cxx = true;
-                            i += 2;
-                        }
-                        _ if c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.') => i += 1,
-                        _ => break,
-                    }
-                }
-            }
-            b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$' | 0x80.. => {
-                loop {
-                    let n = ASCII_IDENT.skip(&b[i..]);
-                    i += n;
-                    if b.get(i).is_some_and(|&ch| ch >= 0x80) {
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                }
-                let word = &b[start..i];
-                if matches!(b.get(i), Some(b'"' | b'\'')) && word.iter().any(|c| matches!(c, b'$' | 0x80..)) {
-                    // Not all compilers agree on what is in a name.
-                    return None;
-                }
-                if b.get(i) == Some(&b'"') && matches!(word, b"R" | b"LR" | b"uR" | b"UR" | b"u8R") {
-                    needs_cxx = true;
-                    if start > 0 && matches!(b[start - 1], b'"' | b'\'') {
-                        // It may be the suffix of that literal.
-                        return None;
-                    }
-                    let n = b[i + 1..].iter().take(17).position(|c| *c == b'(')?;
-                    let delimiter = &b[i + 1..i + 1 + n];
-                    if delimiter.iter().any(|c| is_space(*c) || matches!(c, b'\n' | b')' | b'\\' | b'"')) {
-                        return None;
-                    }
-                    let close = [b")", delimiter, b"\""].concat();
-                    let mut body = i + 2 + n;
-                    let found = loop {
-                        let rel = crate::simd::find_byte(&b[body..], b')');
-                        body += rel;
-                        if body + close.len() > b.len() {
-                            return None;
-                        }
-                        if &b[body..body + close.len()] == close.as_slice() {
-                            break body + close.len();
-                        }
-                        body += 1;
-                    };
-                    i = found;
-                }
-            }
             b'<' if line_names_file(&out[line_start..]) => {
                 let line = &b[i..i + crate::simd::find_byte(&b[i..], b'\n')];
                 let end = crate::simd::find_byte(line, b'>');
                 if end < line.len() {
                     let name = &line[..end];
-                    if name.windows(2).any(|w| w == b"//" || w == b"/*") || name.iter().any(|c| matches!(c, b'"' | b'\'')) {
+                    if name.windows(2).any(|w| w == b"//" || w == b"/*") || name.iter().any(|ch| matches!(ch, b'"' | b'\'')) {
                         return None;
                     }
                 }
                 i += 1;
             }
-            _ if PUNCT_SAFE.has(c) => {
-                i += PUNCT_SAFE.skip(&b[i..]);
-            }
             _ => i += 1,
         }
         out.extend_from_slice(b.get(start..i)?);
+    }
+    while out.len() > line_start && is_space(out[out.len() - 1]) {
+        out.pop();
     }
     Some(Code { text: out, needs_cxx })
 }

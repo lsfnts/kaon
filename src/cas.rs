@@ -364,8 +364,20 @@ fn compress_lz_block(src: &[u8]) -> Vec<u8> {
     out
 }
 
-fn decompress_lz_block(src: &[u8], expected_len: usize) -> Result<Vec<u8>, String> {
-    let mut out = vec![0u8; expected_len];
+#[derive(Clone, Copy)]
+struct SendMutSlice(*mut u8, usize);
+unsafe impl Send for SendMutSlice {}
+unsafe impl Sync for SendMutSlice {}
+
+impl SendMutSlice {
+    #[inline(always)]
+    unsafe fn as_mut_slice<'a>(self) -> &'a mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.0, self.1) }
+    }
+}
+
+fn decompress_lz_block_into(src: &[u8], out: &mut [u8]) -> Result<(), String> {
+    let expected_len = out.len();
     let mut op = 0usize;
     let mut ip = 0usize;
     let slen = src.len();
@@ -462,12 +474,22 @@ fn decompress_lz_block(src: &[u8], expected_len: usize) -> Result<Vec<u8>, Strin
         if op.checked_add(mlen).is_none_or(|e| e > expected_len) {
             return Err("decompressed output exceeds expected length".into());
         }
-        copy_match_fast(&mut out, op, dist, mlen);
+        copy_match_fast(out, op, dist, mlen);
         op += mlen;
     }
     if op != expected_len {
         return Err(format!("decompressed length mismatch: got {op}, expected {expected_len}"));
     }
+    Ok(())
+}
+
+fn decompress_lz_block(src: &[u8], expected_len: usize) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(expected_len);
+    #[allow(clippy::uninit_vec)]
+    unsafe {
+        out.set_len(expected_len);
+    }
+    decompress_lz_block_into(src, &mut out)?;
     Ok(out)
 }
 
@@ -781,20 +803,33 @@ pub fn decompress_lz(src: &[u8], expected_len: usize) -> Result<Vec<u8>, String>
             if total_orig != expected_len {
                 return Err("multi-block LZ total length mismatch".into());
             }
-            let decoded: Vec<Result<Vec<u8>, String>> = parallel_map_bounded(&descs, |&(_, orig, mode, slice)| match mode {
-                0 => {
-                    if slice.len() != orig {
-                        Err("raw LZ block length mismatch".into())
-                    } else {
-                        Ok(slice.to_vec())
+            let mut out: Vec<u8> = Vec::with_capacity(expected_len);
+            #[allow(clippy::uninit_vec)]
+            unsafe {
+                out.set_len(expected_len);
+            }
+            let base_ptr = out.as_mut_ptr();
+            let jobs: Vec<(SendMutSlice, u8, &[u8])> = descs
+                .into_iter()
+                .map(|(off, orig, mode, slice)| (SendMutSlice(unsafe { base_ptr.add(off) }, orig), mode, slice))
+                .collect();
+            let results: Vec<Result<(), String>> = parallel_map_bounded(&jobs, |&(dst_slice, mode, slice)| {
+                let dst = unsafe { dst_slice.as_mut_slice() };
+                match mode {
+                    0 => {
+                        if slice.len() != dst.len() {
+                            Err("raw LZ block length mismatch".into())
+                        } else {
+                            dst.copy_from_slice(slice);
+                            Ok(())
+                        }
                     }
+                    1 => decompress_lz_block_into(slice, dst),
+                    _ => Err("unknown LZ block mode".into()),
                 }
-                1 => decompress_lz_block(slice, orig),
-                _ => Err("unknown LZ block mode".into()),
             });
-            let mut out = Vec::with_capacity(expected_len);
-            for blk in decoded {
-                out.extend_from_slice(&blk?);
+            for res in results {
+                res?;
             }
             Ok(out)
         }
@@ -1523,24 +1558,40 @@ fn compress_deep_block(block: &[u8]) -> Vec<u8> {
         }
     };
 
-    let mut tokens: Vec<u8> = Vec::with_capacity(work.len() / 8);
-    let mut literals: Vec<u8> = Vec::with_capacity(work.len() / 2);
-    let mut off_codes: Vec<u8> = Vec::with_capacity(work.len() / 8);
-    let mut extras: Vec<u8> = Vec::with_capacity(work.len() / 32);
-    let mut off_bits = BitWriter::with_capacity(work.len() / 6);
-
-    std::thread_local! {
-        static DEEP_SCRATCH: std::cell::RefCell<Vec<[u32; 4]>> = std::cell::RefCell::new(Vec::new());
+    struct DeepEncScratch {
+        buckets: Vec<[u32; 4]>,
+        tokens: Vec<u8>,
+        literals: Vec<u8>,
+        off_codes: Vec<u8>,
+        extras: Vec<u8>,
     }
-    let mut buckets = DEEP_SCRATCH.with(|cell| {
-        let mut b = cell.borrow_mut().split_off(0);
-        if b.len() != DEEP_BUCKETS {
-            b.resize(DEEP_BUCKETS, [0u32; 4]);
-        } else {
-            b.fill([0u32; 4]);
-        }
-        b
+    std::thread_local! {
+        static DEEP_SCRATCH: std::cell::RefCell<Option<DeepEncScratch>> = const { std::cell::RefCell::new(None) };
+    }
+    let mut scratch = DEEP_SCRATCH.with(|cell| {
+        cell.borrow_mut().take().unwrap_or_else(|| DeepEncScratch {
+            buckets: vec![[0u32; 4]; DEEP_BUCKETS],
+            tokens: Vec::with_capacity(work.len() / 8),
+            literals: Vec::with_capacity(work.len() / 2),
+            off_codes: Vec::with_capacity(work.len() / 8),
+            extras: Vec::with_capacity(work.len() / 32),
+        })
     });
+    if scratch.buckets.len() != DEEP_BUCKETS {
+        scratch.buckets.resize(DEEP_BUCKETS, [0u32; 4]);
+    } else {
+        scratch.buckets.fill([0u32; 4]);
+    }
+    scratch.tokens.clear();
+    scratch.literals.clear();
+    scratch.off_codes.clear();
+    scratch.extras.clear();
+    let buckets = &mut scratch.buckets;
+    let tokens = &mut scratch.tokens;
+    let literals = &mut scratch.literals;
+    let off_codes = &mut scratch.off_codes;
+    let extras = &mut scratch.extras;
+    let mut off_bits = BitWriter::with_capacity(work.len() / 6);
     let mut rep = [1usize, 4usize, 8usize];
     let mut anchor = 0usize;
     let mut ip = 0usize;
@@ -1548,8 +1599,8 @@ fn compress_deep_block(block: &[u8]) -> Vec<u8> {
     let mut misses: usize = 0;
 
     while ip < limit {
-        let (mut best_dist, mut best_len, best_score) = find_best_match(work, ip, &buckets, &rep);
-        insert_hash(&mut buckets, work, ip);
+        let (mut best_dist, mut best_len, best_score) = find_best_match(work, ip, buckets, &rep);
+        insert_hash(buckets, work, ip);
 
         if best_len < DEEP_MIN_MATCH {
             misses += 1;
@@ -1560,9 +1611,9 @@ fn compress_deep_block(block: &[u8]) -> Vec<u8> {
 
         // Cost-scored lazy matching at `ip + 1` (skip when current match is already >= 24 bytes)
         if ip + 1 < limit && best_len < 24 {
-            let (d2, l2, s2) = find_best_match(work, ip + 1, &buckets, &rep);
+            let (d2, l2, s2) = find_best_match(work, ip + 1, buckets, &rep);
             if l2 >= DEEP_MIN_MATCH && s2 > best_score + 6 {
-                insert_hash(&mut buckets, work, ip + 1);
+                insert_hash(buckets, work, ip + 1);
                 ip += 1;
                 best_dist = d2;
                 best_len = l2;
@@ -1574,7 +1625,7 @@ fn compress_deep_block(block: &[u8]) -> Vec<u8> {
         let tok_mat = (best_len - DEEP_MIN_MATCH).min(15);
         tokens.push(((tok_lit as u8) << 4) | (tok_mat as u8));
         if lit_len >= 15 {
-            write_ext_len(&mut extras, lit_len - 15);
+            write_ext_len(extras, lit_len - 15);
         }
         literals.extend_from_slice(&work[anchor..ip]);
 
@@ -1598,17 +1649,17 @@ fn compress_deep_block(block: &[u8]) -> Vec<u8> {
         }
 
         if best_len - DEEP_MIN_MATCH >= 15 {
-            write_ext_len(&mut extras, best_len - DEEP_MIN_MATCH - 15);
+            write_ext_len(extras, best_len - DEEP_MIN_MATCH - 15);
         }
 
         let next_ip = ip + best_len;
         // Sparse hash updates inside matched region for better future match density
         if next_ip < limit {
             if ip + 1 < next_ip {
-                insert_hash(&mut buckets, work, ip + 1);
+                insert_hash(buckets, work, ip + 1);
             }
             if next_ip >= 2 && next_ip - 2 > ip + 1 {
-                insert_hash(&mut buckets, work, next_ip - 2);
+                insert_hash(buckets, work, next_ip - 2);
             }
         }
         ip = next_ip;
@@ -1620,20 +1671,20 @@ fn compress_deep_block(block: &[u8]) -> Vec<u8> {
     let tok_lit = lit_len.min(15);
     tokens.push((tok_lit as u8) << 4);
     if lit_len >= 15 {
-        write_ext_len(&mut extras, lit_len - 15);
+        write_ext_len(extras, lit_len - 15);
     }
     literals.extend_from_slice(&work[anchor..]);
 
-    DEEP_SCRATCH.with(|cell| { *cell.borrow_mut() = buckets; });
     let raw_bits = off_bits.finish();
 
     let mut deep_out = Vec::with_capacity(block.len() / 2 + 64);
     deep_out.push(2); // block mode = SPLIT-LZ77 + RepeatOff + rANS8
     deep_out.push(filter as u8);
-    write_substream(&mut deep_out, &tokens);
-    write_substream(&mut deep_out, &literals);
-    write_substream(&mut deep_out, &off_codes);
-    write_substream(&mut deep_out, &extras);
+    write_substream(&mut deep_out, tokens);
+    write_substream(&mut deep_out, literals);
+    write_substream(&mut deep_out, off_codes);
+    write_substream(&mut deep_out, extras);
+    DEEP_SCRATCH.with(|cell| { *cell.borrow_mut() = Some(scratch); });
     deep_out.extend_from_slice(&(raw_bits.len() as u32).to_le_bytes());
     deep_out.extend_from_slice(&raw_bits);
 
@@ -1648,7 +1699,8 @@ fn compress_deep_block(block: &[u8]) -> Vec<u8> {
     raw_out
 }
 
-fn decompress_deep_block(src: &[u8], expected_len: usize) -> Result<Vec<u8>, String> {
+fn decompress_deep_block_into(src: &[u8], out: &mut [u8]) -> Result<(), String> {
+    let expected_len = out.len();
     if src.len() < 2 {
         return Err("truncated deep block header".into());
     }
@@ -1660,7 +1712,8 @@ fn decompress_deep_block(src: &[u8], expected_len: usize) -> Result<Vec<u8>, Str
             if body.len() != expected_len {
                 return Err("raw block length mismatch".into());
             }
-            Ok(body.to_vec())
+            out.copy_from_slice(body);
+            Ok(())
         }
         2 => {
             let max_sub = expected_len.saturating_add(64);
@@ -1679,7 +1732,6 @@ fn decompress_deep_block(src: &[u8], expected_len: usize) -> Result<Vec<u8>, Str
             }
             let mut bit_reader = BitReader::new(&body[pos..pos + bits_len]);
 
-            let mut out = vec![0u8; expected_len];
             let mut op = 0usize;
             let mut lit_i = 0usize;
             let mut off_i = 0usize;
@@ -1756,20 +1808,28 @@ fn decompress_deep_block(src: &[u8], expected_len: usize) -> Result<Vec<u8>, Str
                 if op.checked_add(mlen).is_none_or(|e| e > expected_len) {
                     return Err("split output exceeds expected length".into());
                 }
-                copy_match_fast(&mut out, op, dist, mlen);
+                copy_match_fast(out, op, dist, mlen);
                 op += mlen;
             }
             if op != expected_len {
                 return Err(format!("deep block length mismatch: got {op}, expected {expected_len}"));
             }
             match filter {
-                0 => Ok(out),
+                0 => Ok(()),
                 1 => {
-                    bcj_x86_decode(&mut out);
-                    Ok(out)
+                    bcj_x86_decode(out);
+                    Ok(())
                 }
-                2 => Ok(shuffle4_decode(&out)),
-                3 => Ok(shuffle4_delta_decode(&out)),
+                2 => {
+                    let dec = shuffle4_decode(out);
+                    out.copy_from_slice(&dec);
+                    Ok(())
+                }
+                3 => {
+                    let dec = shuffle4_delta_decode(out);
+                    out.copy_from_slice(&dec);
+                    Ok(())
+                }
                 _ => Err("unknown block filter".into()),
             }
         }
@@ -1796,7 +1856,7 @@ pub fn compress_deep(src: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Parallel multi-block `KAON-DEEP` decompressor.
+/// Parallel multi-block `KAON-DEEP` decompressor (zero-copy direct-slice parallel decode).
 pub fn decompress_deep(src: &[u8], expected_len: usize) -> Result<Vec<u8>, String> {
     if expected_len == 0 {
         return Ok(Vec::new());
@@ -1822,25 +1882,34 @@ pub fn decompress_deep(src: &[u8], expected_len: usize) -> Result<Vec<u8>, Strin
         if pos.checked_add(comp).is_none_or(|e| e > src.len()) {
             return Err("truncated deep block slice".into());
         }
+        let off = total_orig;
         total_orig = total_orig.checked_add(orig).ok_or_else(|| "deep total length overflow".to_string())?;
         if total_orig > expected_len {
             return Err("deep container exceeds expected length".into());
         }
-        descriptors.push((orig, &src[pos..pos + comp]));
+        descriptors.push((off, orig, &src[pos..pos + comp]));
         pos += comp;
     }
     if total_orig != expected_len {
         return Err("deep container total length mismatch".into());
     }
 
-    let decoded_blocks: Vec<Result<Vec<u8>, String>> = parallel_map_bounded(&descriptors, |&(orig, slice)| decompress_deep_block(slice, orig));
-
-    let mut out = Vec::with_capacity(expected_len);
-    for res in decoded_blocks {
-        out.extend_from_slice(&res?);
+    let mut out: Vec<u8> = Vec::with_capacity(expected_len);
+    #[allow(clippy::uninit_vec)]
+    unsafe {
+        out.set_len(expected_len);
     }
-    if out.len() != expected_len {
-        return Err(format!("deep output length mismatch: got {}, expected {expected_len}", out.len()));
+    let base_ptr = out.as_mut_ptr();
+    let jobs: Vec<(SendMutSlice, &[u8])> = descriptors
+        .into_iter()
+        .map(|(off, orig, slice)| (SendMutSlice(unsafe { base_ptr.add(off) }, orig), slice))
+        .collect();
+    let results: Vec<Result<(), String>> = parallel_map_bounded(&jobs, |&(dst_slice, slice)| {
+        let dst = unsafe { dst_slice.as_mut_slice() };
+        decompress_deep_block_into(slice, dst)
+    });
+    for res in results {
+        res?;
     }
     Ok(out)
 }

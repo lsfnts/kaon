@@ -2521,12 +2521,61 @@ fn split_argv(cmd: &str) -> Vec<String> {
     args
 }
 
+#[cfg(windows)]
+fn child_peak_rss_mb(child: &std::process::Child) -> u64 {
+    use std::os::windows::io::AsRawHandle;
+    #[repr(C)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn K32GetProcessMemoryInfo(
+            process: *mut std::ffi::c_void,
+            ppsmem_counters: *mut ProcessMemoryCounters,
+            cb: u32,
+        ) -> i32;
+    }
+    let mut pmc = ProcessMemoryCounters {
+        cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
+        page_fault_count: 0,
+        peak_working_set_size: 0,
+        working_set_size: 0,
+        quota_peak_paged_pool_usage: 0,
+        quota_paged_pool_usage: 0,
+        quota_peak_non_paged_pool_usage: 0,
+        quota_non_paged_pool_usage: 0,
+        pagefile_usage: 0,
+        peak_pagefile_usage: 0,
+    };
+    let ok = unsafe { K32GetProcessMemoryInfo(child.as_raw_handle(), &mut pmc, pmc.cb) };
+    if ok != 0 && pmc.peak_working_set_size > 0 {
+        ((pmc.peak_working_set_size as u64).saturating_add((1 << 20) - 1)) >> 20
+    } else {
+        0
+    }
+}
+
+#[cfg(not(windows))]
+fn child_peak_rss_mb(_child: &std::process::Child) -> u64 {
+    0
+}
+
 fn run_edge_command(
     build_dir: &str,
     edge: &Edge,
     is_console: bool,
     lithify: Option<&crate::lithify::CacheSession>,
-) -> Result<(i32, String, String, bool), String> {
+) -> Result<(i32, String, String, bool, u64), String> {
     if !edge.rspfile.is_empty() {
         let rsp_full = join(build_dir, &edge.rspfile);
         let parent = dirname(&rsp_full);
@@ -2547,7 +2596,7 @@ fn run_edge_command(
     let mut cmd = if !needs_shell(&edge.command) {
         let argv = split_argv(&edge.command);
         if argv.is_empty() {
-            return Ok((0, String::new(), String::new(), false));
+            return Ok((0, String::new(), String::new(), false, 0));
         }
         // Zero-spawn embedded Lithify compiler cache for single-TU compile edges.
         if !is_console && !edge.generator {
@@ -2556,7 +2605,7 @@ fn run_edge_command(
                     if !edge.rspfile.is_empty() && res.as_ref().is_ok_and(|(c, _, _, _)| *c == 0) {
                         let _ = fs::remove_file(join(build_dir, &edge.rspfile));
                     }
-                    return res;
+                    return res.map(|(c, o, e, hit)| (c, o, e, hit, 0));
                 }
             }
         }
@@ -2572,17 +2621,41 @@ fn run_edge_command(
     cmd.current_dir(build_dir);
     let res = if is_console {
         cmd.stdin(Stdio::inherit()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
-        let st = cmd.status().map_err(|e| format!("spawn failed: {e}"))?;
-        Ok((st.code().unwrap_or(1), String::new(), String::new(), false))
+        let mut child = cmd.spawn().map_err(|e| format!("spawn failed: {e}"))?;
+        let st = child.wait().map_err(|e| format!("wait failed: {e}"))?;
+        let rss = child_peak_rss_mb(&child);
+        Ok((st.code().unwrap_or(1), String::new(), String::new(), false, rss))
     } else {
         cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let out = cmd.output().map_err(|e| format!("spawn failed: {e}"))?;
-        let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
-        let stderr = String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n");
-        Ok((out.status.code().unwrap_or(1), stdout, stderr, false))
+        let mut child = cmd.spawn().map_err(|e| format!("spawn failed: {e}"))?;
+        let mut out_pipe = child.stdout.take();
+        let mut err_pipe = child.stderr.take();
+        let mut out_bytes = Vec::new();
+        let mut err_bytes = Vec::new();
+        std::thread::scope(|s| {
+            use std::io::Read as _;
+            let err_handle = s.spawn(|| {
+                let mut buf = Vec::new();
+                if let Some(ref mut p) = err_pipe {
+                    let _ = p.read_to_end(&mut buf);
+                }
+                buf
+            });
+            if let Some(ref mut p) = out_pipe {
+                let _ = p.read_to_end(&mut out_bytes);
+            }
+            if let Ok(b) = err_handle.join() {
+                err_bytes = b;
+            }
+        });
+        let st = child.wait().map_err(|e| format!("wait failed: {e}"))?;
+        let rss = child_peak_rss_mb(&child);
+        let stdout = String::from_utf8_lossy(&out_bytes).replace("\r\n", "\n");
+        let stderr = String::from_utf8_lossy(&err_bytes).replace("\r\n", "\n");
+        Ok((st.code().unwrap_or(1), stdout, stderr, false, rss))
     };
 
-    if !edge.rspfile.is_empty() && res.as_ref().is_ok_and(|(c, _, _, _)| *c == 0) {
+    if !edge.rspfile.is_empty() && res.as_ref().is_ok_and(|(c, _, _, _, _)| *c == 0) {
         let _ = fs::remove_file(join(build_dir, &edge.rspfile));
     }
     res
@@ -2750,7 +2823,7 @@ pub fn run_build(build_dir: &str, args: &[String]) -> Result<u8, String> {
             if !opt.dry_run {
                 let desc = if e.description.is_empty() { "Regenerating build files" } else { &e.description };
                 println!("[0/1] {desc}");
-                let (code, stdout, stderr, _) = run_edge_command(build_dir, e, true, None)?;
+                let (code, stdout, stderr, _, _) = run_edge_command(build_dir, e, true, None)?;
                 if !stdout.is_empty() {
                     print!("{stdout}");
                 }
@@ -2776,7 +2849,7 @@ pub fn run_build(build_dir: &str, args: &[String]) -> Result<u8, String> {
         let e = &graph.edges[regen_id];
         let desc = if e.description.is_empty() { "Regenerating build files" } else { &e.description };
         println!("[0/1] {desc}");
-        let (code, stdout, stderr, _) = run_edge_command(build_dir, e, true, None)?;
+        let (code, stdout, stderr, _, _) = run_edge_command(build_dir, e, true, None)?;
         if !stdout.is_empty() {
             print!("{stdout}");
         }
@@ -3225,6 +3298,7 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
         cutoff_pruned: usize,
         log: HashMap<String, LogEntry>,
         deps_db: HashMap<String, DepsEntry>,
+        peak_rss: HashMap<String, u64>,
         journal: Option<Journal>,
         traces: Vec<TraceEvent>,
         agent_failures: Vec<crate::json::Value>,
@@ -3280,6 +3354,7 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
             cutoff_pruned: 0,
             log,
             deps_db,
+            peak_rss: HashMap::new(),
             journal,
             traces: Vec::new(),
             agent_failures: Vec::new(),
@@ -3485,12 +3560,12 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
                     let restored = cas.as_ref().and_then(|(store, keys)| keys.restore(store, build_dir, edge));
                     let cas_hit = restored.is_some();
 
-                    let (code, stdout, stderr, lithify_hit) = if cas_hit {
-                        (0, String::new(), String::new(), false)
+                    let (code, stdout, stderr, lithify_hit, peak_rss_mb) = if cas_hit {
+                        (0, String::new(), String::new(), false, 0)
                     } else {
                         match run_edge_command(build_dir, edge, edge.pool == "console", lithify) {
                             Ok(r) => r,
-                            Err(e) => (1, String::new(), format!("{e}\n"), false),
+                            Err(e) => (1, String::new(), format!("{e}\n"), false, 0),
                         }
                     };
 
@@ -3636,6 +3711,11 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
                         if let Some(o) = primary {
                             st.deps_db.insert(o.clone(), found);
                         }
+                        if peak_rss_mb > 0 {
+                            for o in edge.all_outputs() {
+                                st.peak_rss.insert(o.clone(), peak_rss_mb);
+                            }
+                        }
                         st.log.extend(entries);
                         st.unlock(eid, dependents, crit_weight, locally_dirty, unchanged);
                     }
@@ -3683,8 +3763,9 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
     let mut ts_live = TimingStore::load(build_dir);
     for (out, le) in &st.log {
         let dur = le.end_ms.saturating_sub(le.start_ms);
-        if dur > 0 {
-            ts_live.record(out, dur, 0);
+        let rss = st.peak_rss.get(out).copied().unwrap_or(0);
+        if dur > 0 || rss > 0 {
+            ts_live.record(out, dur, rss);
         }
     }
     ts_live.save(build_dir);
