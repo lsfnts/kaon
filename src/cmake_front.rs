@@ -319,17 +319,14 @@ enum Node {
     If {
         branches: Vec<(Vec<Arg>, Vec<Node>)>,
         else_body: Vec<Node>,
-        line: u32,
     },
     Foreach {
         header: Vec<Arg>,
         body: Vec<Node>,
-        line: u32,
     },
     While {
         cond: Vec<Arg>,
         body: Vec<Node>,
-        line: u32,
     },
     FuncDef {
         is_macro: bool,
@@ -388,7 +385,7 @@ fn parse_until(cmds: &[RawCmd], pos: &mut usize, stops: &[&str]) -> Result<Vec<N
                         _ => unreachable!(),
                     }
                 }
-                nodes.push(Node::If { branches, else_body, line });
+                nodes.push(Node::If { branches, else_body });
             }
             "foreach" => {
                 let line = cmd.line;
@@ -399,7 +396,7 @@ fn parse_until(cmds: &[RawCmd], pos: &mut usize, stops: &[&str]) -> Result<Vec<N
                     return Err(format!("CMake syntax error at line {line}: missing `endforeach()`"));
                 }
                 *pos += 1;
-                nodes.push(Node::Foreach { header, body, line });
+                nodes.push(Node::Foreach { header, body });
             }
             "while" => {
                 let line = cmd.line;
@@ -410,7 +407,7 @@ fn parse_until(cmds: &[RawCmd], pos: &mut usize, stops: &[&str]) -> Result<Vec<N
                     return Err(format!("CMake syntax error at line {line}: missing `endwhile()`"));
                 }
                 *pos += 1;
-                nodes.push(Node::While { cond, body, line });
+                nodes.push(Node::While { cond, body });
             }
             "function" | "macro" => {
                 let is_macro = cmd.name == "macro";
@@ -468,7 +465,6 @@ struct CmakeTarget {
     alias_of: Option<String>,
     subdir: String,
     src_dir: String,
-    bin_dir: String,
     exclude_from_all: bool,
     // Direct (PRIVATE + PUBLIC)
     sources: Vec<String>,
@@ -547,7 +543,6 @@ struct CmakeEval {
     build_type: String,
     is_windows: bool,
     is_darwin: bool,
-    is_linux: bool,
     c_compiler_id: String,
     cxx_compiler_id: String,
     testing_enabled: bool,
@@ -567,7 +562,6 @@ impl CmakeEval {
 
         let is_windows = i.machine.windows();
         let is_darwin = i.machine.darwin();
-        let is_linux = i.machine.system == "linux";
 
         let mut vars = HashMap::new();
         vars.insert("CMAKE_SOURCE_DIR".into(), root_src.clone());
@@ -641,7 +635,6 @@ impl CmakeEval {
             build_type,
             is_windows,
             is_darwin,
-            is_linux,
             c_compiler_id: "Clang".into(),
             cxx_compiler_id: "Clang".into(),
             testing_enabled: false,
@@ -2126,7 +2119,6 @@ impl CmakeEval {
             alias_of: None,
             subdir: self.cur_subdir(),
             src_dir: self.cur_src_dir(),
-            bin_dir: self.cur_bin_dir(),
             exclude_from_all: false,
             sources: vec![],
             include_dirs: defaults.include_dirs,
