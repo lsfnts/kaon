@@ -384,7 +384,8 @@ pub fn test(args: &[String]) -> Result<u8, String> {
             println!("{} {} of {total_before} test(s) impacted by local changes", paint("Affected:", 36), tests.len());
         }
     }
-    tests.sort_by_key(|t| -t.priority);
+    let mut test_timings = TestTimingStore::load(&build);
+    tests.sort_by_key(|t| (-t.priority, std::cmp::Reverse(test_timings.est_ms(&t.name))));
     if list {
         for t in &tests {
             let s = t.suites.iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join(", ");
@@ -476,6 +477,13 @@ pub fn test(args: &[String]) -> Result<u8, String> {
     let [ok, fail, skip, timeout] = counts.into_inner().unwrap();
     let failed = failed.into_inner().unwrap();
     let mut records = records.into_inner().unwrap();
+    for (name, outcome, _, secs, _) in &records {
+        if *outcome != Outcome::Skip {
+            let ms = (*secs * 1000.0).round().max(1.0) as u64;
+            test_timings.record(name, ms);
+        }
+    }
+    test_timings.save(&build);
 
     if let Some(jp) = &junit_path {
         use std::fmt::Write as _;
@@ -872,5 +880,86 @@ pub fn watch(args: &[String]) -> Result<u8, String> {
             }
             let _ = test(&targs);
         }
+    }
+}
+
+/// Persistent EWMA per-test duration store (`<build>/.kaon/test_timings.txt`) used for
+/// Longest-Processing-Time (LPT) parallel test scheduling so the slowest tests launch first.
+#[derive(Clone, Debug, Default)]
+pub struct TestTimingStore {
+    pub entries: std::collections::HashMap<String, u64>,
+}
+
+impl TestTimingStore {
+    pub fn load(build_dir: &str) -> Self {
+        let path = join(&join(build_dir, ".kaon"), "test_timings.txt");
+        let mut entries = std::collections::HashMap::new();
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            for line in text.lines() {
+                if let Some((name, ms_s)) = line.split_once('\t') {
+                    if let Ok(ms) = ms_s.parse::<u64>() {
+                        entries.insert(name.to_string(), ms);
+                    }
+                }
+            }
+        }
+        Self { entries }
+    }
+
+    #[inline]
+    pub fn est_ms(&self, name: &str) -> u64 {
+        self.entries.get(name).copied().unwrap_or(0)
+    }
+
+    pub fn record(&mut self, name: &str, duration_ms: u64) {
+        let cur = self.entries.entry(name.to_string()).or_insert(0);
+        *cur = if *cur == 0 { duration_ms } else { (*cur * 3 + duration_ms) / 4 };
+    }
+
+    pub fn save(&self, build_dir: &str) {
+        let dir = join(build_dir, ".kaon");
+        let _ = mkdir(&dir);
+        let path = join(&dir, "test_timings.txt");
+        let mut rows: Vec<(&String, &u64)> = self.entries.iter().collect();
+        rows.sort_by(|a, b| a.0.cmp(b.0));
+        let body: String = rows.into_iter().map(|(k, v)| format!("{k}\t{v}\n")).collect();
+        let _ = std::fs::write(&path, body);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_timing_store_ewma_persistence_and_lpt_ordering() {
+        let dir = normalize(&slashes(&format!(
+            "{}/kaon_runner_lpt_{}",
+            std::env::temp_dir().display(),
+            std::process::id()
+        )));
+        let _ = std::fs::remove_dir_all(&dir);
+        mkdir(&dir).unwrap();
+
+        let mut store = TestTimingStore::default();
+        store.record("fast_unit", 20);
+        store.record("slow_integration", 4000);
+        store.record("slow_integration", 2000); // EWMA: (4000*3 + 2000)/4 = 3500
+        assert_eq!(store.est_ms("slow_integration"), 3500);
+        store.save(&dir);
+
+        let loaded = TestTimingStore::load(&dir);
+        assert_eq!(loaded.est_ms("fast_unit"), 20);
+        assert_eq!(loaded.est_ms("slow_integration"), 3500);
+        assert_eq!(loaded.est_ms("unseen"), 0);
+
+        let mut names = vec![("fast_unit", 0i64), ("unseen", 0), ("slow_integration", 0), ("high_prio", 10)];
+        names.sort_by_key(|(n, prio)| (-*prio, std::cmp::Reverse(loaded.est_ms(n))));
+        assert_eq!(names[0].0, "high_prio");
+        assert_eq!(names[1].0, "slow_integration");
+        assert_eq!(names[2].0, "fast_unit");
+        assert_eq!(names[3].0, "unseen");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

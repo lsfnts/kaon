@@ -1427,6 +1427,80 @@ impl<'a> LogSource<'a> {
     }
 }
 
+/// Returns true when `.kaon_log` bytes are non-v6, truncated/corrupt, or have a trailing journal
+/// exceeding the compaction threshold (>64 KiB, or >4 KiB and >15% of total file size).
+pub fn klog_needs_compaction(data: &[u8]) -> bool {
+    if data.len() < 8 || &data[0..4] != LOG_MAGIC {
+        return true;
+    }
+    let mut r = BinReader { data, pos: 4 };
+    if r.u32() != Some(LOG_VERSION) {
+        return true;
+    }
+    let Some(count) = r.varu32().map(|v| v as usize) else { return true };
+    if count > r.remaining() / 41 {
+        return true;
+    }
+    for _ in 0..count {
+        if read_log_entry_slice(&mut r).is_none() {
+            return true;
+        }
+    }
+    let base_end = r.pos;
+    while r.pos < data.len() {
+        match r.u8() {
+            Some(LOG_JOURNAL_STARTED) => {
+                if r.vstr_slice().is_none() {
+                    return true;
+                }
+            }
+            Some(LOG_JOURNAL_FINISHED) => {
+                if read_log_entry_slice(&mut r).is_none() {
+                    return true;
+                }
+            }
+            _ => return true,
+        }
+    }
+    let tail = data.len().saturating_sub(base_end);
+    tail > 64 * 1024 || (tail > 4096 && tail * 100 > data.len() * 15)
+}
+
+/// Returns true when `.kaon_deps` bytes are non-v4, truncated/corrupt, or have a trailing journal
+/// exceeding the compaction threshold (>128 KiB, or >4 KiB and >15% of total file size).
+pub fn kdep_needs_compaction(data: &[u8]) -> bool {
+    if data.len() < 8 || &data[0..4] != DEPS_MAGIC {
+        return true;
+    }
+    let mut r = BinReader { data, pos: 4 };
+    if r.u32() != Some(DEPS_VERSION) {
+        return true;
+    }
+    let Some(table_len) = r.varu32().map(|v| v as usize) else { return true };
+    if table_len > r.remaining() {
+        return true;
+    }
+    for _ in 0..table_len {
+        if r.vstr_slice().is_none() {
+            return true;
+        }
+    }
+    let Some(rec_count) = r.varu32().map(|v| v as usize) else { return true };
+    for _ in 0..rec_count {
+        if skip_kdep_v4_record(&mut r).is_none() {
+            return true;
+        }
+    }
+    let base_end = r.pos;
+    while r.pos < data.len() {
+        if r.u8() != Some(DEPS_JOURNAL_TAG) || read_deps(&mut r).is_none() {
+            return true;
+        }
+    }
+    let tail = data.len().saturating_sub(base_end);
+    tail > 128 * 1024 || (tail > 4096 && tail * 100 > data.len() * 15)
+}
+
 /// Adds to `.kaon_log` and `.kaon_deps` while building, so that an interrupted build keeps what it finished.
 struct Journal {
     log: fs::File,
@@ -1434,14 +1508,23 @@ struct Journal {
 }
 
 impl Journal {
-    /// Both files are written anew first: the end of what an interrupted build wrote may be cut off.
+    /// Opens `.kaon_log` and `.kaon_deps` in append mode, compacting only when an existing file is
+    /// missing, legacy/corrupt, or has a trailing journal above the compaction threshold.
     fn open(
         build_dir: &str,
         log: &HashMap<String, LogEntry>,
         deps: &HashMap<String, DepsEntry>,
     ) -> Result<Self, String> {
-        save_deps_db(build_dir, deps)?;
-        save_build_log(build_dir, log)?;
+        let deps_path = join(build_dir, ".kaon_deps");
+        let compact_deps = fs::read(&deps_path).map(|b| kdep_needs_compaction(&b)).unwrap_or(true);
+        if compact_deps {
+            save_deps_db(build_dir, deps)?;
+        }
+        let log_path = join(build_dir, ".kaon_log");
+        let compact_log = fs::read(&log_path).map(|b| klog_needs_compaction(&b)).unwrap_or(true);
+        if compact_log {
+            save_build_log(build_dir, log)?;
+        }
         let open = |name: &str| {
             let path = join(build_dir, name);
             fs::File::options().append(true).open(&path).map_err(|e| format!("can't write {path}: {e}"))
@@ -1869,6 +1952,51 @@ pub fn deps_any_hit(raw_deps: &[u8], out_keys: &[&str], mut pred: impl FnMut(&st
         .iter()
         .map(|k| owned.get(*k).is_some_and(|e| e.deps.iter().any(|h| pred(h))))
         .collect()
+}
+
+#[inline]
+fn is_c_header_path(p: &str) -> bool {
+    let ext = p.rsplit('.').next().unwrap_or("");
+    matches!(ext, "h" | "H" | "hh" | "hpp" | "HPP" | "hxx" | "HXX" | "inl" | "tpp")
+}
+
+/// Computes per-header fan-in count and compile-cost-weighted impact `(header, fan_in, weighted_ms)`
+/// from `.kaon_deps` raw bytes (zero-copy `KdepView` fast path) and `TimingStore`, sorted descending.
+pub fn header_fan_in_from_deps(raw_deps: &[u8], timings: &TimingStore) -> Vec<(String, usize, u64)> {
+    let mut stats: HashMap<String, (usize, u64)> = HashMap::new();
+    if let Some(view) = decode_deps_db_view(raw_deps) {
+        let mut by_id: Vec<(usize, u64)> = vec![(0, 0); view.table.len()];
+        for (&out, rec) in &view.records {
+            let ms = timings.entries.get(out).map(|t| t.duration_ms.max(1)).unwrap_or(10);
+            for &hid in &rec.dep_ids {
+                let idx = hid as usize;
+                if idx < by_id.len() {
+                    by_id[idx].0 += 1;
+                    by_id[idx].1 = by_id[idx].1.saturating_add(ms);
+                }
+            }
+        }
+        for (idx, (cnt, ms)) in by_id.into_iter().enumerate() {
+            if cnt > 0 && is_c_header_path(view.table[idx]) {
+                stats.insert(view.table[idx].to_string(), (cnt, ms));
+            }
+        }
+    } else {
+        let owned = decode_deps_db_bytes(raw_deps);
+        for (out, entry) in &owned {
+            let ms = timings.entries.get(out).map(|t| t.duration_ms.max(1)).unwrap_or(10);
+            for dep in &entry.deps {
+                if is_c_header_path(dep) {
+                    let s = stats.entry(dep.clone()).or_insert((0, 0));
+                    s.0 += 1;
+                    s.1 = s.1.saturating_add(ms);
+                }
+            }
+        }
+    }
+    let mut out: Vec<(String, usize, u64)> = stats.into_iter().map(|(h, (c, ms))| (h, c, ms)).collect();
+    out.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1)).then_with(|| a.0.cmp(&b.0)));
+    out
 }
 
 fn put_deps(buf: &mut Vec<u8>, out: &str, e: &DepsEntry) {
@@ -3052,6 +3180,36 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
         Some(crate::lithify::CacheSession::new(None))
     };
 
+    /// Estimates peak RSS (MiB) for an edge from historical `TimingStore` telemetry,
+    /// falling back to a conservative default only for known memory-heavy link/rustc steps.
+    fn edge_est_rss_mb(edge: &Edge, timings: &TimingStore) -> u64 {
+        let recorded = edge
+            .outputs
+            .iter()
+            .filter_map(|o| timings.entries.get(o).map(|t| t.peak_rss_mb))
+            .max()
+            .unwrap_or(0);
+        if recorded > 0 {
+            return recorded;
+        }
+        let r = edge.rule.as_str();
+        let c = edge.command.as_str();
+        if r.contains("LINK") || r.contains("link") || c.contains("lld") || c.contains("link.exe") || c.contains("rustc") {
+            256
+        } else {
+            0
+        }
+    }
+
+    let edge_rss: Vec<u64> = graph.edges.iter().map(|e| edge_est_rss_mb(e, &timing_store)).collect();
+    let rss_budget_mb: Option<u64> = available_memory_mb().map(|avail| {
+        if let Some(min_free) = opt.mem_limit_mb {
+            avail.saturating_sub(min_free).max(512)
+        } else {
+            (avail.saturating_mul(85) / 100).max(512)
+        }
+    });
+
     struct Shared {
         ready: BinaryHeap<ReadyItem>,
         in_deg: HashMap<usize, usize>,
@@ -3059,6 +3217,7 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
         skipped_by_cutoff: HashSet<usize>,
         active_pools: HashMap<String, usize>,
         running: usize,
+        reserved_rss_mb: u64,
         completed: usize,
         failures: usize,
         cas_hits: usize,
@@ -3113,6 +3272,7 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
             skipped_by_cutoff: HashSet::new(),
             active_pools: HashMap::new(),
             running: 0,
+            reserved_rss_mb: 0,
             completed: 0,
             failures: 0,
             cas_hits: 0,
@@ -3140,6 +3300,7 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
             let dependents = &dependents;
             let crit_weight = &crit_weight;
             let locally_dirty = &locally_dirty;
+            let edge_rss = &edge_rss;
             let cas = &cas;
             let lithify = lithify.as_ref();
             let progress = &progress;
@@ -3173,10 +3334,17 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
                                     }
                                 }
                             }
-                            // Pop first item whose pool has capacity.
+                            // Pop first item whose pool AND RAM budget have capacity (always admit when running == 0).
                             let mut deferred = Vec::new();
                             let mut found = None;
                             while let Some(item) = st.ready.pop() {
+                                let er = edge_rss[item.edge_id];
+                                if let Some(budget) = rss_budget_mb {
+                                    if st.running > 0 && er > 0 && st.reserved_rss_mb.saturating_add(er) > budget {
+                                        deferred.push(item);
+                                        continue;
+                                    }
+                                }
                                 let pool = &graph.edges[item.edge_id].pool;
                                 if !pool.is_empty() {
                                     let cap = graph.pools.get(pool).copied().unwrap_or(1);
@@ -3187,6 +3355,7 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
                                     }
                                     *st.active_pools.entry(pool.clone()).or_insert(0) += 1;
                                 }
+                                st.reserved_rss_mb = st.reserved_rss_mb.saturating_add(er);
                                 found = Some(item.edge_id);
                                 break;
                             }
@@ -3210,6 +3379,7 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
                     if edge.is_phony() {
                         let mut st = lock.lock().unwrap();
                         st.running -= 1;
+                        st.reserved_rss_mb = st.reserved_rss_mb.saturating_sub(edge_rss[eid]);
                         if !edge.pool.is_empty() {
                             if let Some(c) = st.active_pools.get_mut(&edge.pool) {
                                 *c = c.saturating_sub(1);
@@ -3253,6 +3423,7 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
                                 let _ = j.finished(&entries, None);
                             }
                             st.running -= 1;
+                            st.reserved_rss_mb = st.reserved_rss_mb.saturating_sub(edge_rss[eid]);
                             st.completed += 1;
                             st.cutoff_pruned += 1;
                             if !edge.pool.is_empty() {
@@ -3386,6 +3557,7 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
 
                     let mut st = lock.lock().unwrap();
                     st.running -= 1;
+                    st.reserved_rss_mb = st.reserved_rss_mb.saturating_sub(edge_rss[eid]);
                     st.completed += 1;
                     if cas_hit {
                         st.cas_hits += 1;
@@ -3516,8 +3688,12 @@ fn execute_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Resu
         }
     }
     ts_live.save(build_dir);
-    let _ = save_build_log(build_dir, &st.log);
-    let _ = save_deps_db(build_dir, &st.deps_db);
+    if fs::read(join(build_dir, ".kaon_log")).map(|b| klog_needs_compaction(&b)).unwrap_or(true) {
+        let _ = save_build_log(build_dir, &st.log);
+    }
+    if fs::read(join(build_dir, ".kaon_deps")).map(|b| kdep_needs_compaction(&b)).unwrap_or(true) {
+        let _ = save_deps_db(build_dir, &st.deps_db);
+    }
     if let Some(ref trace_path) = opt.trace_file {
         write_perfetto_trace(trace_path, &st.traces)?;
     }
@@ -4667,5 +4843,63 @@ default obj/a.o
 
         let count = parse_build_str_bench(text).expect("parse_build_str_bench");
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn smart_journal_compaction_thresholds_and_header_fan_in() {
+        // 1. Clean KLOG v6 with many entries + 1 tiny appended journal record should NOT trigger compaction.
+        let mut log = HashMap::new();
+        for i in 0..200usize {
+            log.insert(
+                format!("obj/mod_{}/u_{i:04}.o", i / 20),
+                LogEntry { start_ms: i as u64, end_ms: (i as u64) + 50, mtime_ns: 1000 + i as u64, cmd_hash: i as u64, content_hash: 0 },
+            );
+        }
+        let mut klog = encode_build_log_v6(&log);
+        assert!(!klog_needs_compaction(&klog));
+        klog.push(LOG_JOURNAL_FINISHED);
+        put_log_entry(
+            &mut klog,
+            "obj/mod_0/u_0000.o",
+            &LogEntry { start_ms: 1, end_ms: 2, mtime_ns: 9999, cmd_hash: 7, content_hash: 0 },
+        );
+        assert!(!klog_needs_compaction(&klog), "small incremental journal tail should not force compaction");
+        // Truncated tail MUST trigger compaction.
+        klog.push(LOG_JOURNAL_FINISHED);
+        klog.push(0x05);
+        assert!(klog_needs_compaction(&klog), "truncated journal tail must trigger compaction");
+
+        // 2. Clean KDEP v4 + small journal tail vs truncated tail + zero-copy header fan-in.
+        let mut db = HashMap::new();
+        for i in 0..80usize {
+            db.insert(
+                format!("obj/u_{i:03}.o"),
+                DepsEntry {
+                    mtime_ns: 500 + i as u64,
+                    deps: vec!["inc/core.hpp".into(), "inc/math.hpp".into(), format!("inc/u_{i:03}.hpp")],
+                    env: Vec::new(),
+                    shadows: Vec::new(),
+                },
+            );
+        }
+        let mut kdep = encode_deps_db_v4(&db);
+        assert!(!kdep_needs_compaction(&kdep));
+
+        let mut timings = TimingStore::default();
+        timings.record("obj/u_000.o", 1000, 512);
+        let fan = header_fan_in_from_deps(&kdep, &timings);
+        assert_eq!(fan[0].0, "inc/core.hpp");
+        assert_eq!(fan[0].1, 80);
+        assert_eq!(fan[0].2, 1000 + 79 * 10);
+
+        kdep.push(DEPS_JOURNAL_TAG);
+        put_deps(
+            &mut kdep,
+            "obj/u_000.o",
+            &DepsEntry { mtime_ns: 999, deps: vec!["inc/core.hpp".into()], env: Vec::new(), shadows: Vec::new() },
+        );
+        assert!(!kdep_needs_compaction(&kdep), "single incremental KDEP journal record should not force compaction");
+        kdep.push(DEPS_JOURNAL_TAG);
+        assert!(kdep_needs_compaction(&kdep), "truncated KDEP journal must trigger compaction");
     }
 }

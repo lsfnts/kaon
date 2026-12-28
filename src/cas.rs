@@ -1849,10 +1849,96 @@ pub fn decompress_deep(src: &[u8], expected_len: usize) -> Result<Vec<u8>, Strin
 // KCAS v3 Container Encoding / Decoding
 // ---------------------------------------------------------------------------
 
+/// Returns true for file extensions whose payloads are already compressed/encrypted.
+#[inline]
+pub fn is_already_compressed_ext(path: &str) -> bool {
+    let Some(ext) = path.rsplit('.').next() else { return false };
+    let mut buf = [0u8; 8];
+    if ext.len() > buf.len() {
+        return false;
+    }
+    for (i, &b) in ext.as_bytes().iter().enumerate() {
+        buf[i] = b.to_ascii_lowercase();
+    }
+    matches!(
+        &buf[..ext.len()],
+        b"png"
+            | b"jpg"
+            | b"jpeg"
+            | b"webp"
+            | b"avif"
+            | b"jxl"
+            | b"zip"
+            | b"gz"
+            | b"zst"
+            | b"xz"
+            | b"bz2"
+            | b"lz4"
+            | b"br"
+            | b"7z"
+            | b"rar"
+            | b"mp4"
+            | b"mkv"
+            | b"webm"
+            | b"mp3"
+            | b"ogg"
+            | b"opus"
+            | b"flac"
+            | b"aac"
+            | b"woff"
+            | b"woff2"
+            | b"ktx2"
+            | b"dds"
+            | b"pdf"
+            | b"jar"
+            | b"apk"
+            | b"tgz"
+    )
+}
+
+/// Fast zero-alloc 2 KiB sampled byte-distribution check to detect already-compressed /
+/// high-entropy blobs and bypass LZ/rANS compression immediately.
+#[inline]
+pub fn is_incompressible_sample(raw: &[u8]) -> bool {
+    if raw.len() < 1024 {
+        return false;
+    }
+    let mut hist = [0u16; 256];
+    let sample_len = if raw.len() <= 2048 {
+        for &b in raw {
+            hist[b as usize] += 1;
+        }
+        raw.len()
+    } else {
+        for &b in &raw[..1024] {
+            hist[b as usize] += 1;
+        }
+        let mid = raw.len() / 2;
+        for &b in &raw[mid..mid + 1024] {
+            hist[b as usize] += 1;
+        }
+        2048
+    };
+    let mut unique = 0usize;
+    let mut max_cnt = 0usize;
+    for &c in &hist {
+        if c > 0 {
+            unique += 1;
+            if (c as usize) > max_cnt {
+                max_cnt = c as usize;
+            }
+        }
+    }
+    unique >= 245 && max_cnt * 2048 < 24 * sample_len
+}
+
 /// Encodes a payload into a checksummed `KCAS` v3 container using the selected `CompressionProfile`.
 pub fn encode_kcas_profile(raw: &[u8], profile: CompressionProfile) -> Vec<u8> {
     let checksum = khash64(raw);
-    let (codec, body) = if raw.len() < 64 || profile == CompressionProfile::Off {
+    let (codec, body) = if raw.len() < 64
+        || profile == CompressionProfile::Off
+        || (profile == CompressionProfile::Auto && is_incompressible_sample(raw))
+    {
         (CODEC_RAW, Vec::new())
     } else {
         let use_deep = match profile {
@@ -2024,11 +2110,13 @@ impl CasStore {
             raw.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
             raw.extend_from_slice(bytes);
         }
-        if self.compress && raw.len() >= FASTCDC_MAX {
+        let all_compressed = !files.is_empty() && files.iter().all(|(rel, _)| is_already_compressed_ext(rel));
+        let use_compress = self.compress && !all_compressed;
+        if use_compress && raw.len() >= FASTCDC_MAX {
             let _ = self.put_chunked(key, &raw)?;
             return Ok(());
         }
-        let encoded = encode_kcas(&raw, self.compress);
+        let encoded = encode_kcas(&raw, use_compress);
         let dst = self.blob_path(key);
         let parent = dirname(&dst);
         if !parent.is_empty() {
@@ -2506,5 +2594,36 @@ mod tests {
         // Pool must remain usable and deadlock-free after a panic.
         let out = parallel_map_bounded(&items, |&x| x + 1);
         assert_eq!(out, (1..=16).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn adaptive_kcas_bypasses_incompressible_and_compressed_exts() {
+        assert!(is_already_compressed_ext("assets/hero.PNG"));
+        assert!(is_already_compressed_ext("archive.tar.zst"));
+        assert!(!is_already_compressed_ext("obj/main.o"));
+        assert!(!is_already_compressed_ext("src/lib.cpp"));
+
+        // Deterministic PRNG high-entropy payload should bypass compression under Auto -> CODEC_RAW.
+        let mut prng = vec![0u8; 32 * 1024];
+        let mut s: u64 = 0x9e37_79b9_7f4a_7c15;
+        for b in &mut prng {
+            s ^= s >> 12;
+            s ^= s << 25;
+            s ^= s >> 27;
+            *b = (s.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 56) as u8;
+        }
+        assert!(is_incompressible_sample(&prng));
+        let enc = encode_kcas_profile(&prng, CompressionProfile::Auto);
+        let codec = u32::from_le_bytes(enc[8..12].try_into().unwrap()) & CODEC_MASK;
+        assert_eq!(codec, CODEC_RAW, "high-entropy payload should bypass compression under Auto");
+        assert_eq!(decode_kcas(&enc).unwrap(), prng);
+
+        // Highly compressible text payload should NOT be flagged incompressible.
+        let text = b"struct Transform { double x, y, z, w; };\n".repeat(1024);
+        assert!(!is_incompressible_sample(&text));
+        let enc_t = encode_kcas_profile(&text, CompressionProfile::Auto);
+        let codec_t = u32::from_le_bytes(enc_t[8..12].try_into().unwrap()) & CODEC_MASK;
+        assert_eq!(codec_t, CODEC_DEEP);
+        assert_eq!(decode_kcas(&enc_t).unwrap(), text);
     }
 }

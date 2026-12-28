@@ -89,6 +89,7 @@ Build graph & diagnostics:
   kaon introspect [-C BUILD_FOLDER] [--targets|--buildoptions|--tests|--benchmarks|--projectinfo|--dependencies|--compilers|--buildsystem-files|--all]
   kaon graph [-C BUILD_FOLDER] [--format dot|mermaid|json] [--target NAME]
   kaon analyze [-C BUILD_FOLDER] [--json]
+  kaon optimize [-C BUILD_FOLDER] [--json] [--apply]
   kaon diff BUILD_A BUILD_B [--json]
   kaon doctor [-C BUILD_FOLDER] [--strict] [--hygiene] [--repro] [--json]
 
@@ -233,7 +234,7 @@ fn maybe_inject_json(args: &mut Vec<String>) {
         return;
     }
     let auto_json = match args.first().map(String::as_str) {
-        Some("bench" | "analyze" | "doctor" | "diff" | "index" | "query" | "lint" | "command" | "scan") => true,
+        Some("bench" | "analyze" | "doctor" | "diff" | "index" | "query" | "lint" | "command" | "scan" | "optimize") => true,
         Some("cache") => args.get(1).map(String::as_str) == Some("stats"),
         Some("toolchain") => args.get(1).map(String::as_str) == Some("info"),
         _ => false,
@@ -305,6 +306,7 @@ fn command(args: &[String]) -> Result<u8, String> {
         Some("command") => ide_cli::command_cmd(&args[1..]),
         Some("scan") => ide_cli::scan_cmd(&args[1..]),
         Some("bench") => ide_cli::bench_cmd(&args[1..]),
+        Some("optimize") => ide_cli::optimize_cmd(&args[1..]),
         Some("toolchain") => xclang::toolchain_cmd(&args[1..]),
         Some("profiles") => profile::list(&args[1..]),
         Some("regenerate") if args.len() == 2 => {

@@ -1732,9 +1732,321 @@ pub fn bench_cmd(args: &[String]) -> Result<u8, String> {
     Ok(0)
 }
 
+fn is_c_cpp_source(p: &str) -> bool {
+    let ext = p.rsplit('.').next().unwrap_or("");
+    matches!(ext, "c" | "cc" | "cpp" | "cxx" | "C" | "mm")
+}
+
+/// Collects dirty & recently-churned file paths (normalized + basenames) from git when available.
+fn collect_git_churn_paths(src_dir: &str) -> std::collections::HashSet<String> {
+    let mut churn = std::collections::HashSet::new();
+    let mut record = |raw_path: &str| {
+        let norm = normalize(&slashes(raw_path.trim()));
+        if !norm.is_empty() {
+            churn.insert(norm.clone());
+            churn.insert(crate::util::basename(&norm).to_string());
+        }
+    };
+    if let Ok(out) = std::process::Command::new("git").args(["-C", src_dir, "status", "--porcelain"]).output() {
+        if out.status.success() {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                if line.len() > 3 {
+                    let p = line[3..].trim();
+                    let p = p.rsplit(" -> ").next().unwrap_or(p);
+                    record(p);
+                }
+            }
+        }
+    }
+    if let Ok(out) = std::process::Command::new("git")
+        .args(["-C", src_dir, "log", "-n", "20", "--name-only", "--pretty=format:"])
+        .output()
+    {
+        if out.status.success() {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                if !line.trim().is_empty() {
+                    record(line);
+                }
+            }
+        }
+    }
+    churn
+}
+
+/// `kaon optimize [-C BUILD_FOLDER | BUILD_FOLDER] [--json] [--apply] [--pch-limit N] [--unity-limit N]`
+/// Closed-loop build optimizer: analyzes historical CPM timings, RSS peaks, zero-copy `.kaon_deps`
+/// header fan-in, and git churn to recommend/generate Auto-PCH headers and cold-TU unity batches.
+pub fn optimize_cmd(args: &[String]) -> Result<u8, String> {
+    let mut build = String::new();
+    let mut as_json = crate::is_agent_mode();
+    let mut apply = false;
+    let mut pch_limit: usize = 12;
+    let mut unity_limit: usize = 16;
+    let mut i = 0usize;
+    while i < args.len() {
+        if let Some(v) = crate::value_of(args, &mut i, "-C")? {
+            build = absolute(&v);
+        } else if let Some(v) = crate::value_of(args, &mut i, "--pch-limit")? {
+            pch_limit = v.parse().map_err(|_| format!("optimize: invalid --pch-limit {v}"))?;
+        } else if let Some(v) = crate::value_of(args, &mut i, "--unity-limit")? {
+            unity_limit = v.parse().map_err(|_| format!("optimize: invalid --unity-limit {v}"))?;
+        } else {
+            match args[i].as_str() {
+                "--json" => as_json = true,
+                "--apply" => apply = true,
+                "--help" | "-h" => {
+                    println!("usage: kaon optimize [-C BUILD_FOLDER] [--json] [--apply] [--pch-limit N] [--unity-limit N]");
+                    return Ok(0);
+                }
+                a if a.starts_with('-') => return Err(format!("optimize: unknown option {a}")),
+                a if build.is_empty() => build = absolute(a),
+                a => return Err(format!("optimize: unexpected argument {a}")),
+            }
+        }
+        i += 1;
+    }
+    if build.is_empty() {
+        build = absolute(".");
+    }
+
+    let build_file = ["build.shuriken", "build.ninja"]
+        .iter()
+        .copied()
+        .find(|f| crate::util::is_file(&join(&build, f)))
+        .ok_or_else(|| format!("optimize: no build.shuriken or build.ninja found in {build}"))?;
+
+    let graph = crate::exec::load_graph_snapshot(&build, build_file)
+        .map(Ok)
+        .unwrap_or_else(|| crate::exec::parse_build_file(&build, build_file))?;
+    let timings = crate::exec::TimingStore::load(&build);
+    let cpm = graph.compute_critical_path(&timings);
+    let raw_deps = crate::exec::load_deps_raw(&build);
+    let header_fan = crate::exec::header_fan_in_from_deps(&raw_deps, &timings);
+
+    let src_dir = crate::State::load(&build).map(|s| s.src).unwrap_or_else(|_| build.clone());
+    let churn = collect_git_churn_paths(&src_dir);
+    let is_churned = |p: &str| {
+        let norm = normalize(&slashes(p));
+        churn.contains(&norm) || churn.contains(crate::util::basename(&norm))
+    };
+
+    // 1. Critical-path bottlenecks (top 10 slowest zero-slack edges)
+    let mut bottlenecks: Vec<(&str, u64, u64)> = cpm
+        .critical_chain
+        .iter()
+        .map(|n| {
+            let rss = timings.entries.get(&n.output).map(|t| t.peak_rss_mb).unwrap_or(0);
+            (n.output.as_str(), n.duration_ms, rss)
+        })
+        .collect();
+    bottlenecks.sort_by(|a, b| b.1.cmp(&a.1));
+    bottlenecks.truncate(10);
+
+    // 2. High-RSS targets (>= 256 MiB measured)
+    let mut high_rss: Vec<(&str, u64, u64)> = timings
+        .entries
+        .iter()
+        .filter(|(_, t)| t.peak_rss_mb >= 256)
+        .map(|(k, t)| (k.as_str(), t.peak_rss_mb, t.duration_ms))
+        .collect();
+    high_rss.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+    high_rss.truncate(10);
+
+    // 3. Auto-PCH candidates: high fan-in (>= 3) stable C/C++ headers
+    let pch_candidates: Vec<(String, usize, u64)> = header_fan
+        .into_iter()
+        .filter(|(h, fan, _)| *fan >= 3 && !is_churned(h))
+        .take(pch_limit)
+        .collect();
+
+    // 4. Selective cold-TU unity candidates: non-critical (slack > 0), non-churned C/C++ TUs
+    let slack_floor = cpm.makespan_ms / 5;
+    let mut cold_tus: Vec<(String, String, u64, u64)> = Vec::new();
+    for (idx, node) in cpm.nodes.iter().enumerate() {
+        if node.slack_ms == 0 || node.slack_ms < slack_floor {
+            continue;
+        }
+        let Some(edge) = graph.edges.get(idx) else { continue };
+        let Some(src) = edge.inputs.first().filter(|p| is_c_cpp_source(p)) else { continue };
+        if is_churned(src) {
+            continue;
+        }
+        cold_tus.push((src.clone(), node.output.clone(), node.duration_ms, node.slack_ms));
+    }
+    cold_tus.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| b.2.cmp(&a.2)).then_with(|| a.0.cmp(&b.0)));
+    cold_tus.truncate(unity_limit);
+
+    let mut applied_files: Vec<String> = Vec::new();
+    let report_json = json!({
+        "kaon": "optimize",
+        "build_dir": build,
+        "total_edges": cpm.total_edges as i64,
+        "makespan_ms": cpm.makespan_ms as i64,
+        "total_cpu_ms": cpm.total_cpu_ms as i64,
+        "max_parallelism": (cpm.max_parallelism * 100.0).round() / 100.0,
+        "critical_path_bottlenecks": bottlenecks.iter().map(|(o, ms, rss)| json!({
+            "output": *o,
+            "duration_ms": *ms as i64,
+            "peak_rss_mb": *rss as i64,
+        })).collect::<Vec<_>>(),
+        "high_rss_targets": high_rss.iter().map(|(o, rss, ms)| json!({
+            "output": *o,
+            "peak_rss_mb": *rss as i64,
+            "duration_ms": *ms as i64,
+        })).collect::<Vec<_>>(),
+        "auto_pch_candidates": pch_candidates.iter().map(|(h, fan, wms)| json!({
+            "header": h,
+            "fan_in": *fan as i64,
+            "weighted_ms": *wms as i64,
+        })).collect::<Vec<_>>(),
+        "cold_unity_candidates": cold_tus.iter().map(|(s, o, ms, slack)| json!({
+            "source": s,
+            "output": o,
+            "duration_ms": *ms as i64,
+            "slack_ms": *slack as i64,
+        })).collect::<Vec<_>>(),
+    });
+
+    if apply {
+        let kaon_dir = join(&build, ".kaon");
+        mkdir(&kaon_dir)?;
+        if !pch_candidates.is_empty() {
+            let pch_path = join(&kaon_dir, "auto_pch.h");
+            let mut pch = String::from("// Auto-generated by `kaon optimize --apply` — high-fan-in stable headers\n#pragma once\n");
+            for (h, fan, _) in &pch_candidates {
+                pch.push_str(&format!("#include \"{h}\" // fan-in: {fan}\n"));
+            }
+            fs::write(&pch_path, pch).map_err(|e| format!("can't write {pch_path}: {e}"))?;
+            applied_files.push(pch_path);
+        }
+        let plan_path = join(&kaon_dir, "optimize_plan.json");
+        fs::write(&plan_path, format!("{report_json:#}\n")).map_err(|e| format!("can't write {plan_path}: {e}"))?;
+        applied_files.push(plan_path);
+    }
+
+    if as_json {
+        let mut out = report_json;
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("applied".into(), json!(apply));
+            obj.insert("applied_files".into(), json!(applied_files));
+        }
+        println!("{out:#}");
+    } else {
+        println!(
+            "{} {} edges | makespan {} ms | CPU {} ms | max parallelism {:.2}x",
+            paint("OPTIMIZE:", 36),
+            cpm.total_edges,
+            cpm.makespan_ms,
+            cpm.total_cpu_ms,
+            cpm.max_parallelism
+        );
+        if !bottlenecks.is_empty() {
+            println!("  Critical-path bottlenecks:");
+            for (o, ms, rss) in bottlenecks.iter().take(5) {
+                if *rss > 0 {
+                    println!("    {ms:>6} ms  ({rss} MiB)  {o}");
+                } else {
+                    println!("    {ms:>6} ms  {o}");
+                }
+            }
+        }
+        if !high_rss.is_empty() {
+            println!("  High-RSS targets (RAM-aware scheduler active):");
+            for (o, rss, ms) in high_rss.iter().take(5) {
+                println!("    {rss:>5} MiB  ({ms} ms)  {o}");
+            }
+        }
+        if !pch_candidates.is_empty() {
+            println!("  Auto-PCH candidates ({} stable high-fan-in headers):", pch_candidates.len());
+            for (h, fan, wms) in pch_candidates.iter().take(8) {
+                println!("    fan-in {fan:>4}  ({wms} ms impact)  {h}");
+            }
+        }
+        if !cold_tus.is_empty() {
+            println!("  Cold-TU unity batch candidates ({} high-slack TUs):", cold_tus.len());
+            for (s, _, ms, slack) in cold_tus.iter().take(8) {
+                println!("    slack {slack:>6} ms  ({ms} ms)  {s}");
+            }
+        }
+        if apply {
+            for f in &applied_files {
+                println!("  {} {f}", paint("Wrote", 32));
+            }
+        } else if !pch_candidates.is_empty() || !cold_tus.is_empty() {
+            println!("  Run `kaon optimize -C {build} --apply` to materialize .kaon/auto_pch.h and .kaon/optimize_plan.json");
+        }
+    }
+    Ok(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn optimize_cmd_analyzes_and_applies_plan() {
+        let dir = normalize(&slashes(&format!(
+            "{}/kaon_opt_test_{}",
+            std::env::temp_dir().display(),
+            std::process::id()
+        )));
+        let _ = fs::remove_dir_all(&dir);
+        mkdir(&dir).unwrap();
+
+        let ninja = "\
+rule cxx
+  command = clang++ -c $in -o $out
+  deps = gcc
+  depfile = $out.d
+rule link
+  command = clang++ $in -o $out
+build obj/hot.o: cxx src/hot.cpp
+build obj/cold1.o: cxx src/cold1.cpp
+build obj/cold2.o: cxx src/cold2.cpp
+build obj/cold3.o: cxx src/cold3.cpp
+build app: link obj/hot.o obj/cold1.o obj/cold2.o obj/cold3.o
+default app
+";
+        fs::write(join(&dir, "build.shuriken"), ninja).unwrap();
+
+        let mut timings = crate::exec::TimingStore::default();
+        timings.record("obj/hot.o", 2000, 512);
+        timings.record("obj/cold1.o", 100, 64);
+        timings.record("obj/cold2.o", 120, 64);
+        timings.record("obj/cold3.o", 80, 64);
+        timings.record("app", 500, 1024);
+        timings.save(&dir);
+
+        let mut deps = std::collections::HashMap::new();
+        for o in ["obj/hot.o", "obj/cold1.o", "obj/cold2.o", "obj/cold3.o"] {
+            deps.insert(
+                o.to_string(),
+                crate::exec::DepsEntry {
+                    mtime_ns: 100,
+                    deps: vec!["include/core.hpp".into(), "include/vec.hpp".into()],
+                    env: Vec::new(),
+                    shadows: Vec::new(),
+                },
+            );
+        }
+        crate::exec::save_deps_db(&dir, &deps).unwrap();
+
+        let code = optimize_cmd(&["-C".into(), dir.clone(), "--json".into(), "--apply".into()]).unwrap();
+        assert_eq!(code, 0);
+
+        let pch = fs::read_to_string(join(&dir, ".kaon/auto_pch.h")).expect("auto_pch.h written");
+        assert!(pch.contains("#include \"include/core.hpp\""));
+        assert!(pch.contains("#include \"include/vec.hpp\""));
+
+        let plan_txt = fs::read_to_string(join(&dir, ".kaon/optimize_plan.json")).expect("optimize_plan.json written");
+        let plan: crate::json::Value = crate::json::from_str(&plan_txt).expect("valid plan json");
+        assert_eq!(plan["makespan_ms"].as_i64(), Some(2500));
+        assert_eq!(plan["auto_pch_candidates"].as_array().map(|a| a.len()), Some(2));
+        assert_eq!(plan["cold_unity_candidates"].as_array().map(|a| a.len()), Some(3));
+        assert_eq!(plan["high_rss_targets"].as_array().map(|a| a.len()), Some(2));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn resumable_kidx_cpp23_modules_concepts_deducing_this_and_header_contexts() {
