@@ -729,82 +729,141 @@ impl<'a> ShadowIndex<'a> {
             rest_off: u32,
         }
 
-        let indices: Vec<usize> = (0..table.len()).collect();
-        let initial: Vec<(Option<HeaderEnds<'a>>, Vec<PendingHit>)> =
-            crate::cas::parallel_map_bounded(&indices, |&idx| {
-                let Some(hdr) = raw_headers[idx].as_ref() else { return (None, Vec::new()) };
-                let p = table[idx];
-                let dir_num = if hdr.searched {
-                    dir_cache
-                        .get(hdr.dir)
-                        .and_then(|fd| dir_to_num.get(fd))
-                        .copied()
-                        .unwrap_or(u32::MAX)
-                } else {
-                    u32::MAX
-                };
-                let mut hits: Vec<(u32, u32)> = Vec::new();
-                let mut pend: Vec<PendingHit> = Vec::new();
-                for (start, first) in &hdr.ends {
-                    let Some(hlist) = holders.get(first) else { continue };
-                    let name = &p[*start..];
-                    let slash = name.find('/');
-                    for &(num, is_dir) in hlist {
-                        let Some(sl) = slash else {
-                            if is_dir || num == dir_num {
-                                continue;
-                            }
-                            let there = join(&num_to_dir[num as usize], name);
-                            if key(&there) != hdr.own {
-                                hits.push((num, *start as u32));
-                            }
-                            continue;
-                        };
-                        if !is_dir {
-                            continue;
-                        }
-                        let base_dir = &num_to_dir[num as usize];
-                        let there = join(base_dir, name);
-                        if key(&there) == hdr.own {
-                            continue;
-                        }
-                        // Fast RAM check of the target's parent directory if already known.
-                        let parent = dirname(&there);
-                        let known_parent = dir_to_num
-                            .get(parent)
-                            .map(|&n| get_listing(n as usize))
-                            .or_else(|| pre_scanned.get(parent));
-                        if let Some(listing) = known_parent {
-                            let bk = key(crate::util::basename(&there));
-                            if listing.get(&bk).is_some_and(|i| !i.is_dir) {
-                                hits.push((num, *start as u32));
-                            }
-                            continue;
-                        }
-                        // Enqueue at depth 1 (`base_dir/comp0`, which is guaranteed to exist as a dir).
-                        let comp0 = &name[..sl];
-                        pend.push(PendingHit {
-                            idx: idx as u32,
-                            num,
-                            start: *start as u32,
-                            cur_dir: join(base_dir, comp0),
-                            rest_off: (*start + sl + 1) as u32,
-                        });
-                    }
-                }
-                (Some(HeaderEnds { dir: hdr.dir, dir_num, is_abs: hdr.is_abs, hits }), pend)
-            });
+        // Zero-alloc check whether `base_dir + "/" + name` matches `own` (already normalized & lowercased on Windows).
+        #[inline]
+        fn eq_joined_own(base: &str, name: &str, own: &str) -> bool {
+            let b = base.trim_end_matches('/');
+            let sep = usize::from(!b.is_empty());
+            if b.len() + sep + name.len() != own.len() {
+                return false;
+            }
+            let ob = own.as_bytes();
+            if sep == 1 && ob[b.len()] != b'/' {
+                return false;
+            }
+            if cfg!(windows) {
+                b.eq_ignore_ascii_case(&own[..b.len()]) && name.eq_ignore_ascii_case(&own[b.len() + sep..])
+            } else {
+                b == &own[..b.len()] && name == &own[b.len() + sep..]
+            }
+        }
 
-        let mut table_headers: Vec<Option<HeaderEnds<'a>>> = Vec::with_capacity(table.len());
+        #[inline]
+        fn fill_key(buf: &mut String, s: &str) {
+            buf.clear();
+            buf.push_str(s);
+            if cfg!(windows) {
+                buf.make_ascii_lowercase();
+            }
+        }
+
+        let n_table = table.len();
+        let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16).max(1);
+        let chunk_size = n_table.div_ceil(workers).max(1);
+        let mut table_headers: Vec<Option<HeaderEnds<'a>>> = (0..n_table).map(|_| None).collect();
         let mut pending: Vec<PendingHit> = Vec::new();
-        for (hdr_opt, mut pend) in initial {
-            table_headers.push(hdr_opt);
-            pending.append(&mut pend);
+
+        let raw_ref = &raw_headers;
+        let dir_cache_ref = &dir_cache;
+        let dir_to_num_ref = &dir_to_num;
+        let num_to_dir_ref = &num_to_dir;
+        let holders_ref = &holders;
+        let get_listing_ref = &get_listing;
+
+        let pending_chunks: Vec<Vec<PendingHit>> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(workers);
+            for (ci, out_chunk) in table_headers.chunks_mut(chunk_size).enumerate() {
+                let start_idx = ci * chunk_size;
+                handles.push(s.spawn(move || {
+                    let mut there_buf = String::with_capacity(256);
+                    let mut key_buf = String::with_capacity(64);
+                    let mut pend: Vec<PendingHit> = Vec::new();
+                    for (off, slot) in out_chunk.iter_mut().enumerate() {
+                        let idx = start_idx + off;
+                        let Some(hdr) = raw_ref[idx].as_ref() else { continue };
+                        let p = table[idx];
+                        let dir_num = if hdr.searched {
+                            dir_cache_ref
+                                .get(hdr.dir)
+                                .and_then(|fd| dir_to_num_ref.get(fd))
+                                .copied()
+                                .unwrap_or(u32::MAX)
+                        } else {
+                            u32::MAX
+                        };
+                        let mut hits: Vec<(u32, u32)> = Vec::new();
+                        for (start, first) in &hdr.ends {
+                            let Some(hlist) = holders_ref.get(first) else { continue };
+                            let name = &p[*start..];
+                            let slash = name.find('/');
+                            for &(num, is_dir) in hlist {
+                                let Some(sl) = slash else {
+                                    if is_dir || num == dir_num {
+                                        continue;
+                                    }
+                                    if dir_num != u32::MAX || !eq_joined_own(&num_to_dir_ref[num as usize], name, &hdr.own) {
+                                        hits.push((num, *start as u32));
+                                    }
+                                    continue;
+                                };
+                                if !is_dir {
+                                    continue;
+                                }
+                                let base_dir = &num_to_dir_ref[num as usize];
+                                if eq_joined_own(base_dir, name, &hdr.own) {
+                                    continue;
+                                }
+                                // Build `base_dir/name` into reusable scratch buffer (zero heap allocs).
+                                there_buf.clear();
+                                let bt = base_dir.trim_end_matches('/');
+                                there_buf.push_str(bt);
+                                if !bt.is_empty() {
+                                    there_buf.push('/');
+                                }
+                                there_buf.push_str(name);
+                                let parent = dirname(&there_buf);
+                                let known_parent = dir_to_num_ref
+                                    .get(parent)
+                                    .map(|&n| get_listing_ref(n as usize))
+                                    .or_else(|| pre_scanned.get(parent));
+                                if let Some(listing) = known_parent {
+                                    fill_key(&mut key_buf, crate::util::basename(&there_buf));
+                                    if listing.get(key_buf.as_str()).is_some_and(|i| !i.is_dir) {
+                                        hits.push((num, *start as u32));
+                                    }
+                                    continue;
+                                }
+                                let comp0 = &name[..sl];
+                                let mut cur_dir = String::with_capacity(bt.len() + 1 + comp0.len());
+                                cur_dir.push_str(bt);
+                                if !bt.is_empty() {
+                                    cur_dir.push('/');
+                                }
+                                cur_dir.push_str(comp0);
+                                pend.push(PendingHit {
+                                    idx: idx as u32,
+                                    num,
+                                    start: *start as u32,
+                                    cur_dir,
+                                    rest_off: (*start + sl + 1) as u32,
+                                });
+                            }
+                        }
+                        *slot = Some(HeaderEnds { dir: hdr.dir, dir_num, is_abs: hdr.is_abs, hits });
+                    }
+                    pend
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+        });
+        for mut pc in pending_chunks {
+            pending.append(&mut pc);
         }
 
         // Level-by-level BFS over remaining multi-component paths (max 4 levels).
         let mut extra_dirs_map: FxHashMap<String, DirListing> = FxHashMap::with_capacity_and_hasher(64, FxBuildHasher);
         let mut bfs_scans = 0usize;
+        let mut bfs_key_buf = String::with_capacity(64);
         while !pending.is_empty() {
             let mut to_scan: Vec<String> = Vec::new();
             let mut seen_scan: FxHashSet<&str> = FxHashSet::with_capacity_and_hasher(64, FxBuildHasher);
@@ -839,7 +898,8 @@ impl<'a> ShadowIndex<'a> {
                 let rest = &table[item.idx as usize][item.rest_off as usize..];
                 if let Some(sl) = rest.find('/') {
                     let comp = &rest[..sl];
-                    if listing.get(&key(comp)).is_some_and(|i| i.is_dir) {
+                    fill_key(&mut bfs_key_buf, comp);
+                    if listing.get(bfs_key_buf.as_str()).is_some_and(|i| i.is_dir) {
                         let mut next_dir = item.cur_dir;
                         next_dir.push('/');
                         next_dir.push_str(comp);
@@ -851,9 +911,12 @@ impl<'a> ShadowIndex<'a> {
                             rest_off: item.rest_off + sl as u32 + 1,
                         });
                     }
-                } else if listing.get(&key(rest)).is_some_and(|i| !i.is_dir) {
-                    if let Some(hdr) = table_headers[item.idx as usize].as_mut() {
-                        hdr.hits.push((item.num, item.start));
+                } else {
+                    fill_key(&mut bfs_key_buf, rest);
+                    if listing.get(bfs_key_buf.as_str()).is_some_and(|i| !i.is_dir) {
+                        if let Some(hdr) = table_headers[item.idx as usize].as_mut() {
+                            hdr.hits.push((item.num, item.start));
+                        }
                     }
                 }
             }

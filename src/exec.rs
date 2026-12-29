@@ -2836,8 +2836,8 @@ pub fn run_build(build_dir: &str, args: &[String]) -> Result<u8, String> {
         .copied();
     if let Some(regen_id) = regen_id {
         let log = LogSource::from_bytes(&log_raw);
-        let deps = DepsSource::from_bytes(&deps_raw);
         let e = &graph.edges[regen_id];
+        let deps = if !e.finds_deps() { DepsSource::empty() } else { DepsSource::from_bytes(&deps_raw) };
         let paths: Vec<&str> = e
             .all_outputs()
             .chain(e.non_order_inputs())
@@ -3670,7 +3670,7 @@ fn execute_graph(
     }
     let tp_cpm = tp5.elapsed().as_secs_f64() * 1000.0;
     if prof {
-        eprintln!("[profile] load_log_deps={tp_load:.1}ms plan={tp_plan:.1}ms collect={tp_collect:.1}ms({} paths) prestat={tp_prestat:.1}ms dirty+shadow={tp_dirty:.1}ms(shadow_checks={shadow_checks}) cpm={tp_cpm:.1}ms edges={} dirty={runnable_total}", path_vec.len(), topo_order.len());
+        eprintln!("[profile] load_log_deps={tp_load:.1}ms plan={tp_plan:.1}ms collect={tp_collect:.1}ms({} paths) prestat={tp_prestat:.1}ms dirty+shadow={tp_dirty:.1}ms(shadow_checks={shadow_checks} inc={tp_sh_inc:.1}ms build={tp_sh_build:.1}ms query={tp_sh_query:.1}ms) cpm={tp_cpm:.1}ms edges={} dirty={runnable_total}", path_vec.len(), topo_order.len());
     }
 
     if opt.dry_run {
