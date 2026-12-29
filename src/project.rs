@@ -9,7 +9,7 @@ const PERSONAL: &str = "custom.ini";
 
 /// Commands that work on a build folder.
 const COMMANDS: &[&str] =
-    &["compile", "test", "watch", "clean", "configure", "introspect", "graph", "analyze", "doctor", "ide"];
+    &["compile", "test", "watch", "daemon", "clean", "configure", "introspect", "graph", "analyze", "doctor", "ide"];
 
 pub enum Meaning {
     /// The command with its build folder.
@@ -22,6 +22,8 @@ pub enum Meaning {
 
 fn is_build_folder(d: &str) -> bool {
     is_file(&join(d, "kaon-private/setup.json"))
+        || crate::meson_compat::is_meson_build_dir(d)
+        || crate::cmake_compat::is_cmake_build_dir(d)
 }
 
 /// The innermost folder from here upwards whose build file has a `project()`.

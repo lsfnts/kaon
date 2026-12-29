@@ -224,8 +224,16 @@ pub fn write_metadata(i: &Interp, objects: &HashMap<*const Target, Rc<Vec<String
 
 pub fn load_introspect(build: &str) -> Result<Json, String> {
     let p = join(build, "kaon-private/introspect.json");
-    let text = read(&p).map_err(|_| format!("{build} isn't a configured Kaon build folder"))?;
-    json::from_str(&text).map_err(|e| format!("{p}: {e}"))
+    if let Ok(text) = read(&p) {
+        return json::from_str(&text).map_err(|e| format!("{p}: {e}"));
+    }
+    if crate::meson_compat::is_meson_build_dir(build) {
+        return crate::meson_compat::load_meson_introspect(build);
+    }
+    if crate::cmake_compat::is_cmake_build_dir(build) {
+        return crate::cmake_compat::load_cmake_introspect(build);
+    }
+    Err(format!("{build} isn't a configured Kaon, Meson, or CMake build folder"))
 }
 
 /// Whether someone can mean this target with `wanted`: its first output, its name in the build file, or that with the
@@ -256,12 +264,34 @@ pub fn output_named(build: &str, wanted: &str) -> Result<String, String> {
 
 fn load_options(build: &str) -> Json {
     let p = join(build, "kaon-private/options.json");
-    read(&p).ok().and_then(|t| json::from_str(&t).ok()).unwrap_or(Json::Array(vec![]))
+    if let Ok(t) = read(&p)
+        && let Ok(j) = json::from_str(&t)
+    {
+        return j;
+    }
+    if crate::meson_compat::is_meson_build_dir(build) {
+        return crate::meson_compat::load_meson_options(build).unwrap_or(Json::Array(vec![]));
+    }
+    if crate::cmake_compat::is_cmake_build_dir(build) {
+        return crate::cmake_compat::load_cmake_options(build).unwrap_or(Json::Array(vec![]));
+    }
+    Json::Array(vec![])
 }
 
 fn load_tests_json(build: &str) -> Json {
     let p = join(build, "kaon-private/tests.json");
-    read(&p).ok().and_then(|t| json::from_str(&t).ok()).unwrap_or(Json::Null)
+    if let Ok(t) = read(&p)
+        && let Ok(j) = json::from_str(&t)
+    {
+        return j;
+    }
+    if crate::meson_compat::is_meson_build_dir(build) {
+        return crate::meson_compat::load_meson_tests(build).unwrap_or(Json::Null);
+    }
+    if crate::cmake_compat::is_cmake_build_dir(build) {
+        return crate::cmake_compat::load_cmake_tests(build).unwrap_or(Json::Null);
+    }
+    Json::Null
 }
 
 /// `kaon introspect [-C BUILD] [--targets|--buildoptions|--tests|--benchmarks|--projectinfo|--dependencies|--buildsystem-files|--compilers|--all]`
@@ -296,11 +326,28 @@ pub fn introspect(args: &[String]) -> Result<u8, String> {
     let meta = load_introspect(&build)?;
     let load_opt = || -> Result<Json, String> {
         let p = join(&build, "kaon-private/options.json");
+        if let Ok(text) = read(&p) {
+            return json::from_str(&text);
+        }
+        if crate::meson_compat::is_meson_build_dir(&build) {
+            return crate::meson_compat::load_meson_options(&build);
+        }
+        if crate::cmake_compat::is_cmake_build_dir(&build) {
+            return crate::cmake_compat::load_cmake_options(&build);
+        }
         json::from_str(&read(&p)?)
     };
     let load_tests = |bench: bool| -> Result<Json, String> {
         let p = join(&build, "kaon-private/tests.json");
-        let j: Json = json::from_str(&read(&p)?)?;
+        let j: Json = if let Ok(text) = read(&p) {
+            json::from_str(&text)?
+        } else if crate::meson_compat::is_meson_build_dir(&build) {
+            crate::meson_compat::load_meson_tests(&build)?
+        } else if crate::cmake_compat::is_cmake_build_dir(&build) {
+            crate::cmake_compat::load_cmake_tests(&build)?
+        } else {
+            json::from_str(&read(&p)?)?
+        };
         let filtered: Vec<Json> = j["tests"]
             .as_array()
             .into_iter()

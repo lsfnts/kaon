@@ -71,6 +71,7 @@ impl std::hash::BuildHasher for FxBuildHasher {
 }
 
 pub type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
+pub type FxHashSet<T> = HashSet<T, FxBuildHasher>;
 
 // ---------------------------------------------------------------------------
 // Data Model
@@ -1818,7 +1819,7 @@ impl<'a> DepsSource<'a> {
             DepsSource::Owned(m) => m.get(out).is_some_and(|f| has_new_shadow(build_dir, e, f, folders)),
             DepsSource::View(v) => {
                 let Some(rec) = v.records.get(out) else { return false };
-                let dirs = shadow::include_dirs(&split_argv(&e.command));
+                let dirs = shadow::include_dirs_from_cmd(&e.command);
                 if dirs.is_empty() {
                     return false;
                 }
@@ -2129,7 +2130,7 @@ pub fn parse_gcc_depfile(text: &str) -> Vec<String> {
     let mut i = 0;
     while i < n {
         // Skip leading whitespace on a logical line (except newlines).
-        while i < n && matches!(b[i], b' ' | b'\t' | b'\r') {
+        while i < n && matches!(b[i], b' ' | b'\t' | b'\r' | b'\x0c') {
             i += 1;
         }
         if i >= n {
@@ -2181,7 +2182,7 @@ pub fn parse_gcc_depfile(text: &str) -> Vec<String> {
         while i < n {
             // Skip horizontal whitespace and line continuations.
             loop {
-                while i < n && matches!(b[i], b' ' | b'\t' | b'\r') {
+                while i < n && matches!(b[i], b' ' | b'\t' | b'\r' | b'\x0c') {
                     i += 1;
                 }
                 if i + 1 < n && b[i] == b'\\' && b[i + 1] == b'\n' {
@@ -2270,16 +2271,25 @@ pub fn parallel_prestat(build_dir: &str, paths: &[String]) -> HashMap<String, Op
 
 /// Zero-copy directory-batched parallel pre-stat over borrowed `&str` paths (FxHashMap, zero key `String` clones).
 fn parallel_prestat_refs<'a>(build_dir: &str, paths: &[&'a str]) -> FxHashMap<&'a str, Option<u64>> {
+    parallel_prestat_refs_with_dirs(build_dir, paths).0
+}
+
+/// Unified directory-batched parallel pre-stat using `shadow::scan_dir_fast` (`FindFirstFileExW` on Windows).
+/// Returns both `(path -> mtime_ns)` and a normalized `DirSnapshot` reused directly by `ShadowIndex::build`.
+fn parallel_prestat_refs_with_dirs<'a>(
+    build_dir: &str,
+    paths: &[&'a str],
+) -> (FxHashMap<&'a str, Option<u64>>, shadow::DirSnapshot) {
     if paths.len() < 32 {
         let mut out = FxHashMap::with_capacity_and_hasher(paths.len(), FxBuildHasher);
         for &p in paths {
             out.insert(p, stat_mtime(build_dir, p));
         }
-        return out;
+        return (out, FxHashMap::with_capacity_and_hasher(0, FxBuildHasher));
     }
     let mut by_dir: FxHashMap<String, Vec<usize>> = FxHashMap::with_capacity_and_hasher(paths.len() / 8 + 4, FxBuildHasher);
     for (idx, &p) in paths.iter().enumerate() {
-        let full = if Path::new(p).is_absolute() { p.to_owned() } else { join(build_dir, p) };
+        let full = if Path::new(p).is_absolute() { normalize(p) } else { normalize(&join(build_dir, p)) };
         let parent = dirname(&full);
         let parent_dir = if parent.is_empty() {
             if full.starts_with('/') { "/".to_string() } else { String::new() }
@@ -2297,45 +2307,42 @@ fn parallel_prestat_refs<'a>(build_dir: &str, paths: &[&'a str]) -> FxHashMap<&'
     let groups: Vec<(String, Vec<usize>)> = by_dir.into_iter().collect();
     let batches = crate::cas::parallel_map_bounded(&groups, |(dir, indices)| {
         let mut out = Vec::with_capacity(indices.len());
-        if indices.len() >= 4 {
+        if indices.len() >= 2 {
             let read_path = if dir.is_empty() { "." } else { dir.as_str() };
-            if let Ok(rd) = fs::read_dir(read_path) {
-                let mut dir_mtimes: FxHashMap<String, Option<u64>> =
-                    FxHashMap::with_capacity_and_hasher(indices.len() * 2, FxBuildHasher);
-                for entry in rd.flatten() {
-                    let name = entry.file_name().to_string_lossy().into_owned();
-                    let key = if WINDOWS { name.to_ascii_lowercase() } else { name };
-                    let is_link = entry.file_type().map(|ft| ft.is_symlink()).unwrap_or(true);
-                    let mt = if is_link { None } else { entry.metadata().ok().map(|m| mtime_ns_of(&m)) };
-                    dir_mtimes.insert(key, mt);
-                }
+            if let Some(listing) = shadow::scan_dir_fast(read_path) {
                 for &idx in indices {
                     let p = paths[idx];
                     let base = crate::util::basename(p);
-                    let key = if WINDOWS { base.to_ascii_lowercase() } else { base.to_string() };
-                    let mt = match dir_mtimes.get(&key) {
-                        Some(Some(m)) => Some(*m),
-                        Some(None) => stat_mtime(build_dir, p),
+                    let key = if WINDOWS { base.to_lowercase() } else { base.to_string() };
+                    let mt = match listing.get(&key) {
+                        Some(info) => match info.mtime_ns {
+                            Some(m) => Some(m),
+                            None => stat_mtime(build_dir, p),
+                        },
                         None => None,
                     };
                     out.push((p, mt));
                 }
-                return out;
+                return (out, Some((normalize(dir), listing)));
             }
         }
         for &idx in indices {
             let p = paths[idx];
             out.push((p, stat_mtime(build_dir, p)));
         }
-        out
+        (out, None)
     });
     let mut result = FxHashMap::with_capacity_and_hasher(paths.len(), FxBuildHasher);
-    for batch in batches {
+    let mut dir_listings: shadow::DirSnapshot = FxHashMap::with_capacity_and_hasher(groups.len(), FxBuildHasher);
+    for (batch, listing) in batches {
         for (k, v) in batch {
             result.insert(k, v);
         }
+        if let Some((d, l)) = listing {
+            dir_listings.insert(d, l);
+        }
     }
-    result
+    (result, dir_listings)
 }
 
 #[cfg(windows)]
@@ -2812,7 +2819,7 @@ pub fn run_build(build_dir: &str, args: &[String]) -> Result<u8, String> {
         return run_subtool(build_dir, &graph, tool, &opt.targets);
     }
 
-    // Load raw .kaon_log and .kaon_deps once concurrently and reuse across regen check & execute_graph.
+    // Load raw .kaon_log and .kaon_deps once concurrently and reuse across regen check, std-module check, and execute_graph.
     let t_regen_start = Instant::now();
     let (mut log_raw, mut deps_raw) = std::thread::scope(|s| {
         let log_h = s.spawn(|| LogSource::load_raw(build_dir));
@@ -2821,8 +2828,13 @@ pub fn run_build(build_dir: &str, args: &[String]) -> Result<u8, String> {
     });
     let mut regenerated = false;
 
-    // Step 1: Auto-regenerate if `build.shuriken` itself is dirty.
-    if let Some(&regen_id) = graph.out_to_edge.get("build.shuriken") {
+    // Step 1: Auto-regenerate if `build.shuriken` (or Meson/CMake `build.ninja`) itself is dirty.
+    let regen_id = graph
+        .out_to_edge
+        .get("build.shuriken")
+        .or_else(|| graph.out_to_edge.get("build.ninja"))
+        .copied();
+    if let Some(regen_id) = regen_id {
         let log = LogSource::from_bytes(&log_raw);
         let deps = DepsSource::from_bytes(&deps_raw);
         let e = &graph.edges[regen_id];
@@ -2838,8 +2850,7 @@ pub fn run_build(build_dir: &str, args: &[String]) -> Result<u8, String> {
                 if let Some(fail_code) = run_regenerate_edge(build_dir, e)? {
                     return Ok(fail_code);
                 }
-                // Load freshly generated snapshot (`generate()` already refreshed `.kaon_graph`;
-                // `load_graph_snapshot` still validates manifest hash/mtime if an external tool ran).
+                let _ = fs::remove_file(join(build_dir, ".kaon_graph"));
                 graph = load_graph(build_dir)?;
                 regenerated = true;
             }
@@ -2851,32 +2862,31 @@ pub fn run_build(build_dir: &str, args: &[String]) -> Result<u8, String> {
     if !opt.dry_run
         && !regenerated
         && let Some(&regen_id) = graph.out_to_edge.get("build.shuriken")
+        && needs_std_module_regen(build_dir, &graph, regen_id, &LogSource::from_bytes(&log_raw))
     {
-        let log = LogSource::from_bytes(&log_raw);
-        if needs_std_module_regen(build_dir, &graph, regen_id, &log) {
-            let e = &graph.edges[regen_id];
-            if let Some(fail_code) = run_regenerate_edge(build_dir, e)? {
-                return Ok(fail_code);
-            }
-            graph = load_graph(build_dir)?;
-            regenerated = true;
+        let e = &graph.edges[regen_id];
+        if let Some(fail_code) = run_regenerate_edge(build_dir, e)? {
+            return Ok(fail_code);
         }
+        let _ = fs::remove_file(join(build_dir, ".kaon_graph"));
+        graph = load_graph(build_dir)?;
+        regenerated = true;
     }
 
     if regenerated {
-        let (lr, dr) = std::thread::scope(|s| {
+        let (l, d) = std::thread::scope(|s| {
             let log_h = s.spawn(|| LogSource::load_raw(build_dir));
             let deps_raw = fs::read(join(build_dir, ".kaon_deps")).unwrap_or_default();
             (log_h.join().unwrap_or_default(), deps_raw)
         });
-        log_raw = lr;
-        deps_raw = dr;
+        log_raw = l;
+        deps_raw = d;
     }
 
     if prof {
         eprintln!("[profile] load_graph={t_graph:.1}ms regen_check={:.1}ms", t_regen_start.elapsed().as_secs_f64() * 1000.0);
     }
-    execute_graph(build_dir, &graph, &opt, Some((log_raw, deps_raw)))
+    execute_graph(build_dir, &graph, &opt, log_raw, deps_raw)
 }
 
 fn run_regenerate_edge(build_dir: &str, e: &Edge) -> Result<Option<u8>, String> {
@@ -2912,6 +2922,86 @@ fn run_regenerate_edge(build_dir: &str, e: &Edge) -> Result<Option<u8>, String> 
         return Ok(Some(u8::try_from(code).unwrap_or(1)));
     }
     Ok(None)
+}
+
+/// Execute a build using a pre-loaded in-memory `BuildGraph` (zero `.kaon_graph` disk load).
+/// Used by the resident build daemon (`kaon daemon`) to skip graph deserialization entirely.
+#[allow(dead_code)]
+pub fn run_build_with_graph(build_dir: &str, graph: &BuildGraph, opt: &ExecOptions) -> Result<u8, String> {
+    if let Some(ref tool) = opt.subtool {
+        return run_subtool(build_dir, graph, tool, &opt.targets);
+    }
+    let (log_raw, deps_raw) = std::thread::scope(|s| {
+        let log_h = s.spawn(|| LogSource::load_raw(build_dir));
+        let deps_raw = fs::read(join(build_dir, ".kaon_deps")).unwrap_or_default();
+        (log_h.join().unwrap_or_default(), deps_raw)
+    });
+    execute_graph(build_dir, graph, opt, log_raw, deps_raw)
+}
+
+// ---------------------------------------------------------------------------
+// Pre-Spawn Semantic Input Early-Cutoff (`.kaon_sem` KSEM v1)
+// ---------------------------------------------------------------------------
+
+const SEM_MAGIC: &[u8; 4] = b"KSEM";
+const SEM_VERSION: u32 = 1;
+
+fn is_sem_prunable_ext(path: &str) -> bool {
+    let Some(dot) = path.rfind('.') else { return false };
+    let ext = &path[dot + 1..];
+    matches!(
+        ext,
+        "c" | "C" | "cc" | "CC" | "cpp" | "CPP" | "cxx" | "CXX" | "h" | "H" | "hh" | "HH"
+            | "hpp" | "HPP" | "hxx" | "HXX" | "inl" | "INL" | "ipp" | "IPP" | "tpp" | "TPP"
+            | "inc" | "INC" | "ixx" | "IXX" | "cppm" | "CPPM"
+    )
+}
+
+fn decode_sem_cache_bytes(bytes: &[u8]) -> HashMap<String, (u64, u64)> {
+    let mut out = HashMap::new();
+    if bytes.len() < 8 || &bytes[..4] != SEM_MAGIC {
+        return out;
+    }
+    let mut r = BinReader { data: bytes, pos: 4 };
+    if r.u32() != Some(SEM_VERSION) {
+        return out;
+    }
+    let Some(count) = r.varu32() else { return out };
+    out.reserve(count as usize);
+    for _ in 0..count {
+        let Some(p) = r.vstr() else { break };
+        let Some(mt) = r.u64() else { break };
+        let Some(h) = r.u64() else { break };
+        out.insert(p, (mt, h));
+    }
+    out
+}
+
+fn encode_sem_cache_bytes(map: &HashMap<String, (u64, u64)>) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(16 + map.len() * 48);
+    buf.extend_from_slice(SEM_MAGIC);
+    put_u32(&mut buf, SEM_VERSION);
+    put_varu32(&mut buf, map.len() as u32);
+    for (p, &(mt, h)) in map {
+        put_vstr(&mut buf, p);
+        put_u64(&mut buf, mt);
+        put_u64(&mut buf, h);
+    }
+    buf
+}
+
+fn load_sem_cache(build_dir: &str) -> HashMap<String, (u64, u64)> {
+    fs::read(join(build_dir, ".kaon_sem")).map(|b| decode_sem_cache_bytes(&b)).unwrap_or_default()
+}
+
+fn save_sem_cache(build_dir: &str, map: &HashMap<String, (u64, u64)>) {
+    let bytes = encode_sem_cache_bytes(map);
+    let dst = join(build_dir, ".kaon_sem");
+    let tmp = format!("{dst}.tmp.{}", std::process::id());
+    if fs::write(&tmp, &bytes).is_ok() && fs::rename(&tmp, &dst).is_err() {
+        let _ = fs::remove_file(&tmp);
+        let _ = fs::write(&dst, &bytes);
+    }
 }
 
 fn needs_std_module_regen(build_dir: &str, graph: &BuildGraph, regen_id: usize, log: &LogSource<'_>) -> bool {
@@ -2980,24 +3070,30 @@ fn is_edge_dirty_ref(
         return false;
     }
     let Some(out) = e.outputs.first() else { return !e.generator };
-    if !deps.contains(out.as_str()) {
-        return !e.generator;
-    }
-    if deps.env_changed(out.as_str()) {
-        return true;
-    }
-    if let (DepsSource::View(v), Some(tm)) = (deps, table_mtimes) {
-        if let Some(rec) = v.records.get(out.as_str()) {
-            return rec.dep_ids.iter().any(|&id| tm[id as usize].is_none_or(|mt| mt > since));
+    match (deps, table_mtimes) {
+        (DepsSource::View(v), Some(tmt)) => {
+            let Some(rec) = v.records.get(out.as_str()) else { return !e.generator };
+            if rec.env_ids.iter().any(|&(nid, vid)| {
+                let name = v.table[nid as usize];
+                let expected = vid.map(|id| v.table[id as usize]);
+                env_value(name).as_deref() != expected
+            }) {
+                return true;
+            }
+            rec.dep_ids.iter().any(|&id| tmt[id as usize].is_none_or(|mt| mt > since))
         }
-        return false;
+        _ => {
+            if !deps.contains(out.as_str()) {
+                return !e.generator;
+            }
+            deps.env_changed(out.as_str()) || deps.deps_of(out.as_str()).any(changed)
+        }
     }
-    deps.deps_of(out.as_str()).any(changed)
 }
 
 /// The files that could be meant instead of those that a step read.
 fn shadows_of(build_dir: &str, e: &Edge, read: &[String], folders: &mut Folders) -> Vec<String> {
-    let dirs = shadow::include_dirs(&split_argv(&e.command));
+    let dirs = shadow::include_dirs_from_cmd(&e.command);
     shadow::candidates(folders, build_dir, &dirs, &e.inputs, read)
 }
 
@@ -3006,68 +3102,86 @@ fn has_new_shadow(build_dir: &str, e: &Edge, found: &DepsEntry, folders: &mut Fo
     shadows_of(build_dir, e, &found.deps, folders).iter().any(|s| found.shadows.binary_search(s).is_err())
 }
 
-/// The steps that targets need, and their order.
+/// The steps that targets need, and their order (dense `Vec` indexed by `eid: 0..graph.edges.len()`).
 struct Plan {
-    /// Those that a step waits for, and those that wait for it. Each is there once.
-    prereqs: HashMap<usize, Vec<usize>>,
-    dependents: HashMap<usize, Vec<usize>>,
+    prereqs: Vec<Vec<usize>>,
+    dependents: Vec<Vec<usize>>,
     order: Vec<usize>,
 }
 
 impl Plan {
     /// `found` has the files that steps turned out to read, which others may make. `None` if there is a cycle.
-    fn new(graph: &BuildGraph, roots: &[usize], found: &DepsSource<'_>, table_to_edge: Option<&[Option<usize>]>) -> Option<Plan> {
-        let mut prereqs: HashMap<usize, Vec<usize>> = HashMap::with_capacity(graph.edges.len());
-        let mut dependents: HashMap<usize, Vec<usize>> = HashMap::with_capacity(graph.edges.len());
+    fn new(
+        graph: &BuildGraph,
+        roots: &[usize],
+        found: &DepsSource<'_>,
+        table_to_edge: Option<&[Option<usize>]>,
+    ) -> Option<Plan> {
+        let n = graph.edges.len();
+        let mut visited = vec![false; n];
+        let mut prereqs: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
         let mut stack = roots.to_vec();
+        let mut count = 0usize;
         while let Some(eid) = stack.pop() {
-            if prereqs.contains_key(&eid) {
+            if visited[eid] {
                 continue;
             }
+            visited[eid] = true;
+            count += 1;
             let e = &graph.edges[eid];
             let mut ps: Vec<usize> = e
                 .all_inputs()
                 .filter_map(|p| graph.out_to_edge.get(p.as_str()).copied())
                 .collect();
-            if let (DepsSource::View(v), Some(t2e)) = (found, table_to_edge) {
-                if let Some(o) = e.outputs.first() {
-                    if let Some(rec) = v.records.get(o.as_str()) {
-                        for &id in &rec.dep_ids {
-                            if let Some(dep_eid) = t2e[id as usize] {
-                                ps.push(dep_eid);
+            match (found, table_to_edge) {
+                (DepsSource::View(v), Some(t2e)) => {
+                    if let Some(rec) = e.outputs.first().and_then(|o| v.records.get(o.as_str())) {
+                        for &tid in &rec.dep_ids {
+                            if let Some(dep_e) = t2e[tid as usize] {
+                                ps.push(dep_e);
                             }
                         }
                     }
                 }
-            } else {
-                for p in found_deps_ref(e, found) {
-                    if let Some(&dep_eid) = graph.out_to_edge.get(p) {
-                        ps.push(dep_eid);
+                _ => {
+                    for p in found_deps_ref(e, found) {
+                        if let Some(&dep_e) = graph.out_to_edge.get(p) {
+                            ps.push(dep_e);
+                        }
                     }
                 }
             }
             ps.sort_unstable();
             ps.dedup();
             for &p in &ps {
-                dependents.entry(p).or_default().push(eid);
+                dependents[p].push(eid);
             }
             stack.extend(&ps);
-            prereqs.insert(eid, ps);
+            prereqs[eid] = ps;
         }
-        let mut waits: HashMap<usize, usize> = prereqs.iter().map(|(&e, ps)| (e, ps.len())).collect();
-        let mut ready: Vec<usize> = waits.iter().filter(|(_, n)| **n == 0).map(|(&e, _)| e).collect();
-        let mut order = Vec::with_capacity(prereqs.len());
-        while let Some(u) = ready.pop() {
-            order.push(u);
-            for v in dependents.get(&u).into_iter().flatten() {
-                let n = waits.get_mut(v).unwrap();
-                *n -= 1;
-                if *n == 0 {
-                    ready.push(*v);
+        let mut waits = vec![0usize; n];
+        let mut ready: Vec<usize> = Vec::with_capacity(count);
+        for eid in 0..n {
+            if visited[eid] {
+                let w = prereqs[eid].len();
+                waits[eid] = w;
+                if w == 0 {
+                    ready.push(eid);
                 }
             }
         }
-        (order.len() == prereqs.len()).then_some(Plan { prereqs, dependents, order })
+        let mut order = Vec::with_capacity(count);
+        while let Some(u) = ready.pop() {
+            order.push(u);
+            for &v in &dependents[u] {
+                waits[v] -= 1;
+                if waits[v] == 0 {
+                    ready.push(v);
+                }
+            }
+        }
+        (order.len() == count).then_some(Plan { prereqs, dependents, order })
     }
 }
 
@@ -3163,9 +3277,11 @@ fn execute_graph(
     build_dir: &str,
     graph: &BuildGraph,
     opt: &ExecOptions,
-    preloaded: Option<(Vec<u8>, Vec<u8>)>,
+    log_raw: Vec<u8>,
+    deps_raw: Vec<u8>,
 ) -> Result<u8, String> {
     let build_start = Instant::now();
+    let n_edges = graph.edges.len();
     let roots: Vec<String> = if !opt.targets.is_empty() {
         opt.targets.iter().map(|t| normalize(&slashes(t))).collect()
     } else if !graph.defaults.is_empty() {
@@ -3190,71 +3306,63 @@ fn execute_graph(
 
     let prof = std::env::var("KAON_PROFILE_STARTUP").is_ok_and(|v| !v.is_empty() && v != "0");
     let tp0 = Instant::now();
-    // Reuse raw .kaon_log and .kaon_deps bytes loaded by run_build (or load concurrently once).
-    let (log_raw, deps_raw) = match preloaded {
-        Some(pair) => pair,
-        None => std::thread::scope(|s| {
-            let log_h = s.spawn(|| LogSource::load_raw(build_dir));
-            let deps_raw = fs::read(join(build_dir, ".kaon_deps")).unwrap_or_default();
-            (log_h.join().unwrap_or_default(), deps_raw)
-        }),
-    };
     let log = LogSource::from_bytes(&log_raw);
     let deps_src = DepsSource::from_bytes(&deps_raw);
     let empty_deps = DepsSource::empty();
     let tp_load = tp0.elapsed().as_secs_f64() * 1000.0;
 
-    // Precompute O(1) `table_id -> producer_edge` once over the interned KDEP v4 string table.
+    // Dense `KdepView::table` -> edge ID map (O(table.len()) once instead of O(edges * avg_deps) hash lookups).
     let tp1 = Instant::now();
     let table_to_edge: Option<Vec<Option<usize>>> = match &deps_src {
         DepsSource::View(v) => Some(v.table.iter().map(|&p| graph.out_to_edge.get(p).copied()).collect()),
         DepsSource::Owned(_) => None,
     };
+
     // What was found out in an earlier build may contradict the project as it is now.
     let Plan { prereqs, dependents, order: topo_order } = Plan::new(graph, &root_ids, &deps_src, table_to_edge.as_deref())
         .or_else(|| Plan::new(graph, &root_ids, &empty_deps, None))
         .ok_or("dependency cycle detected in build graph")?;
     let tp_plan = tp1.elapsed().as_secs_f64() * 1000.0;
 
-    // Collect all unique borrowed `&str` paths (zero String clones, O(1) table dedup) for parallel batch pre-stat.
+    // Collect all unique borrowed `&str` paths using dense `seen_table` bitvec for KdepView (zero 375k string hashes).
     let tp2 = Instant::now();
     let mut all_paths: FxHashMap<&str, ()> =
-        FxHashMap::with_capacity_and_hasher(topo_order.len() * 4, FxBuildHasher);
-    if let DepsSource::View(v) = &deps_src {
-        let mut seen_table = vec![false; v.table.len()];
-        for &eid in &topo_order {
-            let e = &graph.edges[eid];
-            for p in e.all_outputs().chain(e.all_inputs()) {
-                all_paths.insert(p.as_str(), ());
-            }
-            if let Some(o) = e.outputs.first() {
-                if let Some(rec) = v.records.get(o.as_str()) {
-                    for &id in &rec.dep_ids {
-                        seen_table[id as usize] = true;
+        FxHashMap::with_capacity_and_hasher(topo_order.len() * 3, FxBuildHasher);
+    let mut seen_table: Vec<bool> = match &deps_src {
+        DepsSource::View(v) => vec![false; v.table.len()],
+        DepsSource::Owned(_) => Vec::new(),
+    };
+    for &eid in &topo_order {
+        let e = &graph.edges[eid];
+        for p in e.all_outputs().chain(e.all_inputs()) {
+            all_paths.insert(p.as_str(), ());
+        }
+        match &deps_src {
+            DepsSource::View(v) => {
+                if let Some(rec) = e.outputs.first().and_then(|o| v.records.get(o.as_str())) {
+                    for &tid in &rec.dep_ids {
+                        seen_table[tid as usize] = true;
                     }
                 }
             }
+            DepsSource::Owned(_) => {
+                for d in found_deps_ref(e, &deps_src) {
+                    all_paths.insert(d, ());
+                }
+            }
         }
-        for (id, &used) in seen_table.iter().enumerate() {
+    }
+    if let DepsSource::View(v) = &deps_src {
+        for (tid, &used) in seen_table.iter().enumerate() {
             if used {
-                all_paths.insert(v.table[id], ());
-            }
-        }
-    } else {
-        for &eid in &topo_order {
-            let e = &graph.edges[eid];
-            for p in e.all_outputs().chain(e.all_inputs()) {
-                all_paths.insert(p.as_str(), ());
-            }
-            for d in found_deps_ref(e, &deps_src) {
-                all_paths.insert(d, ());
+                all_paths.insert(v.table[tid], ());
             }
         }
     }
     let path_vec: Vec<&str> = all_paths.keys().copied().collect();
     let tp_collect = tp2.elapsed().as_secs_f64() * 1000.0;
     let tp3 = Instant::now();
-    let mut stats = parallel_prestat_refs(build_dir, &path_vec);
+    let (mut stats, dir_snapshot) = parallel_prestat_refs_with_dirs(build_dir, &path_vec);
     let tp_prestat = tp3.elapsed().as_secs_f64() * 1000.0;
     // A phony output that isn't a file is as new as the newest input.
     for &eid in &topo_order {
@@ -3270,37 +3378,149 @@ fn execute_graph(
             *mt = mt.or(newest);
         }
     }
-
-    // Precompute O(1) `table_id -> mtime` once over the interned KDEP v4 string table.
-    let tp4 = Instant::now();
-    let table_mtimes: Option<Vec<Option<u64>>> = match &deps_src {
-        DepsSource::View(v) => Some(v.table.iter().map(|&p| stats.get(p).copied().flatten()).collect()),
+    let mut table_mtimes: Option<Vec<Option<u64>>> = match &deps_src {
+        DepsSource::View(v) => Some(
+            (0..v.table.len())
+                .map(|tid| if seen_table[tid] { stats.get(v.table[tid]).copied().flatten() } else { None })
+                .collect(),
+        ),
         DepsSource::Owned(_) => None,
     };
 
-    // Stage A: O(1) local dirty check; collect clean `finds_deps()` edges for parallel shadow check.
-    let mut dirty: HashSet<usize> = HashSet::with_capacity(topo_order.len());
-    let mut locally_dirty: HashSet<usize> = HashSet::with_capacity(topo_order.len());
+    let tp4 = Instant::now();
+    let mut tp_sh_inc = 0.0f64;
+    let mut tp_sh_build = 0.0f64;
+    let mut tp_sh_query = 0.0f64;
+
+    // Phase 1: Fast local dirty check (O(1) array-indexed mtimes, zero shadow syscalls yet).
+    let mut locally_dirty = vec![false; n_edges];
     let mut shadow_cands: Vec<usize> = Vec::new();
+    let mut any_locally_dirty = false;
     for &eid in &topo_order {
         let e = &graph.edges[eid];
         if is_edge_dirty_ref(e, &stats, &log, &deps_src, table_mtimes.as_deref()) {
-            locally_dirty.insert(eid);
-            dirty.insert(eid);
-        } else if e.finds_deps() && e.outputs.first().is_some() {
+            locally_dirty[eid] = true;
+            any_locally_dirty = true;
+        } else if e.finds_deps() && e.outputs.first().is_some_and(|o| deps_src.contains(o.as_str())) {
             shadow_cands.push(eid);
         }
     }
+
+    // Phase 1.5: Pre-Spawn Semantic Input Early-Cutoff.
+    // Uses Kaon's 1.01 GiB/s line/column-preserving SIMD comment stripper (`lithify::semantic_code_hash`)
+    // to prove that touched C/C++ headers or sources only changed in comments/trailing whitespace,
+    // pruning all downstream recompiles BEFORE spawning a single compiler process.
+    let mut sem_pruned_files = 0usize;
+    let mut sem_pruned_edges = 0usize;
+    if opt.content_hash && any_locally_dirty {
+        let sem_cache = load_sem_cache(build_dir);
+        if !sem_cache.is_empty() {
+            let mut touched: HashMap<&str, (u64, u64)> = HashMap::new();
+            for &eid in &topo_order {
+                if !locally_dirty[eid] {
+                    continue;
+                }
+                let e = &graph.edges[eid];
+                if e.is_phony() || e.generator {
+                    continue;
+                }
+                let hash = e.action_hash();
+                let mut since = u64::MAX;
+                let mut outputs_ok = true;
+                for o in e.all_outputs() {
+                    if stats.get(o.as_str()).copied().flatten().is_none() {
+                        outputs_ok = false;
+                        break;
+                    }
+                    match log.get(o.as_str()) {
+                        Some(le) if le.cmd_hash == hash => since = since.min(le.mtime_ns),
+                        _ => {
+                            outputs_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !outputs_ok || since == u64::MAX {
+                    continue;
+                }
+                for p in e.non_order_inputs() {
+                    let ps = p.as_str();
+                    if is_sem_prunable_ext(ps)
+                        && stats.get(ps).copied().flatten().is_some_and(|mt| mt > since)
+                        && let Some(&(old_mt, old_h)) = sem_cache.get(ps)
+                        && old_mt <= since
+                    {
+                        touched.entry(ps).or_insert((old_mt, old_h));
+                    }
+                }
+                if e.finds_deps() {
+                    for ps in found_deps_ref(e, &deps_src) {
+                        if is_sem_prunable_ext(ps)
+                            && stats.get(ps).copied().flatten().is_some_and(|mt| mt > since)
+                            && let Some(&(old_mt, old_h)) = sem_cache.get(ps)
+                            && old_mt <= since
+                        {
+                            touched.entry(ps).or_insert((old_mt, old_h));
+                        }
+                    }
+                }
+            }
+            if !touched.is_empty() {
+                let cands: Vec<(&str, u64, u64)> = touched.into_iter().map(|(p, (mt, h))| (p, mt, h)).collect();
+                let verified: Vec<(&str, u64)> = crate::cas::parallel_map_bounded(&cands, |&(p, old_mt, old_h)| {
+                    let full = join(build_dir, p);
+                    let same = fs::read(&full)
+                        .ok()
+                        .and_then(|b| crate::lithify::semantic_code_hash(&b))
+                        .is_some_and(|h| h == old_h);
+                    same.then_some((p, old_mt))
+                })
+                .into_iter()
+                .flatten()
+                .collect();
+                if !verified.is_empty() {
+                    sem_pruned_files = verified.len();
+                    let mut pruned_map: FxHashMap<&str, u64> = FxHashMap::default();
+                    for (p, old_mt) in verified {
+                        stats.insert(p, Some(old_mt));
+                        pruned_map.insert(p, old_mt);
+                    }
+                    if let (DepsSource::View(v), Some(tmt)) = (&deps_src, table_mtimes.as_mut()) {
+                        for (tid, &p) in v.table.iter().enumerate() {
+                            if let Some(&old_mt) = pruned_map.get(p) {
+                                tmt[tid] = Some(old_mt);
+                            }
+                        }
+                    }
+                    for &eid in &topo_order {
+                        if !locally_dirty[eid] {
+                            continue;
+                        }
+                        let e = &graph.edges[eid];
+                        if !is_edge_dirty_ref(e, &stats, &log, &deps_src, table_mtimes.as_deref()) {
+                            locally_dirty[eid] = false;
+                            sem_pruned_edges += 1;
+                            if e.finds_deps() && e.outputs.first().is_some_and(|o| deps_src.contains(o.as_str())) {
+                                shadow_cands.push(eid);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let shadow_checks = shadow_cands.len();
-    // Stage B: Parallel shadow-header check over clean `finds_deps()` edges.
+    // Phase 2: Parallel pre-resolved ShadowIndex reusing `dir_snapshot` from parallel_prestat_refs_with_dirs.
     if !shadow_cands.is_empty() {
         match &deps_src {
             DepsSource::View(v) => {
+                let ts0 = Instant::now();
                 let edge_inc_dirs: Vec<Vec<String>> = crate::cas::parallel_map_bounded(&shadow_cands, |&eid| {
                     shadow::include_dirs_from_cmd(&graph.edges[eid].command)
                 });
                 let mut extra_dirs: Vec<String> = Vec::new();
-                let mut seen_extra: HashSet<&str> = HashSet::new();
+                let mut seen_extra: FxHashSet<&str> = FxHashSet::with_capacity_and_hasher(64, FxBuildHasher);
                 for dirs in &edge_inc_dirs {
                     for d in dirs {
                         if seen_extra.insert(d.as_str()) {
@@ -3308,100 +3528,144 @@ fn execute_graph(
                         }
                     }
                 }
-                let idx = shadow::ShadowIndex::build(build_dir, &v.table, &extra_dirs);
-                let has_shadow: Vec<bool> = crate::cas::parallel_map_bounded(
-                    &(0..shadow_cands.len()).collect::<Vec<_>>(),
-                    |&i| {
-                        let eid = shadow_cands[i];
-                        let e = &graph.edges[eid];
-                        let Some(out) = e.outputs.first() else { return false };
-                        let Some(rec) = v.records.get(out.as_str()) else { return false };
-                        idx.has_new_shadow(build_dir, &edge_inc_dirs[i], &e.inputs, &rec.dep_ids, &rec.shadow_ids)
-                    },
-                );
+                tp_sh_inc = ts0.elapsed().as_secs_f64() * 1000.0;
+                let ts1 = Instant::now();
+                let idx = shadow::ShadowIndex::build(build_dir, &v.table, &extra_dirs, &dir_snapshot);
+                tp_sh_build = ts1.elapsed().as_secs_f64() * 1000.0;
+                let ts2 = Instant::now();
+                let n_workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16).max(1);
+                let chunk_sz = shadow_cands.len().div_ceil(n_workers).max(1);
+                let mut has_shadow = vec![false; shadow_cands.len()];
+                std::thread::scope(|s| {
+                    let mut handles = Vec::new();
+                    for (chunk_idx, out_chunk) in has_shadow.chunks_mut(chunk_sz).enumerate() {
+                        let start = chunk_idx * chunk_sz;
+                        let cands = &shadow_cands[start..start + out_chunk.len()];
+                        let incs = &edge_inc_dirs[start..start + out_chunk.len()];
+                        let idx_ref = &idx;
+                        let edges_ref = &graph.edges;
+                        let records_ref = &v.records;
+                        handles.push(s.spawn(move || {
+                            let mut scratch = shadow::ShadowScratch::new(idx_ref.num_dirs());
+                            for (j, &eid) in cands.iter().enumerate() {
+                                let e = &edges_ref[eid];
+                                let Some(out) = e.outputs.first() else { continue };
+                                let Some(rec) = records_ref.get(out.as_str()) else { continue };
+                                out_chunk[j] = idx_ref.has_new_shadow_with_scratch(
+                                    build_dir,
+                                    &incs[j],
+                                    &e.inputs,
+                                    &rec.dep_ids,
+                                    &rec.shadow_ids,
+                                    &mut scratch,
+                                );
+                            }
+                        }));
+                    }
+                    for h in handles {
+                        let _ = h.join();
+                    }
+                });
+                tp_sh_query = ts2.elapsed().as_secs_f64() * 1000.0;
                 for (i, is_shadowed) in has_shadow.into_iter().enumerate() {
                     if is_shadowed {
-                        let eid = shadow_cands[i];
-                        locally_dirty.insert(eid);
-                        dirty.insert(eid);
+                        locally_dirty[shadow_cands[i]] = true;
                     }
                 }
             }
             DepsSource::Owned(_) => {
                 let mut folders = Folders::default();
-                for eid in shadow_cands {
+                for &eid in &shadow_cands {
                     let e = &graph.edges[eid];
                     if e.outputs.first().is_some_and(|o| deps_src.has_new_shadow(build_dir, e, o.as_str(), &mut folders)) {
-                        locally_dirty.insert(eid);
-                        dirty.insert(eid);
+                        locally_dirty[eid] = true;
                     }
                 }
             }
         }
     }
-    // Stage C: Linear transitive dirty propagation in topological order.
+
+    // Phase 3: Propagate dirty bits forward in topological order.
+    let mut dirty = locally_dirty.clone();
+    let mut dirty_list: Vec<usize> = Vec::new();
+    let mut runnable_total = 0usize;
     for &eid in &topo_order {
-        if dirty.contains(&eid) {
-            continue;
-        }
-        let e = &graph.edges[eid];
-        let mut trans = e.non_order_inputs().any(|p| graph.out_to_edge.get(p.as_str()).is_some_and(|d| dirty.contains(d)));
-        if !trans {
-            if let (DepsSource::View(v), Some(t2e)) = (&deps_src, table_to_edge.as_deref()) {
-                if let Some(o) = e.outputs.first() {
-                    if let Some(rec) = v.records.get(o.as_str()) {
-                        trans = rec.dep_ids.iter().any(|&id| t2e[id as usize].is_some_and(|d| dirty.contains(&d)));
-                    }
-                }
-            } else {
-                trans = found_deps_ref(e, &deps_src).any(|p| graph.out_to_edge.get(p).is_some_and(|d| dirty.contains(d)));
+        if !dirty[eid] {
+            let e = &graph.edges[eid];
+            let dep_dirty = e
+                .non_order_inputs()
+                .any(|p| graph.out_to_edge.get(p.as_str()).is_some_and(|&d| dirty[d]))
+                || match (&deps_src, &table_to_edge) {
+                    (DepsSource::View(v), Some(t2e)) => e
+                        .outputs
+                        .first()
+                        .and_then(|o| v.records.get(o.as_str()))
+                        .is_some_and(|rec| rec.dep_ids.iter().any(|&tid| t2e[tid as usize].is_some_and(|d| dirty[d]))),
+                    _ => found_deps_ref(e, &deps_src)
+                        .any(|p| graph.out_to_edge.get(p).is_some_and(|&d| dirty[d])),
+                };
+            if dep_dirty {
+                dirty[eid] = true;
             }
         }
-        if trans {
-            dirty.insert(eid);
+        if dirty[eid] {
+            dirty_list.push(eid);
+            if !graph.edges[eid].is_phony() {
+                runnable_total += 1;
+            }
         }
     }
     let tp_dirty = tp4.elapsed().as_secs_f64() * 1000.0;
 
-    let runnable_total = dirty.iter().filter(|&&eid| !graph.edges[eid].is_phony()).count();
     if runnable_total == 0 {
         if prof {
-            eprintln!("[profile] load_log_deps={tp_load:.1}ms plan={tp_plan:.1}ms collect={tp_collect:.1}ms({} paths) prestat={tp_prestat:.1}ms dirty+shadow={tp_dirty:.1}ms(shadow_checks={shadow_checks})", path_vec.len());
+            eprintln!("[profile] load_log_deps={tp_load:.1}ms plan={tp_plan:.1}ms collect={tp_collect:.1}ms({} paths) prestat={tp_prestat:.1}ms dirty+shadow={tp_dirty:.1}ms(shadow_checks={shadow_checks} inc={tp_sh_inc:.1}ms build={tp_sh_build:.1}ms query={tp_sh_query:.1}ms)", path_vec.len());
         }
         if crate::is_agent_mode() {
-            println!("{}", json!({"kaon": "build", "ok": true, "steps": 0, "up_to_date": true}));
+            println!(
+                "{}",
+                json!({
+                    "kaon": "build",
+                    "ok": true,
+                    "steps": 0,
+                    "up_to_date": true,
+                    "semantic_pruned_files": sem_pruned_files as i64,
+                    "semantic_pruned_edges": sem_pruned_edges as i64,
+                })
+            );
+        } else if sem_pruned_files > 0 {
+            println!(
+                "kaon: no work to do (semantic early-cutoff pruned {} edge(s) across {} comment/whitespace-only file(s)).",
+                sem_pruned_edges, sem_pruned_files
+            );
         } else {
             println!("kaon: no work to do.");
         }
         return Ok(0);
     }
 
-    // Compute critical-path weights using historical `.kaon/timings.txt` + build log.
+    // Compute critical-path weights using historical `.kaon/timings.txt` + build log (dense `Vec<u64>`).
     let tp5 = Instant::now();
     let timing_store = TimingStore::load(build_dir);
     let hist_cp = timing_store.critical_path_weights(graph);
-    let mut crit_weight: HashMap<usize, u64> = HashMap::with_capacity(dirty.len());
+    let mut crit_weight = vec![0u64; n_edges];
     for &eid in topo_order.iter().rev() {
-        if !dirty.contains(&eid) {
+        if !dirty[eid] {
             continue;
         }
-        let max_child = dependents
-            .get(&eid)
-            .map(|cs| cs.iter().filter_map(|c| crit_weight.get(c).copied()).max().unwrap_or(0))
-            .unwrap_or(0);
+        let max_child = dependents[eid].iter().map(|&c| crit_weight[c]).max().unwrap_or(0);
         let est_cp = edge_est_ms(&graph.edges[eid], &log).saturating_add(max_child);
-        let cp = est_cp.max(hist_cp.get(eid).copied().unwrap_or(0));
-        crit_weight.insert(eid, cp);
+        crit_weight[eid] = est_cp.max(hist_cp.get(eid).copied().unwrap_or(0));
     }
 
-    // Build ready heap & pending counts for dirty edges only.
-    let mut dirty_in_deg: HashMap<usize, usize> = HashMap::with_capacity(dirty.len());
+    // Build ready heap & pending counts for dirty edges only (dense `Vec<usize>`).
+    let mut dirty_in_deg = vec![0usize; n_edges];
     let mut ready_heap: BinaryHeap<ReadyItem> = BinaryHeap::new();
-    for &eid in &dirty {
-        let deg = prereqs.get(&eid).map_or(0, |ps| ps.iter().filter(|p| dirty.contains(p)).count());
-        dirty_in_deg.insert(eid, deg);
+    for &eid in &dirty_list {
+        let deg = prereqs[eid].iter().filter(|&&p| dirty[p]).count();
+        dirty_in_deg[eid] = deg;
         if deg == 0 {
-            ready_heap.push(ReadyItem { weight: crit_weight[&eid], edge_id: eid });
+            ready_heap.push(ReadyItem { weight: crit_weight[eid], edge_id: eid });
         }
     }
     let tp_cpm = tp5.elapsed().as_secs_f64() * 1000.0;
@@ -3420,13 +3684,11 @@ fn execute_graph(
                 let msg = if opt.verbose || e.description.is_empty() { &e.command } else { &e.description };
                 println!("[{step}/{runnable_total}] {msg}");
             }
-            if let Some(cs) = dependents.get(&item.edge_id) {
-                for &c in cs {
-                    if let Some(d) = dry_deg.get_mut(&c) {
-                        *d -= 1;
-                        if *d == 0 {
-                            dry_heap.push(ReadyItem { weight: crit_weight[&c], edge_id: c });
-                        }
+            for &c in &dependents[item.edge_id] {
+                if dry_deg[c] > 0 {
+                    dry_deg[c] -= 1;
+                    if dry_deg[c] == 0 {
+                        dry_heap.push(ReadyItem { weight: crit_weight[c], edge_id: c });
                     }
                 }
             }
@@ -3474,9 +3736,9 @@ fn execute_graph(
 
     struct Shared {
         ready: BinaryHeap<ReadyItem>,
-        in_deg: HashMap<usize, usize>,
-        changed_prereqs: HashSet<usize>,
-        skipped_by_cutoff: HashSet<usize>,
+        in_deg: Vec<usize>,
+        changed_prereqs: Vec<bool>,
+        skipped_by_cutoff: Vec<bool>,
         active_pools: HashMap<String, usize>,
         running: usize,
         reserved_rss_mb: u64,
@@ -3497,26 +3759,22 @@ fn execute_graph(
         fn unlock(
             &mut self,
             eid: usize,
-            dependents: &HashMap<usize, Vec<usize>>,
-            crit_weight: &HashMap<usize, u64>,
-            locally_dirty: &HashSet<usize>,
+            dependents: &[Vec<usize>],
+            crit_weight: &[u64],
+            locally_dirty: &[bool],
             unchanged: bool,
         ) {
-            if let Some(cs) = dependents.get(&eid) {
-                for &c in cs {
-                    if !unchanged {
-                        self.changed_prereqs.insert(c);
-                    }
-                    if let Some(d) = self.in_deg.get_mut(&c) {
-                        if *d > 0 {
-                            *d -= 1;
-                            if *d == 0 {
-                                if !locally_dirty.contains(&c) && !self.changed_prereqs.contains(&c) {
-                                    self.skipped_by_cutoff.insert(c);
-                                }
-                                self.ready.push(ReadyItem { weight: crit_weight[&c], edge_id: c });
-                            }
+            for &c in &dependents[eid] {
+                if !unchanged {
+                    self.changed_prereqs[c] = true;
+                }
+                if self.in_deg[c] > 0 {
+                    self.in_deg[c] -= 1;
+                    if self.in_deg[c] == 0 {
+                        if !locally_dirty[c] && !self.changed_prereqs[c] {
+                            self.skipped_by_cutoff[c] = true;
                         }
+                        self.ready.push(ReadyItem { weight: crit_weight[c], edge_id: c });
                     }
                 }
             }
@@ -3537,8 +3795,8 @@ fn execute_graph(
         Mutex::new(Shared {
             ready: ready_heap,
             in_deg: dirty_in_deg,
-            changed_prereqs: HashSet::new(),
-            skipped_by_cutoff: HashSet::new(),
+            changed_prereqs: vec![false; n_edges],
+            skipped_by_cutoff: vec![false; n_edges],
             active_pools: HashMap::new(),
             running: 0,
             reserved_rss_mb: 0,
@@ -3655,7 +3913,7 @@ fn execute_graph(
                                 *c = c.saturating_sub(1);
                             }
                         }
-                        let unchanged = st.skipped_by_cutoff.contains(&eid);
+                        let unchanged = st.skipped_by_cutoff[eid];
                         st.unlock(eid, dependents, crit_weight, locally_dirty, unchanged);
                         cvar.notify_all();
                         continue;
@@ -3668,7 +3926,7 @@ fn execute_graph(
                     let old_entries: Option<Vec<(String, LogEntry)>> = {
                         let st = lock.lock().unwrap();
                         let entry = |o: &String| Some((o.clone(), st.log.get(o)?.clone()));
-                        let entries = if st.skipped_by_cutoff.contains(&eid) {
+                        let entries = if st.skipped_by_cutoff[eid] {
                             edge.all_outputs().map(entry).collect::<Option<Vec<_>>>()
                         } else {
                             None
@@ -3985,6 +4243,49 @@ fn execute_graph(
     }
     if fs::read(join(build_dir, ".kaon_deps")).map(|b| kdep_needs_compaction(&b)).unwrap_or(true) {
         let _ = save_deps_db(build_dir, &st.deps_db);
+    }
+    if st.failures == 0 && opt.content_hash {
+        let mut sem_cache = load_sem_cache(build_dir);
+        let mut to_hash: HashSet<String> = HashSet::new();
+        for &eid in &dirty_list {
+            let e = &graph.edges[eid];
+            if e.is_phony() || e.generator {
+                continue;
+            }
+            for p in e.non_order_inputs() {
+                if is_sem_prunable_ext(p) {
+                    to_hash.insert(p.clone());
+                }
+            }
+            if let Some(out) = e.outputs.first() && let Some(de) = st.deps_db.get(out) {
+                for d in &de.deps {
+                    if is_sem_prunable_ext(d) {
+                        to_hash.insert(d.clone());
+                    }
+                }
+            }
+        }
+        let cands: Vec<String> = to_hash.into_iter().collect();
+        if !cands.is_empty() {
+            let updates: Vec<(String, u64, u64)> = crate::cas::parallel_map_bounded(&cands, |p| {
+                let mt = stat_mtime(build_dir, p)?;
+                if sem_cache.get(p).is_some_and(|&(prev_mt, _)| prev_mt == mt) {
+                    return None;
+                }
+                let bytes = fs::read(join(build_dir, p)).ok()?;
+                let h = crate::lithify::semantic_code_hash(&bytes)?;
+                Some((p.clone(), mt, h))
+            })
+            .into_iter()
+            .flatten()
+            .collect();
+            if !updates.is_empty() {
+                for (p, mt, h) in updates {
+                    sem_cache.insert(p, (mt, h));
+                }
+                save_sem_cache(build_dir, &sem_cache);
+            }
+        }
     }
     if let Some(ref trace_path) = opt.trace_file {
         write_perfetto_trace(trace_path, &st.traces)?;
@@ -5054,7 +5355,11 @@ default obj/a.o
         let src = DepsSource::from_bytes(&clean_bytes);
         assert!(matches!(src, DepsSource::View(_)));
         let root_id = g.out_to_edge["a.o"];
-        let plan = Plan::new(&g, &[root_id], &src, None).expect("plan with zero-copy KdepView");
+        let t2e: Option<Vec<Option<usize>>> = match &src {
+            DepsSource::View(v) => Some(v.table.iter().map(|&p| g.out_to_edge.get(p).copied()).collect()),
+            DepsSource::Owned(_) => None,
+        };
+        let plan = Plan::new(&g, &[root_id], &src, t2e.as_deref()).expect("plan with zero-copy KdepView");
         assert_eq!(plan.order, vec![g.out_to_edge["gen.h"], root_id]);
 
         // 2. Zero-copy parallel_prestat_refs must stat all borrowed paths cleanly.
@@ -5213,5 +5518,31 @@ default obj/a.o
         assert!(!kdep_needs_compaction(&kdep), "single incremental KDEP journal record should not force compaction");
         kdep.push(DEPS_JOURNAL_TAG);
         assert!(kdep_needs_compaction(&kdep), "truncated KDEP journal must trigger compaction");
+    }
+
+    #[test]
+    fn semantic_input_early_cutoff_roundtrip_and_invariance() {
+        let v1 = b"// top doc\nint add(int a, int b) {\n    return a + b; // sum\n}\n";
+        let v2 = b"/* rewritten doc */\nint add(int a, int b) {   \n    return a + b; /* same line */\n}\n";
+        let v3 = b"// shifted line\n\nint add(int a, int b) {\n    return a + b;\n}\n";
+        let v_date = b"const char* built = __DATE__;\n";
+
+        let h1 = crate::lithify::semantic_code_hash(v1).expect("v1 hash");
+        let h2 = crate::lithify::semantic_code_hash(v2).expect("v2 hash");
+        let h3 = crate::lithify::semantic_code_hash(v3).expect("v3 hash");
+        assert_eq!(h1, h2, "comment & trailing-whitespace edits on same lines must keep identical semantic hash");
+        assert_ne!(h1, h3, "line-number shift must change semantic hash for __LINE__ soundness");
+        assert!(crate::lithify::semantic_code_hash(v_date).is_none(), "__DATE__ must opt out of semantic cutoff");
+
+        let mut map = HashMap::new();
+        map.insert("inc/core.hpp".to_string(), (1_700_000_000_001, h1));
+        map.insert("src/main.cpp".to_string(), (1_700_000_000_002, h3));
+        let bytes = encode_sem_cache_bytes(&map);
+        let decoded = decode_sem_cache_bytes(&bytes);
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded.get("inc/core.hpp"), Some(&(1_700_000_000_001, h1)));
+        assert_eq!(decoded.get("src/main.cpp"), Some(&(1_700_000_000_002, h3)));
+        assert!(is_sem_prunable_ext("inc/core.hpp"));
+        assert!(!is_sem_prunable_ext("build.shuriken"));
     }
 }

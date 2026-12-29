@@ -6,10 +6,12 @@ extern crate substrate_json;
 mod backend;
 mod cas;
 mod clang_sema;
+mod cmake_compat;
 mod cmake_front;
 mod ide_cli;
 mod cpp_index;
 mod cpp_modules;
+mod daemon;
 mod exec;
 mod fmt;
 #[cfg(test)]
@@ -23,6 +25,7 @@ mod live;
 mod lsif;
 mod lsp;
 mod machine_file;
+mod meson_compat;
 mod options;
 mod parse;
 mod pgo;
@@ -80,11 +83,12 @@ Compare across commits (e.g. benchmarks):
 
 Build, test & watch:
   kaon setup [options] BUILD_FOLDER [SOURCE_FOLDER]
-  kaon compile [-C BUILD_FOLDER] [-j N] [-v] [--cas] [--retrain] [--mem-limit MB] [--trace FILE] [--save NAME] [-t TOOL] [TARGET...]
+  kaon compile [-C BUILD_FOLDER] [-j N] [-v] [--cas] [--retrain] [--no-daemon] [--mem-limit MB] [--trace FILE] [--save NAME] [-t TOOL] [TARGET...]
   kaon test [-C BUILD_FOLDER] [--affected] [--since REF] [options] [TEST...]
   kaon configure [BUILD_FOLDER] [-Doption=value...]
   kaon clean [-C BUILD_FOLDER] [--dry-run]
   kaon watch [-C BUILD_FOLDER] [--test] [--affected] [--poll] [--interval MS] [--once]
+  kaon daemon [start|stop|status] [-C BUILD_FOLDER]
   kaon ide [-C BUILD_FOLDER]    sync compile_commands.json & rust-project.json to project root
 
 Build graph & diagnostics:
@@ -412,6 +416,7 @@ fn command(args: &[String]) -> Result<u8, String> {
         Some("doctor") => introspect::doctor(&args[1..]),
         Some("clean") => introspect::clean(&args[1..]),
         Some("watch") => runner::watch(&args[1..]),
+        Some("daemon") => daemon::daemon_cmd(&args[1..]),
         Some("ide") => runner::ide(&args[1..]),
         Some("fmt") => fmt::fmt_cmd(&args[1..]),
         Some("cache") => lithify::cache_cmd(&args[1..]),
@@ -478,7 +483,14 @@ impl State {
     }
 
     pub fn load(build: &str) -> Result<State, String> {
-        let text = read(&Self::path(build)).map_err(|_| format!("{build} isn't a build folder of Kaon"))?;
+        let Ok(text) = read(&Self::path(build)) else {
+            if let Some(src) = meson_compat::load_meson_source_dir(build)
+                .or_else(|| cmake_compat::load_cmake_source_dir(build))
+            {
+                return Ok(State { src, ..State::default() });
+            }
+            return Err(format!("{build} isn't a build folder of Kaon, Meson, or CMake"));
+        };
         let j: Json = json::from_str(&text).map_err(|e| format!("{}: {e}", Self::path(build)))?;
         let list = |k: &str| -> Vec<String> {
             j[k].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default()
@@ -532,6 +544,7 @@ fn define(state: &mut State, text: &str) -> Result<(), String> {
 
 fn setup(args: &[String]) -> Result<u8, String> {
     let mut new = State::default();
+    let mut undefines: Vec<String> = Vec::new();
     let mut folders = Vec::new();
     let (mut wipe, mut clear) = (false, false);
     let mut i = 0;
@@ -545,6 +558,19 @@ fn setup(args: &[String]) -> Result<u8, String> {
             new.options.insert("buildtype".into(), v);
         } else if let Some(v) = value_of(args, &mut i, "--profile")? {
             new.profile = Some(v);
+        } else if a == "-C" {
+            i += 1;
+            let cf = args.get(i).ok_or("-C needs a CMake cache file")?;
+            let entry = new.options.entry("CMAKE_INITIAL_CACHE".into()).or_default();
+            if !entry.is_empty() {
+                entry.push(';');
+            }
+            entry.push_str(cf);
+        } else if a == "-U" {
+            i += 1;
+            undefines.push(args.get(i).ok_or("-U needs a variable name")?.clone());
+        } else if let Some(u) = a.strip_prefix("-U") {
+            undefines.push(u.to_string());
         } else if a == "-D" {
             i += 1;
             define(&mut new, args.get(i).ok_or("-D needs an option")?)?;
@@ -577,7 +603,7 @@ fn setup(args: &[String]) -> Result<u8, String> {
     let src = match &old {
         Some(o) if !has(&src) => o.src.clone(),
         _ if has(&src) => src,
-        _ => return Err(format!("{src} has no kaon.build")),
+        _ => return Err(format!("{src} has no kaon.build, meson.build, or CMakeLists.txt")),
     };
     if build == src {
         return Err("the build folder can't be the source folder".into());
@@ -587,6 +613,10 @@ fn setup(args: &[String]) -> Result<u8, String> {
         _ => State::default(),
     };
     state.src = src;
+    for u in &undefines {
+        state.options.retain(|k, _| cmake_compat::strip_cmake_type(k).0 != u.as_str());
+        new.options.retain(|k, _| cmake_compat::strip_cmake_type(k).0 != u.as_str());
+    }
     change_options(&mut state, new.options);
     if new.profile.is_some() {
         state.profile = new.profile;
@@ -603,11 +633,25 @@ fn setup(args: &[String]) -> Result<u8, String> {
 
 fn configure(args: &[String]) -> Result<u8, String> {
     let mut changes = State::default();
+    let mut undefines: Vec<String> = Vec::new();
     let mut build = None;
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
-        if a == "-D" {
+        if a == "-C" {
+            i += 1;
+            let cf = args.get(i).ok_or("-C needs a CMake cache file")?;
+            let entry = changes.options.entry("CMAKE_INITIAL_CACHE".into()).or_default();
+            if !entry.is_empty() {
+                entry.push(';');
+            }
+            entry.push_str(cf);
+        } else if a == "-U" {
+            i += 1;
+            undefines.push(args.get(i).ok_or("-U needs a variable name")?.clone());
+        } else if let Some(u) = a.strip_prefix("-U") {
+            undefines.push(u.to_string());
+        } else if a == "-D" {
             i += 1;
             define(&mut changes, args.get(i).ok_or("-D needs an option")?)?;
         } else if let Some(d) = a.strip_prefix("-D") {
@@ -620,10 +664,19 @@ fn configure(args: &[String]) -> Result<u8, String> {
         i += 1;
     }
     let build = build.unwrap_or_else(|| absolute("."));
+    let has_kaon_setup = is_file(&State::path(&build));
+    let is_pure_meson = !has_kaon_setup && meson_compat::is_meson_build_dir(&build);
+    let is_pure_cmake = !has_kaon_setup && !is_pure_meson && cmake_compat::is_cmake_build_dir(&build);
     let mut state = State::load(&build)?;
-    if changes.options.is_empty() {
-        let text = read(&format!("{build}/kaon-private/options.json"))?;
-        let j: Json = json::from_str(&text)?;
+    if changes.options.is_empty() && undefines.is_empty() {
+        let j: Json = if is_pure_meson {
+            meson_compat::load_meson_options(&build)?
+        } else if is_pure_cmake {
+            cmake_compat::load_cmake_options(&build)?
+        } else {
+            let text = read(&format!("{build}/kaon-private/options.json"))?;
+            json::from_str(&text)?
+        };
         for (title, project) in [("Project options", true), ("Built-in options", false)] {
             println!("{}", paint(title, 1));
             for o in j.as_array().into_iter().flatten().filter(|o| o["project"] == project) {
@@ -633,6 +686,18 @@ fn configure(args: &[String]) -> Result<u8, String> {
             println!();
         }
         return Ok(0);
+    }
+    if is_pure_meson {
+        meson_compat::reconfigure_meson_build(&build, &changes.options)?;
+        return Ok(0);
+    }
+    if is_pure_cmake {
+        cmake_compat::reconfigure_cmake_build(&build, &changes.options, &undefines)?;
+        return Ok(0);
+    }
+    for u in &undefines {
+        state.options.retain(|k, _| cmake_compat::strip_cmake_type(k).0 != u.as_str());
+        changes.options.retain(|k, _| cmake_compat::strip_cmake_type(k).0 != u.as_str());
     }
     change_options(&mut state, changes.options);
     generate(&state, &build, false, true)?;
@@ -645,9 +710,13 @@ fn compile(args: &[String]) -> Result<u8, String> {
     let mut args = args.to_vec();
     let save = versions::take(&mut args, "--save")?;
     let mut retrain = false;
+    let mut no_daemon = false;
     args.retain(|a| {
         if a == "--retrain" {
             retrain = true;
+            false
+        } else if a == "--no-daemon" {
+            no_daemon = true;
             false
         } else {
             true
@@ -668,13 +737,22 @@ fn compile(args: &[String]) -> Result<u8, String> {
     if !pass.iter().any(|a| a == "-t" || a == "--dry-run" || a == "clean") {
         pgo::before_compile(&build, retrain)?;
     }
-    let Some(save) = save else { return runner::shuriken(&build, &pass) };
+    let run_build = || -> Result<u8, String> {
+        if !no_daemon
+            && !retrain
+            && let Some(res) = daemon::try_compile_with_daemon(&build, &pass)
+        {
+            return res;
+        }
+        runner::shuriken(&build, &pass)
+    };
+    let Some(save) = save else { return run_build() };
     let how = exec::parse_exec_args(&pass)?;
     if how.subtool.is_some() || how.dry_run {
         return Err("--save is only for building".into());
     }
     let to = versions::save_folder(&State::load(&build)?.src, &save);
-    let code = runner::shuriken(&build, &pass)?;
+    let code = run_build()?;
     if code == 0 {
         versions::save(&build, &to, &how.targets)?;
     }
@@ -804,7 +882,9 @@ fn generate(state: &State, build: &str, clear: bool, by_hand: bool) -> Result<()
         xclang::apply_target(&mut i, &target, native)?;
     }
 
-    let is_cmake = build_file(&i.src) == Some("CMakeLists.txt");
+    let root_bf = build_file(&i.src);
+    let is_cmake = root_bf == Some("CMakeLists.txt");
+    let is_meson = root_bf == Some("meson.build");
     if is_cmake {
         let outcome = cmake_front::run_native(&mut i);
         cache.save();
@@ -817,11 +897,17 @@ fn generate(state: &State, build: &str, clear: bool, by_hand: bool) -> Result<()
     } else {
         let result = i.run_file();
         cache.save();
-        result.map_err(|e| match e.at {
-            Some((file, 0)) => format!("{file}: {}", e.msg),
-            Some((file, line)) => format!("{file}:{line}: {}", e.msg),
-            None => e.msg,
-        })?;
+        if let Err(e) = result {
+            let formatted = match e.at {
+                Some((file, 0)) => format!("{file}: {}", e.msg),
+                Some((file, line)) => format!("{file}:{line}: {}", e.msg),
+                None => e.msg,
+            };
+            if is_meson && meson_compat::should_try_bridge(&formatted) && which("meson").is_some() {
+                return meson_compat::run_bridge(state, build, &i, &formatted);
+            }
+            return Err(formatted);
+        }
     }
     if i.project_name.is_empty() {
         return Err(format!("{} doesn't call project()", build_file(&i.src).unwrap_or("kaon.build")));

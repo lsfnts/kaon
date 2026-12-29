@@ -69,7 +69,10 @@ pub fn check_out(src: &str, rev: &str) -> Result<Commit, String> {
     }
     let there = normalize(&join(&to, &sub));
     if build_file(&there).is_none() {
-        return Err(format!("{rev} has no kaon.build in {}", if sub.is_empty() { "its top folder" } else { &sub }));
+        return Err(format!(
+            "{rev} has no kaon.build, meson.build, or CMakeLists.txt in {}",
+            if sub.is_empty() { "its top folder" } else { &sub }
+        ));
     }
     if !is_file(&done) {
         copy_subprojects(src, &there)?;

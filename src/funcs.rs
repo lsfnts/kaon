@@ -384,7 +384,7 @@ impl Interp {
                 let old = std::mem::take(&mut self.subdir);
                 self.subdir = join(&old, &d);
                 if build_file(&join(&self.src, &self.subdir)).is_none() {
-                    bail!("the folder `{}` has no kaon.build", self.subdir);
+                    bail!("the folder `{}` has no kaon.build or meson.build", self.subdir);
                 }
                 mkdir(&join(&self.build, &self.subdir))?;
                 self.run_file()?;
@@ -689,8 +689,8 @@ impl Interp {
         self.project_license = license;
 
         let dir = join(&self.src, &self.project_dir);
-        let opts_path = join(&dir, "kaon.options");
-        if is_file(&opts_path) {
+        if let Some(opt_name) = options_file(&dir) {
+            let opts_path = join(&dir, opt_name);
             self.regen.push(opts_path.clone());
             self.read_options(&opts_path)?;
         }

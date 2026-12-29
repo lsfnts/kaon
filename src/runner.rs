@@ -265,12 +265,25 @@ pub fn test(args: &[String]) -> Result<u8, String> {
     }
     let file = join(&build, "kaon-private/tests.json");
     let load = || -> Result<Json, String> {
-        let text = read(&file).map_err(|_| format!("{build} isn't a build folder of Kaon"))?;
-        json::from_str(&text).map_err(|e| format!("{file}: {e}"))
+        if let Ok(text) = read(&file) {
+            return json::from_str(&text).map_err(|e| format!("{file}: {e}"));
+        }
+        if crate::meson_compat::is_meson_build_dir(&build) {
+            return crate::meson_compat::load_meson_tests(&build);
+        }
+        if crate::cmake_compat::is_cmake_build_dir(&build) {
+            return crate::cmake_compat::load_cmake_tests(&build);
+        }
+        Err(format!("{build} isn't a build folder of Kaon, Meson, or CMake"))
     };
     load()?;
     if rebuild && !list {
-        let code = shuriken(&build, &["all".into(), "kaon-test-prereq".into()])?;
+        let targets: Vec<String> = if is_file(&join(&build, "build.shuriken")) {
+            vec!["all".into(), "kaon-test-prereq".into()]
+        } else {
+            vec!["all".into()]
+        };
+        let code = shuriken(&build, &targets)?;
         if code != 0 {
             return Ok(code);
         }
@@ -474,6 +487,7 @@ pub fn test(args: &[String]) -> Result<u8, String> {
     }
     progress.finish();
 
+    let _ = mkdir(&join(&build, "kaon-private"));
     let log_file = join(&build, "kaon-private/testlog.txt");
     std::fs::write(&log_file, log.into_inner().unwrap()).map_err(|e| format!("can't write {log_file}: {e}"))?;
     let [ok, fail, skip, timeout] = counts.into_inner().unwrap();
@@ -738,9 +752,7 @@ pub fn watch(args: &[String]) -> Result<u8, String> {
     let state = crate::State::load(&build)?;
 
     let collect_files = |build: &str| -> Result<(Vec<String>, Vec<String>), String> {
-        let p = join(build, "kaon-private/introspect.json");
-        let text = read(&p).map_err(|_| format!("{build} isn't a configured Kaon build folder"))?;
-        let meta: Json = json::from_str(&text).map_err(|e| format!("{p}: {e}"))?;
+        let meta = crate::introspect::load_introspect(build)?;
         let mut buildsys: Vec<String> = meta["buildsystem_files"]
             .as_array()
             .into_iter()
@@ -821,6 +833,11 @@ pub fn watch(args: &[String]) -> Result<u8, String> {
                         buildsys.iter().any(|b| b == *p)
                             || p.ends_with("kaon.build")
                             || p.ends_with("kaon.options")
+                            || p.ends_with("meson.build")
+                            || p.ends_with("meson.options")
+                            || p.ends_with("meson_options.txt")
+                            || p.ends_with("CMakeLists.txt")
+                            || p.ends_with(".cmake")
                     });
                     (bs, !bs)
                 }
@@ -847,11 +864,17 @@ pub fn watch(args: &[String]) -> Result<u8, String> {
             continue;
         }
         if bs_changed {
-            println!("\n{} buildsystem change detected, reconfiguring...", paint("[watch]", 36));
-            let st = Command::new(&me).args(["regenerate", &build]).status().map_err(|e| format!("regenerate: {e}"))?;
-            if !st.success() {
-                eprintln!("{} reconfigure failed", paint("[watch]", 31));
-                continue;
+            let is_external_ninja = !is_file(&join(&build, "kaon-private/setup.json"))
+                && (crate::meson_compat::is_meson_build_dir(&build) || crate::cmake_compat::is_cmake_build_dir(&build));
+            if !is_external_ninja {
+                println!("\n{} buildsystem change detected, reconfiguring...", paint("[watch]", 36));
+                let st = Command::new(&me).args(["regenerate", &build]).status().map_err(|e| format!("regenerate: {e}"))?;
+                if !st.success() {
+                    eprintln!("{} reconfigure failed", paint("[watch]", 31));
+                    continue;
+                }
+            } else {
+                println!("\n{} buildsystem change detected, rebuilding (auto-regenerate)...", paint("[watch]", 36));
             }
             if let Ok((new_bs, new_src)) = collect_files(&build) {
                 buildsys = new_bs;
