@@ -2859,20 +2859,21 @@ pub fn run_build(build_dir: &str, args: &[String]) -> Result<u8, String> {
     let prof = std::env::var("KAON_PROFILE_STARTUP").is_ok_and(|v| !v.is_empty() && v != "0");
     let t0 = Instant::now();
     let opt = parse_exec_args(args)?;
-    let mut graph = load_graph(build_dir)?;
-    let t_graph = t0.elapsed().as_secs_f64() * 1000.0;
-
     if let Some(ref tool) = opt.subtool {
+        let graph = load_graph(build_dir)?;
         return run_subtool(build_dir, &graph, tool, &opt.targets);
     }
 
-    // Load raw .kaon_log and .kaon_deps once concurrently and reuse across regen check, std-module check, and execute_graph.
-    let t_regen_start = Instant::now();
-    let (mut log_raw, mut deps_raw) = std::thread::scope(|s| {
+    // Overlap load_graph with raw .kaon_log and .kaon_deps disk reads concurrently.
+    let (graph_res, mut log_raw, mut deps_raw) = std::thread::scope(|s| {
         let log_h = s.spawn(|| LogSource::load_raw(build_dir));
-        let deps_raw = fs::read(join(build_dir, ".kaon_deps")).unwrap_or_default();
-        (log_h.join().unwrap_or_default(), deps_raw)
+        let deps_h = s.spawn(|| fs::read(join(build_dir, ".kaon_deps")).unwrap_or_default());
+        let g = load_graph(build_dir);
+        (g, log_h.join().unwrap_or_default(), deps_h.join().unwrap_or_default())
     });
+    let mut graph = graph_res?;
+    let t_graph = t0.elapsed().as_secs_f64() * 1000.0;
+    let t_regen_start = Instant::now();
     let mut regenerated = false;
 
     // Step 1: Auto-regenerate if `build.shuriken` (or Meson/CMake `build.ninja`) itself is dirty.
@@ -3575,44 +3576,47 @@ fn execute_graph(
                         }
                     }
                 }
+                let mut active_table = vec![false; v.table.len()];
+                for &eid in &shadow_cands {
+                    if let Some(rec) = graph.edges[eid].outputs.first().and_then(|o| v.records.get(o.as_str())) {
+                        for &tid in &rec.dep_ids {
+                            active_table[tid as usize] = true;
+                        }
+                    }
+                }
                 tp_sh_inc = ts0.elapsed().as_secs_f64() * 1000.0;
                 let ts1 = Instant::now();
-                let idx = shadow::ShadowIndex::build(build_dir, &v.table, &extra_dirs, &dir_snapshot);
+                let idx = shadow::ShadowIndex::build_active(build_dir, &v.table, &extra_dirs, &dir_snapshot, Some(&active_table));
                 tp_sh_build = ts1.elapsed().as_secs_f64() * 1000.0;
                 let ts2 = Instant::now();
                 let n_workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16).max(1);
                 let chunk_sz = shadow_cands.len().div_ceil(n_workers).max(1);
-                let mut has_shadow = vec![false; shadow_cands.len()];
-                std::thread::scope(|s| {
-                    let mut handles = Vec::new();
-                    for (chunk_idx, out_chunk) in has_shadow.chunks_mut(chunk_sz).enumerate() {
-                        let start = chunk_idx * chunk_sz;
-                        let cands = &shadow_cands[start..start + out_chunk.len()];
-                        let incs = &edge_inc_dirs[start..start + out_chunk.len()];
-                        let idx_ref = &idx;
-                        let edges_ref = &graph.edges;
-                        let records_ref = &v.records;
-                        handles.push(s.spawn(move || {
-                            let mut scratch = shadow::ShadowScratch::new(idx_ref.num_dirs());
-                            for (j, &eid) in cands.iter().enumerate() {
-                                let e = &edges_ref[eid];
-                                let Some(out) = e.outputs.first() else { continue };
-                                let Some(rec) = records_ref.get(out.as_str()) else { continue };
-                                out_chunk[j] = idx_ref.has_new_shadow_with_scratch(
-                                    build_dir,
-                                    &incs[j],
-                                    &e.inputs,
-                                    &rec.dep_ids,
-                                    &rec.shadow_ids,
-                                    &mut scratch,
-                                );
-                            }
-                        }));
+                let q_ranges: Vec<(usize, usize)> = (0..shadow_cands.len())
+                    .step_by(chunk_sz)
+                    .map(|s| (s, (s + chunk_sz).min(shadow_cands.len())))
+                    .collect();
+                let chunk_hits: Vec<Vec<bool>> = crate::cas::parallel_map_bounded(&q_ranges, |&(start, end)| {
+                    let mut out = vec![false; end - start];
+                    let mut scratch = shadow::ShadowScratch::new(idx.num_dirs());
+                    for (j, &eid) in shadow_cands[start..end].iter().enumerate() {
+                        let e = &graph.edges[eid];
+                        let Some(out_path) = e.outputs.first() else { continue };
+                        let Some(rec) = v.records.get(out_path.as_str()) else { continue };
+                        out[j] = idx.has_new_shadow_with_scratch(
+                            build_dir,
+                            &edge_inc_dirs[start + j],
+                            &e.inputs,
+                            &rec.dep_ids,
+                            &rec.shadow_ids,
+                            &mut scratch,
+                        );
                     }
-                    for h in handles {
-                        let _ = h.join();
-                    }
+                    out
                 });
+                let mut has_shadow = Vec::with_capacity(shadow_cands.len());
+                for mut c in chunk_hits {
+                    has_shadow.append(&mut c);
+                }
                 tp_sh_query = ts2.elapsed().as_secs_f64() * 1000.0;
                 for (i, is_shadowed) in has_shadow.into_iter().enumerate() {
                     if is_shadowed {

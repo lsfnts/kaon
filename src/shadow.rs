@@ -628,35 +628,57 @@ impl<'a> ShadowIndex<'a> {
         self.num_to_dir_len
     }
 
+    #[allow(dead_code)]
     pub fn build(
         build_dir: &str,
         table: &'a [&'a str],
         extra_dirs: &[String],
         pre_scanned: &DirSnapshot,
     ) -> Self {
+        Self::build_active(build_dir, table, extra_dirs, pre_scanned, None)
+    }
+
+    pub fn build_active(
+        build_dir: &str,
+        table: &'a [&'a str],
+        extra_dirs: &[String],
+        pre_scanned: &DirSnapshot,
+        active: Option<&[bool]>,
+    ) -> Self {
         struct RawHdr<'a> {
-            own: String,
             dir: &'a str,
             is_abs: bool,
             searched: bool,
-            ends: Vec<(usize, String)>,
+            ends: [(u32, u32); 5],
+            ends_len: u8,
         }
 
         let prof = std::env::var_os("KAON_PROFILE_STARTUP").is_some();
         let tb0 = std::time::Instant::now();
         let all_abs_inc: Vec<&str> = extra_dirs.iter().filter(|d| is_abs(d)).map(String::as_str).collect();
 
-        // 1. Precompute header metadata once per unique table entry in parallel.
-        let raw_headers: Vec<Option<RawHdr<'a>>> = crate::cas::parallel_map_bounded(table, |&p| {
+        // 1. Precompute stack-inline header metadata once per active table entry (zero heap allocs).
+        let n_table = table.len();
+        let indices: Vec<usize> = (0..n_table).collect();
+        let raw_headers: Vec<Option<RawHdr<'a>>> = crate::cas::parallel_map_bounded(&indices, |&idx| {
+            if active.is_some_and(|a| !a[idx]) {
+                return None;
+            }
+            let p = table[idx];
             let ext = crate::util::ext(p);
             if matches!(ext, "rs" | "pcm" | "pch" | "gch" | "rlib" | "rmeta") {
                 return None;
             }
             let abs = is_abs(p);
             let searched = !abs || all_abs_inc.iter().any(|d| p.starts_with(d));
-            let starts = p.rmatch_indices('/').map(|(i, _)| i + 1).chain((!abs).then_some(0)).take(5);
-            let ends = starts.map(|i| (i, key(p[i..].split('/').next().unwrap_or_default()))).collect();
-            Some(RawHdr { own: key(&full(build_dir, p)), dir: dirname(p), is_abs: abs, searched, ends })
+            let mut ends = [(0u32, 0u32); 5];
+            let mut ends_len = 0u8;
+            for i in p.rmatch_indices('/').map(|(i, _)| i + 1).chain((!abs).then_some(0)).take(5) {
+                let fe = p[i..].find('/').map_or(p.len(), |s| i + s);
+                ends[ends_len as usize] = (i as u32, fe as u32);
+                ends_len += 1;
+            }
+            Some(RawHdr { dir: dirname(p), is_abs: abs, searched, ends, ends_len })
         });
         let tb1 = std::time::Instant::now();
 
@@ -718,9 +740,8 @@ impl<'a> ShadowIndex<'a> {
         }
         let tb4 = std::time::Instant::now();
 
-        // 3. Pre-resolve all real shadow hits once per unique table entry using lock-free
-        // level-by-level parallel BFS: every intermediate directory is verified to exist before
-        // scanning and each unique directory is scanned at most once (zero RwLock, zero wasted probes).
+        // 3. Pre-resolve all real shadow hits once per active table entry on the zero-spawn persistent pool,
+        // with lazy `own` path normalization and level-by-level parallel BFS for unknown intermediate dirs.
         struct PendingHit {
             idx: u32,
             num: u32,
@@ -757,11 +778,12 @@ impl<'a> ShadowIndex<'a> {
             }
         }
 
-        let n_table = table.len();
         let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16).max(1);
         let chunk_size = n_table.div_ceil(workers).max(1);
-        let mut table_headers: Vec<Option<HeaderEnds<'a>>> = (0..n_table).map(|_| None).collect();
-        let mut pending: Vec<PendingHit> = Vec::new();
+        let ranges: Vec<(usize, usize)> = (0..n_table)
+            .step_by(chunk_size)
+            .map(|s| (s, (s + chunk_size).min(n_table)))
+            .collect();
 
         let raw_ref = &raw_headers;
         let dir_cache_ref = &dir_cache;
@@ -770,103 +792,125 @@ impl<'a> ShadowIndex<'a> {
         let holders_ref = &holders;
         let get_listing_ref = &get_listing;
 
-        let pending_chunks: Vec<Vec<PendingHit>> = std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(workers);
-            for (ci, out_chunk) in table_headers.chunks_mut(chunk_size).enumerate() {
-                let start_idx = ci * chunk_size;
-                handles.push(s.spawn(move || {
-                    let mut there_buf = String::with_capacity(256);
-                    let mut key_buf = String::with_capacity(64);
-                    let mut pend: Vec<PendingHit> = Vec::new();
-                    for (off, slot) in out_chunk.iter_mut().enumerate() {
-                        let idx = start_idx + off;
-                        let Some(hdr) = raw_ref[idx].as_ref() else { continue };
-                        let p = table[idx];
-                        let dir_num = if hdr.searched {
-                            dir_cache_ref
-                                .get(hdr.dir)
-                                .and_then(|fd| dir_to_num_ref.get(fd))
-                                .copied()
-                                .unwrap_or(u32::MAX)
+        let chunk_results: Vec<(Vec<Option<HeaderEnds<'a>>>, Vec<PendingHit>)> =
+            crate::cas::parallel_map_bounded(&ranges, |&(start_idx, end_idx)| {
+                let mut out_chunk: Vec<Option<HeaderEnds<'a>>> = Vec::with_capacity(end_idx - start_idx);
+                let mut there_buf = String::with_capacity(256);
+                let mut key_buf = String::with_capacity(64);
+                let mut own_buf = String::with_capacity(256);
+                let mut pend: Vec<PendingHit> = Vec::new();
+                for idx in start_idx..end_idx {
+                    let Some(hdr) = raw_ref[idx].as_ref() else {
+                        out_chunk.push(None);
+                        continue;
+                    };
+                    let p = table[idx];
+                    let dir_num = if hdr.searched {
+                        dir_cache_ref
+                            .get(hdr.dir)
+                            .and_then(|fd| dir_to_num_ref.get(fd))
+                            .copied()
+                            .unwrap_or(u32::MAX)
+                    } else {
+                        u32::MAX
+                    };
+                    let mut own_ready = false;
+                    let mut hits: Vec<(u32, u32)> = Vec::new();
+                    for &(start_u32, fe_u32) in &hdr.ends[..hdr.ends_len as usize] {
+                        let start = start_u32 as usize;
+                        let first_raw = &p[start..fe_u32 as usize];
+                        let hlist = if cfg!(windows) {
+                            fill_key(&mut key_buf, first_raw);
+                            holders_ref.get(key_buf.as_str())
                         } else {
-                            u32::MAX
+                            holders_ref.get(first_raw)
                         };
-                        let mut hits: Vec<(u32, u32)> = Vec::new();
-                        for (start, first) in &hdr.ends {
-                            let Some(hlist) = holders_ref.get(first.as_str()) else { continue };
-                            let name = &p[*start..];
-                            let slash = name.find('/');
-                            for &(num, is_dir) in hlist {
-                                let Some(sl) = slash else {
-                                    if is_dir || num == dir_num {
+                        let Some(hlist) = hlist else { continue };
+                        let name = &p[start..];
+                        let slash = if (fe_u32 as usize) < p.len() { Some(fe_u32 as usize - start) } else { None };
+                        for &(num, is_dir) in hlist {
+                            let Some(sl) = slash else {
+                                if is_dir || num == dir_num {
+                                    continue;
+                                }
+                                if dir_num == u32::MAX {
+                                    if !own_ready {
+                                        own_buf = key(&full(build_dir, p));
+                                        own_ready = true;
+                                    }
+                                    if eq_joined_own(&num_to_dir_ref[num as usize], name, &own_buf) {
                                         continue;
                                     }
-                                    if dir_num != u32::MAX || !eq_joined_own(&num_to_dir_ref[num as usize], name, &hdr.own) {
-                                        hits.push((num, *start as u32));
-                                    }
-                                    continue;
+                                }
+                                hits.push((num, start_u32));
+                                continue;
+                            };
+                            if !is_dir {
+                                continue;
+                            }
+                            let base_dir = &num_to_dir_ref[num as usize];
+                            if !own_ready {
+                                own_buf = key(&full(build_dir, p));
+                                own_ready = true;
+                            }
+                            if eq_joined_own(base_dir, name, &own_buf) {
+                                continue;
+                            }
+                            // Walk all already-known intermediate directories in-worker (zero heap allocs)
+                            // before falling back to BFS only when an unknown directory needs OS scanning.
+                            there_buf.clear();
+                            let bt = base_dir.trim_end_matches('/');
+                            there_buf.push_str(bt);
+                            if !bt.is_empty() {
+                                there_buf.push('/');
+                            }
+                            there_buf.push_str(&name[..sl]);
+                            let mut rest_off = start + sl + 1;
+                            loop {
+                                let known = dir_to_num_ref
+                                    .get(there_buf.as_str())
+                                    .map(|&n| get_listing_ref(n as usize))
+                                    .or_else(|| pre_scanned.get(there_buf.as_str()));
+                                let Some(listing) = known else {
+                                    pend.push(PendingHit {
+                                        idx: idx as u32,
+                                        num,
+                                        start: start_u32,
+                                        cur_dir: there_buf.clone(),
+                                        rest_off: rest_off as u32,
+                                    });
+                                    break;
                                 };
-                                if !is_dir {
-                                    continue;
-                                }
-                                let base_dir = &num_to_dir_ref[num as usize];
-                                if eq_joined_own(base_dir, name, &hdr.own) {
-                                    continue;
-                                }
-                                // Walk all already-known intermediate directories in-worker (zero heap allocs)
-                                // before falling back to BFS only when an unknown directory needs OS scanning.
-                                there_buf.clear();
-                                let bt = base_dir.trim_end_matches('/');
-                                there_buf.push_str(bt);
-                                if !bt.is_empty() {
-                                    there_buf.push('/');
-                                }
-                                there_buf.push_str(&name[..sl]);
-                                let mut rest_off = *start + sl + 1;
-                                loop {
-                                    let known = dir_to_num_ref
-                                        .get(there_buf.as_str())
-                                        .map(|&n| get_listing_ref(n as usize))
-                                        .or_else(|| pre_scanned.get(there_buf.as_str()));
-                                    let Some(listing) = known else {
-                                        pend.push(PendingHit {
-                                            idx: idx as u32,
-                                            num,
-                                            start: *start as u32,
-                                            cur_dir: there_buf.clone(),
-                                            rest_off: rest_off as u32,
-                                        });
-                                        break;
-                                    };
-                                    let rest = &p[rest_off..];
-                                    if let Some(nsl) = rest.find('/') {
-                                        let comp = &rest[..nsl];
-                                        fill_key(&mut key_buf, comp);
-                                        if listing.get(key_buf.as_str()).is_some_and(|i| i.is_dir) {
-                                            there_buf.push('/');
-                                            there_buf.push_str(comp);
-                                            rest_off += nsl + 1;
-                                            continue;
-                                        }
-                                        break;
-                                    } else {
-                                        fill_key(&mut key_buf, rest);
-                                        if listing.get(key_buf.as_str()).is_some_and(|i| !i.is_dir) {
-                                            hits.push((num, *start as u32));
-                                        }
-                                        break;
+                                let rest = &p[rest_off..];
+                                if let Some(nsl) = rest.find('/') {
+                                    let comp = &rest[..nsl];
+                                    fill_key(&mut key_buf, comp);
+                                    if listing.get(key_buf.as_str()).is_some_and(|i| i.is_dir) {
+                                        there_buf.push('/');
+                                        there_buf.push_str(comp);
+                                        rest_off += nsl + 1;
+                                        continue;
                                     }
+                                    break;
+                                } else {
+                                    fill_key(&mut key_buf, rest);
+                                    if listing.get(key_buf.as_str()).is_some_and(|i| !i.is_dir) {
+                                        hits.push((num, start_u32));
+                                    }
+                                    break;
                                 }
                             }
                         }
-                        *slot = Some(HeaderEnds { dir: hdr.dir, dir_num, is_abs: hdr.is_abs, hits });
                     }
-                    pend
-                }));
-            }
-            handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
-        });
-        for mut pc in pending_chunks {
+                    out_chunk.push(Some(HeaderEnds { dir: hdr.dir, dir_num, is_abs: hdr.is_abs, hits }));
+                }
+                (out_chunk, pend)
+            });
+
+        let mut table_headers: Vec<Option<HeaderEnds<'a>>> = Vec::with_capacity(n_table);
+        let mut pending: Vec<PendingHit> = Vec::new();
+        for (mut oc, mut pc) in chunk_results {
+            table_headers.append(&mut oc);
             pending.append(&mut pc);
         }
 
