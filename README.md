@@ -49,10 +49,10 @@ kaon command FILE                          # the compile command that a file is 
 kaon scan [SOURCE_DIR]                     # C++20/23 modules and topological build wave order
 kaon bench [--json]                        # live SIMD, FastCDC, KCAS v3, TrigramIndex & Tarjan SCC benchmarks
 kaon toolchain info                        # the Clang/LLVM tools that were found
-kaon toolchain xclang --target TRIPLE [-o FILE]  # writes a cross file, native file (--native) or profile (--inherits)
+kaon toolchain xclang --target TRIPLE [--ndk DIR] [--sysroot DIR] [--android-api N] [-o FILE]  # writes a cross file, native file (--native) or profile (--inherits)
 ```
 
-`toolchain xclang` takes its tools from `--tree DIR`, `$XCLANG_ROOT`, `$KAON_LLVM_DIR` or `~/.local/xclang`.
+`toolchain xclang` takes its tools from `--tree DIR`, `$XCLANG_ROOT`, `$KAON_LLVM_DIR` or `~/.local/xclang`. For Android targets (`*-linux-android*`, defaulting to API 29 when omitted), it also resolves the Android NDK sysroot and `libc++_static` runtime from `--ndk`, `--sysroot`, `$ANDROID_NDK_HOME`, `$ANDROID_NDK_ROOT`, `$NDK_HOME`, or the newest installed NDK under `$ANDROID_HOME/ndk/` or `$ANDROID_SDK_ROOT/ndk/`.
 
 Native builds of C, C++, Objective-C and Objective-C++ use xclang by default if it is in one of these folders (without
 `--tree`), along with its `llvm-ar` and `llvm-windres`. A native file or `CC`, `CXX`, `OBJC` and `OBJCXX` choose another
@@ -62,6 +62,9 @@ compiler. Without xclang, Kaon looks for GCC and then Clang in `PATH`. More of w
   for any of its targets, which `kaon toolchain info` lists. `rustup target add` gets Rust's libraries, and `xclang sdk
   fetch` those of Apple and Microsoft, whose licenses you have to accept: Kaon says what is missing. A project can't set
   this option for itself.
+- **Android + NDK cross files.** `kaon toolchain xclang --target aarch64-linux-android --android-api 29 -o android-arm64.ini`
+  emits a ready-to-use cross file (`[host_machine] system = 'android'`) wired to xclang + the discovered Android NDK sysroot
+  for `aarch64`, `armv7a`, `x86_64`, or `i686`.
 - **`import std` and `import std.compat`**, with `cpp_std` of C++20 or later. Kaon builds these modules once for all
   targets with the same settings. This works with any Clang whose C++ library has a module manifest. After adding the first
   such import to a target without modules, configure again.
@@ -244,7 +247,7 @@ give the project the files of both, set it up with the same options, and run `to
 | `src/cpp_index.rs` | persisted symbol/include/module index, KCAS-cached parallel `TrigramIndex`, and Tarjan SCC include-architecture analyzer |
 | `src/ide_cli.rs` | `index`, `query`, `refactor`, `lint`, `modularize`, `inspect`, `command`, `scan`, `bench` |
 | `src/refactor.rs` | universal C++23 refactorings, speculative Clang verification, and hot-path/`noexcept` auditor |
-| `src/xclang.rs` | `toolchain`: native files, cross files and profiles for Clang/LLVM trees |
+| `src/xclang.rs` | `toolchain`: native files, cross files (including Android + NDK auto-discovery) and profiles for Clang/LLVM trees |
 | `src/lsp.rs` | built-in stdio/TCP JSON-RPC 2.0 LSP 3.18 Language Server (`kaon lsp`) |
 | `src/worker.rs` | checks files for the language server in the background, and stops when there is an edit |
 | `src/live.rs` | live diagnostics with Clang or GCC: compiles headers once, reads unsaved editor buffers, and streams Clang AST |
