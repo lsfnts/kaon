@@ -14,13 +14,15 @@ use std::rc::Rc;
 
 const TOOLCHAIN_USAGE: &str = "\
 usage:
-  kaon toolchain xclang --target <TRIPLE> [--tree <DIR>] [--native] [--inherits <PROFILE>]
+  kaon toolchain xclang --target <TRIPLE> [--tree <DIR>] [--ndk <DIR>] [--sysroot <DIR>]
+                        [--android-api <N>] [--native] [--inherits <PROFILE>]
                         [--thinlto | --full-lto] [--wpd] [--no-exceptions] [--no-rtti]
                         [--native-arch] [-o|--out <FILE>]
   kaon toolchain info [--json]
 
-Generate a Kaon native file, cross file, or profile for an xclang (or standard Clang/LLVM) tree.
-If --tree is omitted, Kaon checks $XCLANG_ROOT, $KAON_LLVM_DIR, and ~/.local/xclang.
+Generate a Kaon native file, cross file, or profile for an xclang (or Android NDK / Clang) tree.
+If --tree is omitted, Kaon checks $XCLANG_ROOT, $KAON_LLVM_DIR, ~/.local/xclang (or the Android NDK
+prebuilt LLVM tree when targeting Android).
 ";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,6 +33,7 @@ struct TargetMeta {
     is_windows: bool,
     is_msvc: bool,
     is_musl: bool,
+    is_android: bool,
 }
 
 fn parse_target(triple: &str) -> TargetMeta {
@@ -50,8 +53,11 @@ fn parse_target(triple: &str) -> TargetMeta {
     let is_windows = triple.contains("windows") || triple.contains("mingw");
     let is_msvc = triple.contains("msvc");
     let is_musl = triple.contains("musl");
+    let is_android = triple.contains("android");
     let system = if is_windows {
         "windows"
+    } else if is_android {
+        "android"
     } else if triple.contains("darwin") {
         "darwin"
     } else if triple.contains("emscripten") {
@@ -61,7 +67,23 @@ fn parse_target(triple: &str) -> TargetMeta {
     } else {
         "linux"
     };
-    TargetMeta { system, cpu_family, cpu: cpu_family, is_windows, is_msvc, is_musl }
+    TargetMeta { system, cpu_family, cpu: cpu_family, is_windows, is_msvc, is_musl, is_android }
+}
+
+/// Normalizes an Android triple so it always carries an API level suffix (default 29).
+fn normalize_android_triple(triple: &str, api: Option<u32>) -> String {
+    if !triple.contains("android") {
+        return triple.to_string();
+    }
+    let has_digits = triple.as_bytes().last().is_some_and(|b| b.is_ascii_digit());
+    if let Some(level) = api {
+        let base = triple.trim_end_matches(|c: char| c.is_ascii_digit());
+        format!("{base}{level}")
+    } else if has_digits {
+        triple.to_string()
+    } else {
+        format!("{triple}29")
+    }
 }
 
 fn quote(s: &str) -> String {
@@ -76,6 +98,8 @@ fn quote_list(items: &[String]) -> String {
 pub struct XclangConfig {
     pub tree: String,
     pub target: String,
+    pub sysroot: Option<String>,
+    pub android_api: Option<u32>,
     pub inherits: Option<String>,
     pub native: bool,
     pub thinlto: bool,
@@ -90,15 +114,28 @@ pub struct XclangConfig {
 pub fn render_machine_file(cfg: &XclangConfig) -> String {
     let tree = slashes(&cfg.tree).trim_end_matches('/').to_string();
     let bin = |name: &str| format!("{tree}/bin/{name}{}", cfg.host_exe);
-    let meta = parse_target(&cfg.target);
+    let effective_target = normalize_android_triple(&cfg.target, cfg.android_api);
+    let meta = parse_target(&effective_target);
     let gnu_lld = !meta.is_msvc
         && meta.system != "darwin"
         && meta.system != "emscripten"
         && meta.system != "wasi";
 
-    let mut c_args = vec![format!("--target={}", cfg.target)];
-    let mut cpp_args = vec![format!("--target={}", cfg.target)];
-    let mut link_args = vec![format!("--target={}", cfg.target)];
+    let mut c_args = vec![format!("--target={effective_target}")];
+    let mut cpp_args = vec![format!("--target={effective_target}")];
+    let mut link_args = vec![format!("--target={effective_target}")];
+
+    if let Some(ref sr) = cfg.sysroot {
+        let sr_norm = slashes(sr).trim_end_matches('/').to_string();
+        let flag = format!("--sysroot={sr_norm}");
+        c_args.push(flag.clone());
+        cpp_args.push(flag.clone());
+        link_args.push(flag);
+    }
+    if meta.is_android {
+        c_args.push("-fPIC".into());
+        cpp_args.push("-fPIC".into());
+    }
 
     if cfg.native_arch {
         c_args.push("-march=native".into());
@@ -144,7 +181,7 @@ pub fn render_machine_file(cfg: &XclangConfig) -> String {
             if gnu_lld {
                 link_args.push("-Wl,--threads=all".into());
             }
-            if meta.system == "linux" {
+            if meta.system == "linux" || meta.is_android {
                 link_args.push("-Wl,--call-graph-profile-sort=cdsort".into());
             }
         }
@@ -192,6 +229,17 @@ pub fn render_machine_file(cfg: &XclangConfig) -> String {
     lines.push(format!("cpp_link_args = {}", quote_list(&link_args)));
 
     if !cfg.native {
+        if meta.is_android || cfg.sysroot.is_some() {
+            lines.push(String::new());
+            lines.push("[properties]".into());
+            if meta.is_android {
+                lines.push("needs_exe_wrapper = true".into());
+            }
+            if let Some(ref sr) = cfg.sysroot {
+                let sr_norm = slashes(sr).trim_end_matches('/').to_string();
+                lines.push(format!("sys_root = {}", quote(&sr_norm)));
+            }
+        }
         lines.push(String::new());
         lines.push("[host_machine]".into());
         lines.push(format!("system = {}", quote(meta.system)));
@@ -219,6 +267,62 @@ fn discover_xclang_tree() -> Option<String> {
         let cand = normalize(&slashes(&format!("{h}/.local/xclang")));
         if Path::new(&join(&cand, "bin")).is_dir() {
             return Some(cand);
+        }
+    }
+    None
+}
+
+/// Resolves the LLVM prebuilt directory (`<ndk>/toolchains/llvm/prebuilt/<host>`) from an NDK root.
+fn resolve_ndk_prebuilt(ndk_root: &str) -> Option<String> {
+    let prebuilt = join(&normalize(&slashes(ndk_root)), "toolchains/llvm/prebuilt");
+    let preferred = if cfg!(windows) {
+        "windows-x86_64"
+    } else if cfg!(target_os = "macos") {
+        "darwin-x86_64"
+    } else {
+        "linux-x86_64"
+    };
+    let cand = join(&prebuilt, preferred);
+    if Path::new(&join(&cand, "sysroot")).is_dir() {
+        return Some(cand);
+    }
+    let mut entries: Vec<String> = std::fs::read_dir(&prebuilt)
+        .ok()?
+        .flatten()
+        .filter(|e| e.path().join("sysroot").is_dir())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    entries.sort();
+    entries.into_iter().next().map(|h| join(&prebuilt, &h))
+}
+
+/// Auto-discovers an installed Android NDK root from standard environment variables.
+fn discover_android_ndk() -> Option<String> {
+    for env_key in ["ANDROID_NDK_HOME", "ANDROID_NDK_ROOT", "NDK_HOME"] {
+        if let Ok(v) = std::env::var(env_key) {
+            let p = normalize(&slashes(&v));
+            if !p.is_empty() && resolve_ndk_prebuilt(&p).is_some() {
+                return Some(p);
+            }
+        }
+    }
+    for sdk_key in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+        if let Ok(sdk) = std::env::var(sdk_key) {
+            let ndk_dir = join(&normalize(&slashes(&sdk)), "ndk");
+            let mut vers: Vec<String> = std::fs::read_dir(&ndk_dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|e| e.path().is_dir())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            vers.sort();
+            for v in vers.into_iter().rev() {
+                let cand = join(&ndk_dir, &v);
+                if resolve_ndk_prebuilt(&cand).is_some() {
+                    return Some(cand);
+                }
+            }
         }
     }
     None
@@ -322,7 +426,21 @@ fn targets(tree: &str) -> Vec<String> {
 
 /// What Rust calls a target of xclang.
 fn rust_target(triple: &str) -> String {
-    let arch = triple.split('-').next().unwrap_or_default().replace("arm64", "aarch64");
+    let raw_arch = triple.split('-').next().unwrap_or_default();
+    if triple.contains("android") {
+        let arch = match raw_arch {
+            "arm64" => "aarch64",
+            "armv7a" | "armv7" => "armv7",
+            a => a,
+        };
+        let rest = if triple.contains("androideabi") || arch == "armv7" {
+            "linux-androideabi"
+        } else {
+            "linux-android"
+        };
+        return format!("{arch}-{rest}");
+    }
+    let arch = raw_arch.replace("arm64", "aarch64");
     let rest = if triple.contains("msvc") {
         "pc-windows-msvc"
     } else if triple.contains("windows") || triple.contains("mingw") {
@@ -467,6 +585,9 @@ fn info_cmd(args: &[String]) -> Result<u8, String> {
 fn xclang_generate_cmd(args: &[String]) -> Result<u8, String> {
     let mut tree: Option<String> = None;
     let mut target: Option<String> = None;
+    let mut ndk: Option<String> = None;
+    let mut sysroot: Option<String> = None;
+    let mut android_api: Option<u32> = None;
     let mut out: Option<String> = None;
     let mut inherits: Option<String> = None;
     let mut native = false;
@@ -484,6 +605,13 @@ fn xclang_generate_cmd(args: &[String]) -> Result<u8, String> {
             tree = Some(absolute(&v));
         } else if let Some(v) = value_of(args, &mut i, "--target")? {
             target = Some(v);
+        } else if let Some(v) = value_of(args, &mut i, "--ndk")? {
+            ndk = Some(absolute(&v));
+        } else if let Some(v) = value_of(args, &mut i, "--sysroot")? {
+            sysroot = Some(absolute(&v));
+        } else if let Some(v) = value_of(args, &mut i, "--android-api")? {
+            let parsed: u32 = v.parse().map_err(|_| format!("invalid --android-api `{v}` (expected integer, e.g. 29)"))?;
+            android_api = Some(parsed);
         } else if let Some(v) = value_of(args, &mut i, "--out")? {
             out = Some(v);
         } else if let Some(v) = value_of(args, &mut i, "-o")? {
@@ -514,16 +642,38 @@ fn xclang_generate_cmd(args: &[String]) -> Result<u8, String> {
     }
 
     let target = target.ok_or_else(|| format!("--target <TRIPLE> is required\n\n{TOOLCHAIN_USAGE}"))?;
+    let is_android = parse_target(&target).is_android;
+    let ndk_prebuilt = if is_android {
+        let root = ndk.or_else(discover_android_ndk);
+        root.as_deref().and_then(resolve_ndk_prebuilt)
+    } else {
+        ndk.as_deref().and_then(resolve_ndk_prebuilt)
+    };
+    if sysroot.is_none() {
+        if let Some(ref prebuilt) = ndk_prebuilt {
+            sysroot = Some(join(prebuilt, "sysroot"));
+        }
+    }
     let tree = match tree {
         Some(t) => t,
-        None => discover_xclang_tree().ok_or_else(|| {
-            "could not find xclang tree; pass --tree <DIR> or set XCLANG_ROOT".to_string()
-        })?,
+        None => {
+            if is_android {
+                ndk_prebuilt.clone().or_else(discover_xclang_tree).ok_or_else(|| {
+                    "could not find Android NDK or xclang tree; pass --ndk <DIR>, --tree <DIR>, or set ANDROID_NDK_HOME / ANDROID_HOME".to_string()
+                })?
+            } else {
+                discover_xclang_tree().ok_or_else(|| {
+                    "could not find xclang tree; pass --tree <DIR> or set XCLANG_ROOT".to_string()
+                })?
+            }
+        }
     };
 
     let cfg = XclangConfig {
         tree,
         target,
+        sysroot,
+        android_api,
         inherits,
         native,
         thinlto,
@@ -569,9 +719,36 @@ mod tests {
             ("arm64-apple-macos", "aarch64-apple-darwin"),
             ("x86_64-unknown-linux-musl", "x86_64-unknown-linux-musl"),
             ("x86_64-pc-windows-msvc", "x86_64-pc-windows-msvc"),
+            ("aarch64-linux-android29", "aarch64-linux-android"),
+            ("armv7a-linux-androideabi29", "armv7-linux-androideabi"),
+            ("x86_64-linux-android29", "x86_64-linux-android"),
+            ("i686-linux-android29", "i686-linux-android"),
         ] {
             assert_eq!(rust_target(ours), rust);
         }
+    }
+
+    #[test]
+    fn renders_android_ndk_cross_file() {
+        let ini = render_machine_file(&XclangConfig {
+            tree: "C:/Android/ndk/30.0.16248370/toolchains/llvm/prebuilt/windows-x86_64".into(),
+            target: "aarch64-linux-android".into(),
+            sysroot: Some("C:/Android/ndk/30.0.16248370/toolchains/llvm/prebuilt/windows-x86_64/sysroot".into()),
+            android_api: Some(29),
+            thinlto: true,
+            host_exe: ".exe",
+            ..Default::default()
+        });
+        assert!(ini.contains("--target=aarch64-linux-android29"));
+        assert!(ini.contains("--sysroot=C:/Android/ndk/30.0.16248370/toolchains/llvm/prebuilt/windows-x86_64/sysroot"));
+        assert!(ini.contains("'-fPIC'"));
+        assert!(ini.contains("'-fuse-ld=lld'"));
+        assert!(ini.contains("'-Wl,--call-graph-profile-sort=cdsort'"));
+        assert!(ini.contains("'-Wl,--icf=safe', '-Wl,--gc-sections'"));
+        assert!(ini.contains("[properties]\nneeds_exe_wrapper = true\nsys_root = 'C:/Android/ndk/30.0.16248370/toolchains/llvm/prebuilt/windows-x86_64/sysroot'"));
+        assert!(ini.contains("[host_machine]\nsystem = 'android'\ncpu_family = 'aarch64'\ncpu = 'aarch64'\nendian = 'little'\n"));
+        assert_eq!(normalize_android_triple("aarch64-linux-android24", None), "aarch64-linux-android24");
+        assert_eq!(normalize_android_triple("aarch64-linux-android", None), "aarch64-linux-android29");
     }
 
     #[test]
