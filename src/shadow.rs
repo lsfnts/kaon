@@ -701,12 +701,12 @@ impl<'a> ShadowIndex<'a> {
         };
 
         let mut dir_to_num: FxHashMap<String, u32> = FxHashMap::with_capacity_and_hasher(num_to_dir.len(), FxBuildHasher);
-        let mut holders: FxHashMap<String, Vec<(u32, bool)>> =
+        let mut holders: FxHashMap<&str, Vec<(u32, bool)>> =
             FxHashMap::with_capacity_and_hasher(num_to_dir.len() * 8, FxBuildHasher);
         for (num, dir) in num_to_dir.iter().enumerate() {
             dir_to_num.insert(dir.clone(), num as u32);
             for (name, info) in get_listing(num) {
-                holders.entry(name.clone()).or_default().push((num as u32, info.is_dir));
+                holders.entry(name.as_str()).or_default().push((num as u32, info.is_dir));
             }
         }
         let mut written_to_num: FxHashMap<String, u32> =
@@ -793,7 +793,7 @@ impl<'a> ShadowIndex<'a> {
                         };
                         let mut hits: Vec<(u32, u32)> = Vec::new();
                         for (start, first) in &hdr.ends {
-                            let Some(hlist) = holders_ref.get(first) else { continue };
+                            let Some(hlist) = holders_ref.get(first.as_str()) else { continue };
                             let name = &p[*start..];
                             let slash = name.find('/');
                             for &(num, is_dir) in hlist {
@@ -813,40 +813,50 @@ impl<'a> ShadowIndex<'a> {
                                 if eq_joined_own(base_dir, name, &hdr.own) {
                                     continue;
                                 }
-                                // Build `base_dir/name` into reusable scratch buffer (zero heap allocs).
+                                // Walk all already-known intermediate directories in-worker (zero heap allocs)
+                                // before falling back to BFS only when an unknown directory needs OS scanning.
                                 there_buf.clear();
                                 let bt = base_dir.trim_end_matches('/');
                                 there_buf.push_str(bt);
                                 if !bt.is_empty() {
                                     there_buf.push('/');
                                 }
-                                there_buf.push_str(name);
-                                let parent = dirname(&there_buf);
-                                let known_parent = dir_to_num_ref
-                                    .get(parent)
-                                    .map(|&n| get_listing_ref(n as usize))
-                                    .or_else(|| pre_scanned.get(parent));
-                                if let Some(listing) = known_parent {
-                                    fill_key(&mut key_buf, crate::util::basename(&there_buf));
-                                    if listing.get(key_buf.as_str()).is_some_and(|i| !i.is_dir) {
-                                        hits.push((num, *start as u32));
+                                there_buf.push_str(&name[..sl]);
+                                let mut rest_off = *start + sl + 1;
+                                loop {
+                                    let known = dir_to_num_ref
+                                        .get(there_buf.as_str())
+                                        .map(|&n| get_listing_ref(n as usize))
+                                        .or_else(|| pre_scanned.get(there_buf.as_str()));
+                                    let Some(listing) = known else {
+                                        pend.push(PendingHit {
+                                            idx: idx as u32,
+                                            num,
+                                            start: *start as u32,
+                                            cur_dir: there_buf.clone(),
+                                            rest_off: rest_off as u32,
+                                        });
+                                        break;
+                                    };
+                                    let rest = &p[rest_off..];
+                                    if let Some(nsl) = rest.find('/') {
+                                        let comp = &rest[..nsl];
+                                        fill_key(&mut key_buf, comp);
+                                        if listing.get(key_buf.as_str()).is_some_and(|i| i.is_dir) {
+                                            there_buf.push('/');
+                                            there_buf.push_str(comp);
+                                            rest_off += nsl + 1;
+                                            continue;
+                                        }
+                                        break;
+                                    } else {
+                                        fill_key(&mut key_buf, rest);
+                                        if listing.get(key_buf.as_str()).is_some_and(|i| !i.is_dir) {
+                                            hits.push((num, *start as u32));
+                                        }
+                                        break;
                                     }
-                                    continue;
                                 }
-                                let comp0 = &name[..sl];
-                                let mut cur_dir = String::with_capacity(bt.len() + 1 + comp0.len());
-                                cur_dir.push_str(bt);
-                                if !bt.is_empty() {
-                                    cur_dir.push('/');
-                                }
-                                cur_dir.push_str(comp0);
-                                pend.push(PendingHit {
-                                    idx: idx as u32,
-                                    num,
-                                    start: *start as u32,
-                                    cur_dir,
-                                    rest_off: (*start + sl + 1) as u32,
-                                });
                             }
                         }
                         *slot = Some(HeaderEnds { dir: hdr.dir, dir_num, is_abs: hdr.is_abs, hits });

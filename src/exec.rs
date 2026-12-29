@@ -2287,11 +2287,24 @@ fn parallel_prestat_refs_with_dirs<'a>(
         }
         return (out, FxHashMap::with_capacity_and_hasher(0, FxBuildHasher));
     }
-    let mut by_dir: FxHashMap<String, Vec<usize>> = FxHashMap::with_capacity_and_hasher(paths.len() / 8 + 4, FxBuildHasher);
+    // Pass 1: Zero-alloc grouping by raw (dirname, leading_slash) so we only call
+    // `join` + `normalize` once per unique raw directory (~550x instead of ~11,000x).
+    let mut raw_groups: FxHashMap<(&'a str, bool), Vec<usize>> =
+        FxHashMap::with_capacity_and_hasher(paths.len() / 8 + 4, FxBuildHasher);
+    let mut special: Vec<usize> = Vec::new();
     for (idx, &p) in paths.iter().enumerate() {
+        let base = crate::util::basename(p);
+        if base.is_empty() || base == "." || base == ".." {
+            special.push(idx);
+            continue;
+        }
+        let leading = p.starts_with('/') || p.starts_with('\\');
+        raw_groups.entry((dirname(p), leading)).or_default().push(idx);
+    }
+    let canonical_parent = |p: &str| -> String {
         let full = if Path::new(p).is_absolute() { normalize(p) } else { normalize(&join(build_dir, p)) };
         let parent = dirname(&full);
-        let parent_dir = if parent.is_empty() {
+        if parent.is_empty() {
             if full.starts_with('/') { "/".to_string() } else { String::new() }
         } else if WINDOWS
             && parent.len() == 2
@@ -2301,7 +2314,23 @@ fn parallel_prestat_refs_with_dirs<'a>(
             format!("{parent}/")
         } else {
             parent.to_string()
-        };
+        }
+    };
+    let mut by_dir: FxHashMap<String, Vec<usize>> =
+        FxHashMap::with_capacity_and_hasher(raw_groups.len() + 4, FxBuildHasher);
+    for (_, mut indices) in raw_groups {
+        let parent_dir = canonical_parent(paths[indices[0]]);
+        match by_dir.entry(parent_dir) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(indices);
+            }
+            std::collections::hash_map::Entry::Occupied(mut o) => {
+                o.get_mut().append(&mut indices);
+            }
+        }
+    }
+    for idx in special {
+        let parent_dir = canonical_parent(paths[idx]);
         by_dir.entry(parent_dir).or_default().push(idx);
     }
     let groups: Vec<(String, Vec<usize>)> = by_dir.into_iter().collect();
@@ -2310,20 +2339,38 @@ fn parallel_prestat_refs_with_dirs<'a>(
         if indices.len() >= 2 {
             let read_path = if dir.is_empty() { "." } else { dir.as_str() };
             if let Some(listing) = shadow::scan_dir_fast(read_path) {
+                let mut key_buf = String::with_capacity(64);
                 for &idx in indices {
                     let p = paths[idx];
                     let base = crate::util::basename(p);
-                    let key = if WINDOWS { base.to_lowercase() } else { base.to_string() };
-                    let mt = match listing.get(&key) {
-                        Some(info) => match info.mtime_ns {
-                            Some(m) => Some(m),
-                            None => stat_mtime(build_dir, p),
-                        },
-                        None => None,
+                    let mt = if WINDOWS {
+                        key_buf.clear();
+                        key_buf.push_str(base);
+                        key_buf.make_ascii_lowercase();
+                        match listing.get(key_buf.as_str()) {
+                            Some(info) => match info.mtime_ns {
+                                Some(m) => Some(m),
+                                None => stat_mtime(build_dir, p),
+                            },
+                            None => None,
+                        }
+                    } else {
+                        match listing.get(base) {
+                            Some(info) => match info.mtime_ns {
+                                Some(m) => Some(m),
+                                None => stat_mtime(build_dir, p),
+                            },
+                            None => None,
+                        }
                     };
                     out.push((p, mt));
                 }
-                return (out, Some((normalize(dir), listing)));
+                let snap_key = if dir.ends_with('/') && dir.len() > 1 && !(WINDOWS && dir.len() == 3 && dir.as_bytes()[1] == b':') {
+                    normalize(dir)
+                } else {
+                    dir.clone()
+                };
+                return (out, Some((snap_key, listing)));
             }
         }
         for &idx in indices {
