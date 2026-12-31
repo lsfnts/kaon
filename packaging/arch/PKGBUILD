@@ -1,0 +1,62 @@
+# Maintainer: lsfnts <lsfnts96@gmail.com>
+pkgname=kaon-git
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Single-binary Rust 2024 meta-build system, native Shuriken executor, embedded Lithify cache, formatter, and C/C++ LSP"
+arch=('x86_64' 'aarch64')
+url="https://github.com/lsfnts/kaon"
+license=('Apache-2.0')
+depends=('gcc-libs')
+makedepends=('cargo' 'git')
+optdepends=(
+  'clang: C/C++/ObjC compilation, Sema inspection, and LSP diagnostics'
+  'gcc: C/C++ compilation'
+  'rust: Rust targets'
+  'pkgconf: pkg-config dependency discovery'
+)
+provides=('kaon')
+conflicts=('kaon')
+# Cargo.toml already configures thin LTO; disable makepkg's C/C++ LTO wrapper flags.
+options=('!lto')
+
+_repo_root() {
+  cd "$startdir/../.." && pwd
+}
+
+pkgver() {
+  local root
+  root="$(_repo_root)"
+  local base_ver
+  base_ver="$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml" | head -n1)"
+  if git -C "$root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    printf "%s.r%s.g%s" \
+      "${base_ver:-0.1.0}" \
+      "$(git -C "$root" rev-list --count HEAD)" \
+      "$(git -C "$root" rev-parse --short HEAD)"
+  else
+    printf "%s" "${base_ver:-0.1.0}"
+  fi
+}
+
+build() {
+  local root
+  root="$(_repo_root)"
+  export CARGO_TARGET_DIR="$srcdir/target"
+  cd "$root"
+  cargo build --release --locked --bin kaon
+}
+
+check() {
+  local root
+  root="$(_repo_root)"
+  export CARGO_TARGET_DIR="$srcdir/target"
+  "$CARGO_TARGET_DIR/release/kaon" --version
+}
+
+package() {
+  local root
+  root="$(_repo_root)"
+  install -Dm755 "$srcdir/target/release/kaon" "$pkgdir/usr/bin/kaon"
+  install -Dm644 "$root/COPYING" "$pkgdir/usr/share/licenses/$pkgname/COPYING"
+  install -Dm644 "$root/README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
+}
