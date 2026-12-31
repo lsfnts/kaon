@@ -211,6 +211,16 @@ What it doesn't have: installing, MSVC, Fortran, D, Java, C#, Vala, Swift and Cy
 dependencies and subprojects, coverage, and the other modules and backends. Apart from installing, these stop with an
 error that says so.
 
+## Installing
+
+On Arch Linux, `./install.sh` builds and installs Kaon as a native `pacman` package (`kaon-git`, via `packaging/arch/PKGBUILD`), and on other Linux distros it installs to `~/.local/bin/kaon`:
+
+```sh
+./install.sh              # build & install via pacman on Arch (or ~/.local/bin/kaon elsewhere)
+./install.sh --build-only # Arch: build .pkg.tar.zst without installing
+sudo pacman -R kaon-git   # Arch: uninstall cleanly
+```
+
 ## Working on it
 
 ```
